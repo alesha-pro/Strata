@@ -74,6 +74,21 @@ Decode gains about a quarter over one card. Prompt reading is at one card's spee
 
 On RAM-offloaded MoE, one large chunk per visit beats smaller chunks with more overlap: each visit streams its layers' missing experts once per chunk, and that streaming sets most of a chunk's cost. A deeper overlap of the two cards' visits was tried and kept the output byte for byte, but it read the 17.3K-token prompt at 1843-2069 tok/s against 2077-2149 tok/s for the default (2× RTX 3090, GPU 2 and 3, `--layer-split 24`, `T=2`, other jobs on the host), and 4352-token chunks fell to about 1500-1640 tok/s (GPU 0 and 2), so neither ships. Decode stays at 98-101 tok/s (the table above).
 
+## Datacenter vLLM Plugin (`./vllm_looped_qwen38`)
+
+For full-VRAM / FP8 datacenter serving (`H100` / `H200`), this branch also bundles the zero-fork `vllm-looped-qwen38` plugin under [`vllm_looped_qwen38/`](../vllm_looped_qwen38/README.md):
+
+```bash
+pip install "git+https://github.com/alesha-pro/Strata.git@feat/looped-qwen4exp#subdirectory=vllm_looped_qwen38"
+
+VLLM_LOOPED_CKPT=alesha-pro/Looped-Qwen3.8-Flash-Next:ckpt_final.safetensors \
+VLLM_LOOPED_NUM_PASSES=2 \
+VLLM_LOOPED_CD_OMEGA=0.0 \
+vllm serve Qwen/Qwen3.8-Flash-Next-FP8 \
+  --hf-overrides '{"architectures":["LoopedQwen4ExpForCausalLM"]}' \
+  --max-model-len 65536 --port 8000
+```
+
 ## Credits
 
 - Recurrent core architecture inspired by [`jasontitus/loopedqwen`](https://github.com/jasontitus/loopedqwen) (MIT).

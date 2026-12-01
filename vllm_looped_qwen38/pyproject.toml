@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-looped-qwen38"
+version = "0.3.1"
+description = "Zero-fork vLLM plugin for Looped Qwen3.8-27B & Qwen3.8-Flash-Next (gated_workspace recurrent depth + LoopCD-Hidden with auto-downloaded HuggingFace adapters)"
+requires-python = ">=3.10"
+dependencies = [
+    "safetensors>=0.4.0",
+    "huggingface_hub>=0.20.0",
+]
+
+[project.entry-points."vllm.general_plugins"]
+looped_qwen38 = "vllm_looped_qwen38:register"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["vllm_looped_qwen38*"]
