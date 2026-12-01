@@ -1,237 +1,149 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
-    <img src="app/host/public/brand/strata-lockup-light.svg" alt="Strata" width="340">
-  </picture>
+<div align="center">
+
+<h1>Looped Qwen3.8-Flash-Next — Strata Fork + vLLM Plugin</h1>
+
+<p>
+  <strong>First public trained recurrent-depth adapter for frozen <code>Qwen3.8-Flash-Next</code> (<code>125B-A6B</code> MoE + <code>51.2B</code> PLE)</strong><br/>
+  <code>268 MB</code> FP32 overlay (<code>70.2M</code> params = <code>0.056%</code> of base) · Zero base-weight edits · Switchable depth <code>T = 1 / 2 / 3</code> at runtime
 </p>
 
-<h3 align="center">Run powerful AI on your own computer.</h3>
-<p align="center">Chat, code and work with images, locally.</p>
-
-<p align="center">
-  <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
-  <a href="#hardware">Hardware</a> · <a href="#tools">Tools</a> ·
-  <a href="#help">Help</a> · <a href="#support-strata">Support</a>
+<p>
+  <a href="https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next"><img src="https://img.shields.io/badge/HuggingFace-Adapter%20%2B%2064k%20Evals-FFD21E?logo=huggingface&logoColor=000" alt="HuggingFace Model"></a>
+  <a href="https://huggingface.co/alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Strata-GGUF"><img src="https://img.shields.io/badge/HuggingFace-Uncensored%20GSQ--RCO%20Kit-FF6B35?logo=huggingface&logoColor=fff" alt="Uncensored GSQ-RCO Kit"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0ab887" alt="MIT license"></a>
 </p>
 
-<p align="center">
-  <a href="https://github.com/Niko1221/Strata/releases/latest"><img src="https://img.shields.io/github/v/release/Niko1221/Strata?label=download&color=0ab887" alt="Download Strata"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Niko1221/Strata" alt="MIT license"></a>
-  <a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor-EA4AAA?logo=githubsponsors&logoColor=fff" alt="Sponsor Strata on GitHub Sponsors"></a>
-  <a href="https://buymeacoffee.com/strataengine"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=000" alt="Support Strata on Buy Me a Coffee"></a>
+<p>
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#full-64k-paired-benchmark-731-items">64k Benchmarks</a> ·
+  <a href="#consumer-gpu-performance-1x--2x-rtx-3090">RTX 3090 Speed</a> ·
+  <a href="docs/LOOPED_ADAPTER.md">Strata Loop Docs</a> ·
+  <a href="vllm_looped_qwen38/README.md">vLLM Plugin</a>
 </p>
 
-<p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
+</div>
 
-**Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
+---
 
-## Models
+This branch (**`feat/looped-qwen4exp`**) is a unified fork of [`Niko1221/Strata`](https://github.com/Niko1221/Strata) containing everything needed to run **Looped `Qwen3.8-Flash-Next`** locally on consumer GPUs and in production on datacenter `vLLM`:
 
-We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
+- **Consumer CUDA Engine (`engine/`):** Native `--loop-adapter` support for `Qwen3.8-Flash-Next` with zero base-weight duplication, cuBLAS prefill acceleration, isolated per-pass GDN + QSA state, 8-channel host RAM expert arena, `DFlash2` speculative decoding, and **cyclic multi-GPU `--layer-split`** inside the recurrent core.
+- **Zero-Fork Datacenter Plugin (`vllm_looped_qwen38/`):** Drop-in `vllm.general_plugins` package for `vLLM 0.34+` FP8 (`H100` / `H200`) with full continuous batching, prefix caching, and CUDA Graphs.
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next</b></summary>
+> Because `ckpt_final.safetensors` is a **pure `268 MB` overlay**, your base weights stay 100% frozen — quantization, abliteration (`--control-vector-scaled`), and recurrent depth all stack cleanly at runtime.
 
-| Provider | Choices |
-| --- | --- |
-| **ISTA-DASLab · recommended** | Q2\_0, IQ2\_XS, IQ3\_XXS, IQ3\_S. [Coder: IQ1\_M](docs/MODELS.md#coder) for coding. |
-| **Unsloth** | UD-IQ4\_XS, UD-Q4\_K\_XL, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0 |
-| **Gyro · agentionai** | [Gyro-S, Gyro-M](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF). Lower memory use but slower. |
-| **Other options** | [Swift 1.5](docs/MODELS.md#swift-15), [NVFP4](docs/NVFP4.md), [OrcaRouter](docs/ORCA.md) |
+---
 
-[Compare sizes, memory needs and compatibility](docs/MODELS.md).
+## Quick Start
 
-</details>
+### Option 1: Consumer GPU (`1×` or `2× RTX 3090` + RAM Offload, Strata CUDA)
 
-<details>
-<summary><img src="docs/media/models/hunyuan.svg" width="22" alt="" align="middle"> &nbsp;<b>Tencent Hy4-Flash</b></summary>
+Build the CUDA `strata` binary from source (Linux / NVIDIA Ampere+ `sm_80`):
 
-| Pack | Your RAM | Graphics card |
-| --- | --- | --- |
-| **SQ-64** | 64 GiB | 8, 12 or 16 GiB |
-| **SQ-96** | 96 GiB | 8 or 12 GiB |
-| **SQ-128** | 128 GiB | 8 or 12 GiB |
-
-The number in the name is the RAM the pack is made for.
-
-[Hy4-Flash packs on Hugging Face](https://huggingface.co/strata-engine/Hy4-Flash-Strata)
-
-</details>
-
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B</b></summary>
-
-**Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. These are the currently documented packs for this model.
-
-[Model guide and compatibility](docs/QWEN36.md).
-
-</details>
-
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Ornith-1.5-35B-A3B</b></summary>
-
-**Ornith AI (MIT):** Q4_K_M, Q5_K_M, Q6_K, Q8_0. The same architecture and engine path as Qwen3.6-35B-A3B. Catalog entry from eSPiYa's patch.
-
-[Sizes and setup](docs/MODELS.md#ornith-15-35b-a3b).
-
-</details>
-
-<details>
-<summary><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/models/thinking-machines-white.png"><img src="docs/media/models/thinking-machines.png" height="22" alt="Thinking Machines" align="middle"></picture> &nbsp;<b>Inkling 2 Mini</b></summary>
-
-| Provider | Choices |
-| --- | --- |
-| **Strata** | SQ-20 (19.37 GB), SQ-15 (14.35 GB), SQ-10 (10.47 GB) |
-| **GSQ-RCO** | IQ3\_S (11.43 GB) |
-| **Unsloth** | UD-Q4\_K\_XL (17.63 GB) |
-
-SQ-20 is made for a 24 GiB graphics card, SQ-15 for 16 GiB and SQ-10 for 12 GiB. A 4 GiB card is enough to start.
-
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · [GSQ-RCO GGUF file](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) · [Unsloth GGUF files](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
-
-</details>
-
-<a id="the-other-sizes"></a>
-
-Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-memory).
-
-## Install
-
-<a id="option-a-the-strata-app"></a>
-
-### Desktop app
-
-**[Download Strata for Windows, Linux or Mac →](https://github.com/Niko1221/Strata/releases/latest)**
-
-Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
-downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
-
-<sub>Files: `Strata-0.2.23-windows-x64-setup.exe` · `Strata-0.2.23-linux-x86_64.AppImage` · `Strata-0.2.23-macos-arm64.dmg`</sub>
-
-<p align="center">
-  <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
-  <br><sub>Chat, files and a live preview in one window.</sub>
-</p>
-
-<a id="option-b-the-terminal-one-line"></a>
-
-### Terminal app
-
-Prefer the terminal? Install Strata, then run **`strata launch`**.
-
-<details open>
-<summary><b>Install commands</b></summary>
-
-**Linux / Mac**
-
-```sh
-curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh && sh install.sh
+```bash
+git clone -b feat/looped-qwen4exp https://github.com/alesha-pro/Strata.git
+cd Strata/engine
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF
+cmake --build build --target strata --parallel
 ```
 
-**Windows PowerShell**
+Download the `268 MB` Stage 2 RLVR adapter and recommended uncensored consumer pack ([`alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Strata-GGUF`](https://huggingface.co/alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Strata-GGUF)):
 
-```powershell
-irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
+```bash
+hf download alesha-pro/Looped-Qwen3.8-Flash-Next \
+  ckpt_final.safetensors ckpt_final.json --local-dir ./looped-adapter
+
+hf download alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Strata-GGUF \
+  IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
+  IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf \
+  Huihui-Qwen3.8-Flash-Next-refusal-direction-r.gguf \
+  --local-dir ./flash-next-ablit
 ```
 
-On Windows, open a new terminal afterwards. Then:
+Run **Uncensored + Looped (`T=2`, `48 -> 64` effective layers)** on `1× 24 GB` GPU + RAM:
 
-```sh
-strata launch
+```bash
+./build/strata \
+  --pack /path/to/packs/iq3_s \
+  --native ./flash-next-ablit/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
+  --ple-gguf ./flash-next-ablit/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf \
+  --control-vector-scaled ./flash-next-ablit/Huihui-Qwen3.8-Flash-Next-refusal-direction-r.gguf:1.0 \
+  --control-vector-layer-range 4 44 --cvec-mode project --cvec-dir per-layer \
+  --expert-profile ../terminal/data/expert-profile.bin \
+  --expert-cache auto --prefill auto --max-context 32768 --kv int8 \
+  --loop-adapter ./looped-adapter/ckpt_final.safetensors --loop-passes 2 \
+  --tokens-file prompt.txt --max-new 512
 ```
 
-Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL_LAUNCH.md).
+- **2 GPUs (`--gpu 0,2 --layer-split auto`):** Automatically balances the `T`-weighted recurrent core (`K=25` on two equal RTX 3090s with `T=2`) and hops across GPUs cyclically with `98.8%` VRAM expert hit rate (`+23%` decode speed vs 1 GPU).
+- **Raw speed on direct non-thinking prompts:** Pass `--loop-passes 1` at runtime for exact stock `T=1` execution.
+- Full CLI reference, `DFlash2` speculative setup, and multi-GPU notes: [`docs/LOOPED_ADAPTER.md`](docs/LOOPED_ADAPTER.md).
 
-</details>
+---
 
-<p align="center">
-  <img src="docs/media/terminal-monitor.png" width="900" alt="Strata terminal app showing model activity, speed, memory and recent requests">
-  <br><sub>Watch your model and hardware while it runs.</sub>
-</p>
+### Option 2: Datacenter `vLLM 0.34+` FP8 (`H100` / `H200`)
 
-<a id="build-from-source"></a>
+Install the zero-fork `vLLM` plugin directly from this repository and serve `Qwen/Qwen3.8-Flash-Next-FP8`:
 
-[Build from source](docs/SOURCE_INSTALL.md) · [Docker](docs/DOCKER.md) · [Full install guide](docs/INSTALL.md)
+```bash
+pip install "git+https://github.com/alesha-pro/Strata.git@feat/looped-qwen4exp#subdirectory=vllm_looped_qwen38"
 
-<a id="what-you-need"></a>
+VLLM_LOOPED_CKPT=alesha-pro/Looped-Qwen3.8-Flash-Next:ckpt_final.safetensors \
+VLLM_LOOPED_NUM_PASSES=2 \
+VLLM_LOOPED_CD_OMEGA=0.0 \
+vllm serve Qwen/Qwen3.8-Flash-Next-FP8 \
+  --hf-overrides '{"architectures": ["LoopedQwen4ExpForCausalLM"]}' \
+  --max-model-len 65536 --port 8000
+```
 
-## Hardware
+See [`vllm_looped_qwen38/README.md`](vllm_looped_qwen38/README.md) for all environment variables and `LoopedQwen3_5ForCausalLM` (`27B`) support.
 
-| Supported hardware | Guide |
-| --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 series** | [NVIDIA setup](docs/INSTALL.md#what-you-need) |
-| **AMD Radeon RX 7700 / 7800 / 7900, RX 9060 / 9070, AI PRO R9700** | [AMD setup](docs/AMD_HIP.md) |
-| **AMD Radeon RX 6800 / 6900 · experimental** | [RX 6000 setup](docs/AMD_HIP.md#rdna2-gfx1030) |
-| **Intel Arc · Linux** | [Intel setup](docs/INTEL_ARC.md) |
-| **Apple Silicon · M1 or newer** | [Mac setup](docs/MAC.md) |
-| **AMD Ryzen AI Max · Strix Halo** | [Strix Halo setup](docs/STRIX_HALO.md) |
-| **NVIDIA DGX Spark · Linux** | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
+---
 
-<a id="using-it"></a>
+## Full `64k` Paired Benchmark (`731` items)
 
-## Tools
+Paired evaluation of frozen `Qwen/Qwen3.8-Flash-Next-FP8` (`Stock T=1`) vs. **`Stage 2 RLVR ckpt_final` (`Looped T=2`, `ω=0.0`)** on `vLLM 0.34.0` FP8 (`H200`), `max_tokens = 65,536`, official Qwen3.8 thinking sampling (`temperature=1.0, top_p=0.95, top_k=20`, greedy for EvalPlus Direct). All 731 raw per-item JSONL traces are published in [`alesha-pro/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next/tree/main/eval_flash_full).
 
-**Claude Code · Codex CLI · OpenCode · oh-my-pi · pi.dev · Hermes Agent · OpenClaw**, and more through the OpenAI- and Anthropic-compatible APIs.
+| Benchmark (`n`, `64k` cap) | Stock `T=1` | **Looped `T=2` (`Stage 2 RLVR`)** | Score Delta | Token &amp; Wall-Clock Delta |
+|---|---:|---:|---:|---:|
+| **LiveCodeBench v6** (`175`) | `77.71%` (`136/175`, `26,265` tok, `30` caps, `7,504s`) | **`85.71%`** (`150/175`, `17,479` tok, `11` caps, `7,124s`) | **`+8.00 pp`** (`+18/-4`) | **`-33.5%` tok** (`-5.1%` wall!) |
+| **GPQA-Diamond** (`198`) | `91.41%` (`181/198`, `14,062` tok, `6` caps, `4,680s`) | **`91.41%`** (`181/198`, `8,818` tok, `4` caps, `4,495s`) | **`0.00 pp`** (`+5/-5`) | **`-37.3%` tok** (`-3.9%` wall!) |
+| **AIME 2025** (`30`) | `96.67%` (`29/30`, `19,059` tok, `1` cap, `1,018s`) | **`93.33%`** (`28/30`, `12,790` tok, `1` cap, `1,122s`) | `-3.34 pp` (`+0/-1`) | **`-32.9%` tok** |
+| **HumanEval+ Think** (`164`) | `82.32%` (`135/164`, `648` tok, `0` caps) | **`82.93%`** (`136/164`, `627` tok, `0` caps) | **`+0.61 pp`** (`+5/-4`) | **`-3.2%` tok** |
+| **HumanEval+ Direct** (`164`, no-think) | `84.15%` (`138/164`, `252` tok, `0` caps) | `79.88%` (`131/164`, `222` tok, `0` caps) | `-4.27 pp` (`+1/-8`) | `-12.0%` tok |
+| **Total (All 5 Suites, `731` items)** | `84.68%` (`619/731`, `37` caps, `13,456s`) | **`85.64%`** (`626/731`, `16` caps, `13,175s`) | **`+0.96 pp`** (`+29/-22`) | **`-34.2%` tok** (`-2.1%` wall!) |
 
-Run **`strata connect`** to see setup instructions for your tool. [Connection guide](docs/TERMINAL_LAUNCH.md#connect-your-apps-strata-connect).
+---
 
-<a id="guides"></a>
-<a id="how-fast-is-it"></a>
-<a id="how-does-it-work"></a>
-<a id="something-went-wrong"></a>
+## Consumer GPU Performance (`1×` &amp; `2× RTX 3090`)
 
-## Help
+Measured on `Qwen3.8-Flash-Next` Unsloth `UD-IQ4_XS` (`125B-A6B` MoE + `51.2B` PLE N-gram) with 8-channel host RAM expert arena, `--expert-cache auto`, `--kv int8`, and stock `DFlash2` (`--spec 4 --draft-conf 0.5`), `512` generated tokens (`greedy`):
 
-[All guides](docs) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/Niko1221/Strata/issues/new/choose) ·
-[Benchmarks](docs/COMMUNITY_BENCHMARKS.md) · [How it works](docs/HOW_IT_WORKS.md) · [Contribute](.github/CONTRIBUTING.md)
+| Hardware &amp; Mode | Prompt | Prefill | Decode | `DFlash2` Accept | VRAM Hit Rate |
+|---|---:|---:|---:|---:|---:|
+| **1× RTX 3090 (24 GB)** — Stock `T=1` (48 layers) | `4.4K` tok | `1,743 tok/s` | `132.6 tok/s` | `88.0%` | — |
+| **1× RTX 3090 (24 GB)** — **Looped `T=2`** (64 layers) | `4.4K` tok | **`1,205 tok/s`** | **`90.5–92.1 tok/s`** | **`88.5–91.1%`** | — |
+| **2× RTX 3090 (`--layer-split auto`, `K=24`)** — Stock `T=1` | `17.3K` tok | `3,390–3,508 tok/s` | `171.5–193.4 tok/s` | `83.7%` | `98.2%` |
+| **2× RTX 3090 (Cyclic `--layer-split auto`, `K=25`)** — **Looped `T=2`** | `17.3K` tok | **`2,128–2,149 tok/s`** | **`98–100 tok/s`** (`+23%` vs 1 GPU) | — | **`98.8%`** |
+| **2× RTX 3090 (Cyclic `--layer-split 24`, balanced 32/32)** — **Looped `T=2`** | `17.3K` tok | **`2,077–2,149 tok/s`** | **`98–101 tok/s`** (`+23%` vs 1 GPU) | — | — |
 
-## Sponsors of Strata
+---
 
-<!-- Sponsor logos: one centred row with room for five, each 130 px wide. Add the next sponsor after Olares, with &nbsp;&nbsp;&nbsp;&nbsp; between two logos. -->
-<p align="center">
-  <a href="https://heylinger.com"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/linger-logo-white.svg"><img src="docs/media/sponsors/linger-logo-color.svg" alt="Linger" title="Linger" width="130" align="middle"></picture></a>
-  &nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://www.olares.com/one"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/olares-logo-white.svg"><img src="docs/media/sponsors/olares-logo-color.svg" alt="Olares" title="Olares" width="130" align="middle"></picture></a>
-</p>
+## Architecture Summary
 
-## Support Strata
+- **Recurrent Core:** Core layers `[16..31]` execute `T = 2` (or `T = 3+`) passes wrapped by a 4-stream `HCWorkspaceEntry`, per-step `HCCrossPassMixer`, pre-folded per-pass core LoRAs (GDN `qkv/z/a/b/out`, QSA `q/k/v/o`, MoE router `gate`, shared expert `gate/up/down`), and coda LoRAs on layers `[32..39]`.
+- **Stage 1A + 1B:** `1,200` steps (`600` @ `2k` + `600` @ `4k`) distilled on `Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed` + `Jackrong/Qwen3.8-Flash-Next-Distill` with KL + stop-guard (`λ_stop = 0.50`) + `DFlash2` alignment (`λ_dflash = 0.02`).
+- **Stage 2 RLVR:** `200` steps of on-policy GSPO RLVR over verified `T=2 / T=3` rollouts.
 
-**Help keep local AI open to everyone.** A GitHub sponsorship or a coffee helps fund development and testing on more hardware.
+## Repository Map
 
-<a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors: sponsor Strata" height="48"></a>
-<a href="https://buymeacoffee.com/strataengine"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee: support Strata" height="48"></a>
+- [`docs/LOOPED_ADAPTER.md`](docs/LOOPED_ADAPTER.md) — full `--loop-adapter` flags, cyclic multi-GPU `--layer-split` architecture & benchmark notes
+- [`vllm_looped_qwen38/`](vllm_looped_qwen38/README.md) — zero-fork `vLLM` plugin for `LoopedQwen4ExpForCausalLM` and `LoopedQwen3_5ForCausalLM`
+- [`engine/`](engine/) — Strata C++20/CUDA engine (`0.1.71` base + looped adapter & cyclic split)
+- Upstream Strata documentation: [`docs/MODELS.md`](docs/MODELS.md) · [`docs/SOURCE_INSTALL.md`](docs/SOURCE_INSTALL.md) · [`AGENTS.md`](AGENTS.md)
 
-### Loyal supporters
+## Credits & License
 
-Thank you to everyone who supports Strata.
-
-<!-- supporters:start (generated from the public GitHub sponsors: one row per level, the biggest supporters first and largest; private sponsors are not listed) -->
-<a href="https://github.com/codeconduit-official"><img src="https://images.weserv.nl/?url=github.com/codeconduit-official.png&w=240&h=240&fit=cover&mask=circle&output=png" width="120" height="120" alt="codeconduit-official" title="codeconduit-official"></a>
-
-<a href="https://github.com/kod88vn"><img src="https://images.weserv.nl/?url=github.com/kod88vn.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kod88vn" title="kod88vn"></a>
-<a href="https://github.com/router0mail"><img src="https://images.weserv.nl/?url=github.com/router0mail.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="router0mail" title="router0mail"></a>
-<a href="https://github.com/kingdonb"><img src="https://images.weserv.nl/?url=github.com/kingdonb.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kingdonb" title="kingdonb"></a>
-<a href="https://github.com/Daisame"><img src="https://images.weserv.nl/?url=github.com/Daisame.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="Daisame" title="Daisame"></a>
-
-<a href="https://github.com/ryan4yin"><img src="https://images.weserv.nl/?url=github.com/ryan4yin.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ryan4yin" title="ryan4yin"></a>
-<a href="https://github.com/themactep"><img src="https://images.weserv.nl/?url=github.com/themactep.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="themactep" title="themactep"></a>
-<a href="https://github.com/macintog"><img src="https://images.weserv.nl/?url=github.com/macintog.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="macintog" title="macintog"></a>
-<a href="https://github.com/bisonbet"><img src="https://images.weserv.nl/?url=github.com/bisonbet.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="bisonbet" title="bisonbet"></a>
-<a href="https://github.com/vizv"><img src="https://images.weserv.nl/?url=github.com/vizv.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="vizv" title="vizv"></a>
-<a href="https://github.com/seoulworker"><img src="https://images.weserv.nl/?url=github.com/seoulworker.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="seoulworker" title="seoulworker"></a>
-<a href="https://github.com/jaceknoga"><img src="https://images.weserv.nl/?url=github.com/jaceknoga.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jaceknoga" title="jaceknoga"></a>
-<a href="https://github.com/jackyini"><img src="https://images.weserv.nl/?url=github.com/jackyini.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jackyini" title="jackyini"></a>
-<a href="https://github.com/moruku36"><img src="https://images.weserv.nl/?url=github.com/moruku36.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="moruku36" title="moruku36"></a>
-<a href="https://github.com/hrkgk"><img src="https://images.weserv.nl/?url=github.com/hrkgk.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="hrkgk" title="hrkgk"></a>
-<!-- supporters:end -->
-
-All supporters and how to support Strata: [SUPPORTERS.md](SUPPORTERS.md)
-
-[MIT license](LICENSE) · [Credits and model licenses](docs/HOW_IT_WORKS.md#credits) · [Privacy](docs/SAFETY.md)
-
-<a id="option-c-let-your-ai-set-it-up"></a>
-
-<sub>For AI tools and automated readers: <a href="AGENTS.md">technical reference</a> · <a href="docs/AI_SETUP.md">setup instructions</a>.</sub>
-
-**Sponsorships, hardware partnerships or collaborations:** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
-
+- **Engine Base:** Built on [`Niko1221/Strata`](https://github.com/Niko1221/Strata) ([MIT](LICENSE)).
+- **Recurrent Core Architecture:** Inspired by and adapted from [`@jasontitus`](https://github.com/jasontitus)'s [`loopedqwen`](https://github.com/jasontitus/loopedqwen) (MIT).
+- **Compute Sponsor:** **[Vast.ai](https://vast.ai)** for the `$500` H200 compute grant covering Stage 1, Stage 2 RLVR, and full `64k` paired evaluation.
