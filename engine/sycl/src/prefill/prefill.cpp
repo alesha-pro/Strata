@@ -3,6 +3,7 @@
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/kprof.hpp"
 #include "strata/copy_queue.hpp"
 #include "strata/prefill/xmx_moe.hpp"
@@ -806,6 +807,7 @@ struct Prefill::Impl {
     std::vector<void*> owned;
     // chunk buffers
     float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr;
+    float *R_anchor = nullptr, *R_mprev = nullptr;   ///< looped adapter: pass-anchored residual and m_prev relay
     float* grs = nullptr;                    // F-1: the hyper-connection read's row scales (T x 4)
     uint16_t *xn16 = nullptr, *lo16 = nullptr;
     float* mixed = nullptr;
@@ -1662,6 +1664,8 @@ bool Prefill::carve(size_t T, void* alloc) {
     const bool reuse_hc = share_gate_workspace(layout_ok, T, m.g->n_expert, fused_layout(T, m.src != nullptr));
     // Embedding broadcast completes before the first block output uses bo.
     m.emb = reuse_hc ? nullptr : o.take<float>(T * N, ok); m.R = o.take<float>(T * D, ok);
+    m.R_anchor = strata::kernels::loop_adapter().loaded() ? o.take<float>(T * D, ok) : nullptr;
+    m.R_mprev = strata::kernels::loop_adapter().loaded() ? o.take<float>(T * D, ok) : nullptr;
     m.xn = gr_unfused() ? o.take<float>(T * D, ok) : nullptr;   // F-1: not needed (gr_mix_r reads R)
     m.grs = o.take<float>(T * HC, ok);
     m.xn16 = o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); m.lo = o.take<float>(T * LR, ok); m.lo16 = o.take<uint16_t>(T * LR, ok);
@@ -3027,10 +3031,13 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
         lap("step records");
+
+        const auto loop_plan = cyc_vis_ != nullptr ? cyc_vis_->steps : strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE);
+        const bool loop_on = strata::kernels::loop_adapter().loaded();
         int64_t kv_pending = -1;
         auto kv_prefetch_after = [&](int64_t layer, int64_t ordinal) -> bool {
             try {
-        if (!kv_prefetch || p0 <= 0) return true;
+        if (!kv_prefetch || p0 <= 0 || loop_on) return true;
             if (kv_pending >= 0) return true;   // one staging pool: the pending prefetch has not been consumed yet
             for (int64_t l = layer; l < LE; ++l) {
                 if (!core::is_qsa_layer(g, l)) continue;
@@ -3363,7 +3370,21 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
           std::exit(1);
         }
         };
-        for (int64_t l = LB; l < LE; ++l) {
+        for (size_t sidx = 0; sidx < loop_plan.size(); ++sidx) {
+            const strata::kernels::LoopStep& stp = loop_plan[sidx];
+            const int64_t l = stp.layer;
+            const int pass = stp.pass;
+            const int64_t gdn_index = stp.gdn_slot, qsa_index = stp.qsa_slot;
+            // ---- the looped adapter's pass entry points
+            if (stp.save_anchor_before) {
+                m.cs->memcpy(m.R_anchor, m.R, (size_t) T * HC * N * 4);
+            }
+            if (stp.run_workspace_entry) {
+                strata::kernels::loop_workspace_entry(m.R_anchor, m.R_mprev, m.R, pass - 1, (int) T, m.cs);
+            }
+            if (stp.run_cross_pass_mixer) {
+                strata::kernels::loop_cross_pass_mixer(m.R, m.R_mprev, m.R, pass - 1, stp.core_step, (int) T, m.cs);
+            }
             core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
             workload_trace::ContextGuard layer_context(p0, T, l);
             workload_trace::Scope layer_trace("prefill.layer", cs, T);
@@ -3535,14 +3556,32 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     };
                     pfh("mixed", m.mixed, T, N * 4);
                     if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
+                    if (loop_on && strata::kernels::loop_adapter().has_lora(pass, l, strata::kernels::LoopTarget::kGdnQkv))
+                        strata::kernels::loop_lora_add(m.mixed, (int) N, m.qkv, (int) C, pass, l,
+                                                       strata::kernels::LoopTarget::kGdnQkv, (int) T, m.cs);
                     pfh("qkv", m.qkv, T, C * 4);
                     if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
+                    if (loop_on && strata::kernels::loop_adapter().has_lora(pass, l, strata::kernels::LoopTarget::kGdnZ))
+                        strata::kernels::loop_lora_add(m.mixed, (int) N, m.z, (int) ZV, pass, l,
+                                                       strata::kernels::LoopTarget::kGdnZ, (int) T, m.cs);
                     pfh("z", m.z, T, ZV * 4);
                     if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                     if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                     pfh("ab", m.ab, T, 2 * HV * 4);
                     pt.mark(kPfGdnConv, cs);   // "gdn" is the projections in; the rest on their own lines
-                    gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
+                    const bool has_ab_l = loop_on &&
+                        (strata::kernels::loop_adapter().has_lora(pass, l, strata::kernels::LoopTarget::kGdnA) ||
+                         strata::kernels::loop_adapter().has_lora(pass, l, strata::kernels::LoopTarget::kGdnB));
+                    if (has_ab_l) {
+                        strata::kernels::loop_lora_add(m.mixed, (int) N, m.ab, (int) (2 * HV), pass, l,
+                                                       strata::kernels::LoopTarget::kGdnA, (int) T, m.cs);
+                        strata::kernels::loop_lora_add(m.mixed, (int) N, m.ab + HV, (int) (2 * HV), pass, l,
+                                                       strata::kernels::LoopTarget::kGdnB, (int) T, m.cs);
+                        strata::kernels::loop_gdn_ab_epilogue(m.ab, m.ab + HV, (const float*) wdt->data,
+                                                              (const float*) wsa->data, m.gate, m.beta, (int) HV, (int) T, m.cs);
+                    } else {
+                        gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
+                    }
                     gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
                     pfh("gate", m.gate, T, HV * 4);
                     pfh("beta", m.beta, T, HV * 4);
@@ -3555,7 +3594,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     pfh("state_rec", state, HV, (size_t) g.ssm_state_size * g.ssm_state_size * 4);
                     pt.mark(kPfGdnOut, cs);
                     if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y)) return false;
-                    ++gdn_index;
+                    if (loop_on && strata::kernels::loop_adapter().has_lora(pass, l, strata::kernels::LoopTarget::kGdnOut))
+                        strata::kernels::loop_lora_add_f16(m.y_h, (int) (ld_y ? ld_y : ZV), m.bo, (int) N, pass, l,
+                                                           strata::kernels::LoopTarget::kGdnOut, (int) T, m.cs);
                 } else if (half == 0) {
                     // ======================= QSA =======================
                     const core::QsaState& st = ss.qsa_states[qsa_index];
@@ -3571,6 +3612,15 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
                     if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
                     if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+                    if (loop_on && strata::kernels::loop_adapter().has_lora(pass, l, strata::kernels::LoopTarget::kQsaK))
+                        strata::kernels::loop_lora_add(m.mixed, (int) N, m.Kc, kKvW, pass, l,
+                                                       strata::kernels::LoopTarget::kQsaK, (int) T, m.cs);
+                    if (loop_on && strata::kernels::loop_adapter().has_lora(pass, l, strata::kernels::LoopTarget::kQsaV))
+                        strata::kernels::loop_lora_add(m.mixed, (int) N, m.Vc, kKvW, pass, l,
+                                                       strata::kernels::LoopTarget::kQsaV, (int) T, m.cs);
+                    if (loop_on && strata::kernels::loop_adapter().has_lora(pass, l, strata::kernels::LoopTarget::kQsaQ))
+                        strata::kernels::loop_lora_add(m.mixed, (int) N, m.Qf, kQFull, pass, l,
+                                                       strata::kernels::LoopTarget::kQsaQ, (int) T, m.cs);
                     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     rms_rows(m.Kc, (const float*) wkn->data, T * kNKv, kHeadDim, kHeadDim, EPS, m.cs);
@@ -3899,7 +3949,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
-                    ++qsa_index;
+                    if (loop_on && strata::kernels::loop_adapter().has_lora(pass, l, strata::kernels::LoopTarget::kQsaO))
+                        strata::kernels::loop_lora_add_f16(m.attn_h, (int) (ld_a ? ld_a : kQW), m.bo, (int) N, pass, l,
+                                                           strata::kernels::LoopTarget::kQsaO, (int) T, m.cs);
                     if (!kv_prefetch_after(l + 1, qsa_index)) return false;
                 } else {
                     // ======================= MoE =======================
@@ -3924,13 +3976,28 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     float* out_sg = write_pair ? m.pieces[m.pair_index].sg : m.sg;
                     pt.mark(kPfRouter, cs);
                     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    if (loop_on && strata::kernels::loop_adapter().has_lora(pass, l, strata::kernels::LoopTarget::kMoeGate))
+                        strata::kernels::loop_lora_add(m.mixed, (int) N, m.logits, (int) m.g->n_expert, pass, l,
+                                                       strata::kernels::LoopTarget::kMoeGate, (int) T, m.cs);
                     route(m.logits, m.ids, out_w, T, m.g->n_expert, m.cs);
                     // the shared expert and its scalar gate
                     if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
                     if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
+                    if (loop_on && strata::kernels::loop_adapter().has_lora(pass, l, strata::kernels::LoopTarget::kShGate))
+                        strata::kernels::loop_lora_add(m.mixed, (int) N, m.sgate, kFF, pass, l,
+                                                       strata::kernels::LoopTarget::kShGate, (int) T, m.cs);
+                    if (loop_on && strata::kernels::loop_adapter().has_lora(pass, l, strata::kernels::LoopTarget::kShUp))
+                        strata::kernels::loop_lora_add(m.mixed, (int) N, m.sup, kFF, pass, l,
+                                                       strata::kernels::LoopTarget::kShUp, (int) T, m.cs);
                     swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs);
                     if (!native_proj(m.gemm, wsd, m.sh_h, out_shared, T, v.name("ffn_down_shexp.weight"), err))
                         return false;
+                    if (loop_on && strata::kernels::loop_adapter().has_lora(pass, l, strata::kernels::LoopTarget::kShDown))
+                        strata::kernels::loop_lora_add_f16(m.sh_h, kFF, out_shared, (int) N, pass, l,
+                                                           strata::kernels::LoopTarget::kShDown, (int) T, m.cs);
+                    if (loop_on && stp.save_mprev_after) {
+                        m.cs->memcpy(m.R_mprev, m.R, (size_t) T * D * 4);
+                    }
                     if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
                     m.gemm.bf16(m.mixed_bf, (const uint16_t*)wgi->data, out_sg, T, 1, N);
                     if (m.mixed_bf_lo)
