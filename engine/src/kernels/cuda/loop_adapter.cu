@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <initializer_list>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -215,6 +216,17 @@ int clamp_slot(int idx, int n_slots, int max_slot) {
     int cap = n_slots - 1;
     if (max_slot >= 0) cap = std::min(cap, max_slot);
     return std::max(0, std::min(idx, cap));
+}
+
+// The row count of a group of per-pass slot tables (pass and rem), each [n_slots, width] with n_slots >= 1; 0 when
+// any table has another shape (the fold indexes every table with the first one's slots).
+int slot_rows(int64_t width, std::initializer_list<const HostTensor*> tables) {
+    const HostTensor* t0 = *tables.begin();
+    if (t0->shape.size() != 2 || t0->shape[0] < 1 || t0->shape[1] != width) return 0;
+    for (const HostTensor* t : tables) {
+        if (t->shape != t0->shape) return 0;
+    }
+    return (int) t0->shape[0];
 }
 
 struct WorkspaceEntryDev {
@@ -640,9 +652,12 @@ bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTe
     if (per_pass && p_idx >= 0 && rem_idx >= 0) {
         auto itp = tensors.find(pfx + ".pass_delta");
         auto itr = tensors.find(pfx + ".rem_delta");
-        if (itp != tensors.end() && itr != tensors.end() && itp->second.shape.size() == 2 &&
-            itp->second.shape[1] == rank) {
-            const int ns = (int) itp->second.shape[0];
+        if (itp != tensors.end() && itr != tensors.end()) {
+            const int ns = slot_rows(rank, {&itp->second, &itr->second});
+            if (ns == 0) {
+                err = "loop_adapter: " + pfx + ".pass_delta / .rem_delta must both be [n_slots, rank]";
+                return false;
+            }
             const int pi = clamp_slot(p_idx, ns, max_slot);
             const int ri = clamp_slot(rem_idx, ns, max_slot);
             for (int r = 0; r < rank; ++r) {
@@ -727,7 +742,13 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
             std::vector<float> gm = gmb->data;
             if (per_pass_cond && it_gsp != tensors.end() && it_gsr != tensors.end() && it_gmp != tensors.end() &&
                 it_gmr != tensors.end()) {
-                const int nsl = (int) it_gsp->second.shape[0];
+                const int nsl = slot_rows(cfg.hc_dim, {&it_gsp->second, &it_gsr->second, &it_gmp->second,
+                                                       &it_gmr->second});
+                if (nsl == 0) {
+                    err = "loop_adapter: workspace_entry.g_{state,mix}_{pass,rem} must all be [n_slots, hc_dim]";
+                    st.reset();
+                    return false;
+                }
                 const int pi = clamp_slot(p_idx, nsl, max_slot);
                 const int ri = clamp_slot(rem_idx, nsl, max_slot);
                 for (int64_t j = 0; j < cfg.hc_dim; ++j) {
@@ -782,7 +803,13 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
             std::vector<float> dv = dk->data;
             if (per_pass_cond && it_gp != tensors.end() && it_gr != tensors.end() && it_dp != tensors.end() &&
                 it_dr != tensors.end()) {
-                const int nsl = (int) it_gp->second.shape[0];
+                const int nsl = slot_rows(cfg.hc_dim, {&it_gp->second, &it_gr->second, &it_dp->second,
+                                                       &it_dr->second});
+                if (nsl == 0) {
+                    err = "loop_adapter: " + pfx + "{gamma,dkappa}_{pass,rem} must all be [n_slots, hc_dim]";
+                    st.reset();
+                    return false;
+                }
                 const int pi = clamp_slot(p_idx, nsl, max_slot);
                 const int ri = clamp_slot(rem_idx, nsl, max_slot);
                 for (int64_t j = 0; j < cfg.hc_dim; ++j) {

@@ -62,7 +62,7 @@ struct LoopAdapter {
     int core_start = 16;           ///< inclusive
     int core_end = 32;             ///< exclusive
     int coda_lora_layers = 8;      ///< layers [core_end, core_end + coda_lora_layers)
-    int t_max = 3;                 ///< checkpoint trained T_max (for slot clamping)
+    int t_max = 0;                 ///< checkpoint trained T_max: slots clamp at t_max - 2 (below 2, or null: no clamp)
     float lora_alpha = 32.0f;
     float cd_omega = 0.0f;
     int64_t n_layers = 48;
