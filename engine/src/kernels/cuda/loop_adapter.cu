@@ -2,6 +2,7 @@
 #include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -24,7 +25,9 @@ namespace {
 constexpr int kChunkTok = 256;
 constexpr int kMaxRank = 128;
 constexpr int kMaxDevices = 16;
-constexpr int kCublasMinTok = 8;
+// cuBLAS only past the widest verify window: a window takes the per-row kernels at every width, so a row's bits do
+// not depend on how many drafts share it.
+constexpr int kCublasMinTok = kVerifyLongT + 1;
 constexpr float kRmsEps = 1e-6f;
 
 struct HostTensor {
