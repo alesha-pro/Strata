@@ -5087,6 +5087,13 @@ int main(int argc, char** argv) {
             o.lookup_max_t = fix.lookup_max_t;
         }
     }
+    // --loop-adapter turns the batched GDN commit off (verify.cpp: commit_batch_eff), and the per-layer commit holds
+    // kVerifyMaxT rows: a wider lookup window failed every request ("verify commit: windows past 8 tokens").  Clamp it.
+    if (!o.loop_adapter.empty() && o.lookup_max_t > (int) strata::kernels::kVerifyMaxT) {
+        std::fprintf(stderr, "strata generate: --loop-adapter runs without the batched GDN commit: --lookup-max-t %d is clamped to %d\n",
+                     o.lookup_max_t, (int) strata::kernels::kVerifyMaxT);
+        o.lookup_max_t = (int) strata::kernels::kVerifyMaxT;
+    }
     if (o.lookup_max_t > 0 && o.suffix_draft > 0 && o.spec >= 2) {
         if (o.mtp_max_t == 0) o.mtp_max_t = o.spec;
         o.spec = std::max(o.spec, std::min(o.lookup_max_t, strata::kernels::kVerifyLongT));
