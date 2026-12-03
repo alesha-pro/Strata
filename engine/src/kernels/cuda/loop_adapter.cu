@@ -797,6 +797,11 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
             if (!mx.g_eff[(size_t) p_idx] || !mx.dk_eff[(size_t) p_idx]) { st.reset(); return false; }
         }
     }
+    if (tensors.count("core_steps." + std::to_string(core_len) + ".mixer.norm.weight") != 0) {
+        err = "loop_adapter: the checkpoint has more core steps than core_end - core_start = " + std::to_string(core_len);
+        st.reset();
+        return false;
+    }
 
     // 3. Core per-pass LoRAs
     const size_t n_tgt = (size_t) LoopTarget::kCount;
@@ -842,6 +847,14 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
                 if (dst.in_dim > max_in_dim) max_in_dim = dst.in_dim;
             }
         }
+    }
+    const std::string coda_next = "coda." + std::to_string(cfg.coda_lora_layers) + ".";
+    auto it_cn = tensors.lower_bound(coda_next);
+    if (it_cn != tensors.end() && it_cn->first.compare(0, coda_next.size(), coda_next) == 0) {
+        err = "loop_adapter: the checkpoint has more coda LoRA layers than the " + std::to_string(cfg.coda_lora_layers) +
+              " it would load (coda_lora_layers, or the layers after core_end)";
+        st.reset();
+        return false;
     }
 
     // 5. Fixed scratch buffers + cuBLAS handle for fast batched prefill
@@ -927,21 +940,25 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
             std::string jtxt((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
             JsonVal jroot;
             if (parse_json(jtxt, jroot) && jroot.type == JsonVal::kObj) {
+                // ckpt_*.json nests the fields under "loop_config"; a flat file keeps them at the top level.
+                auto it_lc = jroot.obj.find("loop_config");
+                const JsonVal& jc =
+                    (it_lc != jroot.obj.end() && it_lc->second.type == JsonVal::kObj) ? it_lc->second : jroot;
                 auto get_int = [&](const char* k, int& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kNum) dst = (int) it->second.num;
+                    auto it = jc.obj.find(k);
+                    if (it != jc.obj.end() && it->second.type == JsonVal::kNum) dst = (int) it->second.num;
                 };
                 auto get_flt = [&](const char* k, float& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kNum) dst = (float) it->second.num;
+                    auto it = jc.obj.find(k);
+                    if (it != jc.obj.end() && it->second.type == JsonVal::kNum) dst = (float) it->second.num;
                 };
                 auto get_bool = [&](const char* k, bool& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kBool) dst = it->second.b;
+                    auto it = jc.obj.find(k);
+                    if (it != jc.obj.end() && it->second.type == JsonVal::kBool) dst = it->second.b;
                 };
                 auto get_str = [&](const char* k, std::string& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kStr) dst = it->second.str;
+                    auto it = jc.obj.find(k);
+                    if (it != jc.obj.end() && it->second.type == JsonVal::kStr) dst = it->second.str;
                 };
                 get_int("core_start", cfg.core_start);
                 get_int("core_end", cfg.core_end);
