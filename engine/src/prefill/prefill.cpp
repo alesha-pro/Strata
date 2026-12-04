@@ -4643,7 +4643,39 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             return false;
         }
 
-        const auto loop_plan = cyc_vis_ != nullptr ? cyc_vis_->steps : strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE);
+        std::vector<strata::kernels::LoopStep> loop_plan = cyc_vis_ != nullptr ? cyc_vis_->steps : strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE);
+        // STRATA_LOOP_PREFILL_SINGLE (default on while probing): the prompt runs single-pass — the loop
+        // adapter steers generation only.  The looped prompt re-prefill measured 17x slower than stock
+        // (85k tokens in 417 s): the extra core passes ran their full layer stack plus the workspace
+        // entry/mixer kernels per chunk.  =0 restores the looped prompt plan.
+        static const bool loop_prefill_single = [] {
+            const char* v = std::getenv("STRATA_LOOP_PREFILL_SINGLE");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        if (strata::kernels::loop_adapter().loaded() && loop_prefill_single) {
+            std::vector<strata::kernels::LoopStep> single;
+            single.reserve(loop_plan.size());
+            for (const auto& stp : loop_plan) if (stp.pass == 0) single.push_back(stp);
+            if (!single.empty() && single.size() < loop_plan.size()) {
+                loop_plan.swap(single);
+                // the same materialization/pending normalization build_loop_schedule applies to its plan
+                for (size_t idx = 0; idx < loop_plan.size(); ++idx) {
+                    strata::kernels::LoopStep& cur = loop_plan[idx];
+                    const bool next_needs_r = (idx + 1 < loop_plan.size()) &&
+                        (loop_plan[idx + 1].run_workspace_entry || loop_plan[idx + 1].run_cross_pass_mixer ||
+                         loop_plan[idx + 1].save_anchor_before);
+                    const bool stage_exit = (idx + 1 == loop_plan.size() && LE < g.n_layers);
+                    cur.materialize_after = (cur.layer == g.n_layers - 1 && cur.pass == 0) || stage_exit ||
+                                            cur.save_anchor_after || cur.save_mprev_after || next_needs_r;
+                    cur.pending_before = (idx > 0) && !loop_plan[idx - 1].materialize_after;
+                }
+                static const bool said = [] {
+                    std::fprintf(stderr, "strata: STRATA_LOOP_PREFILL_SINGLE: the prompt runs single-pass, the loop steers generation only\n");
+                    return true;
+                }();
+                (void) said;
+            }
+        }
         const bool loop_on = strata::kernels::loop_adapter().loaded();
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
