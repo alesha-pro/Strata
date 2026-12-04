@@ -8,7 +8,7 @@ namespace strata::kernels {
 inline unsigned w2_3090_mask() {
     static const unsigned requested = [] {
         const char* p = std::getenv("STRATA_W2_3090");
-        return p ? static_cast<unsigned>(std::strtoul(p, nullptr, 0)) : 0u;
+        return p ? static_cast<unsigned>(std::strtoul(p, nullptr, 0)) : 20u;
     }();
     if (!requested) return 0;
 
