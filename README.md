@@ -43,10 +43,14 @@ cd Strata
 # Main CUDA engine (sm_86 for RTX 3090; adjust CMAKE_CUDA_ARCHITECTURES for your GPU)
 cmake -B build -S engine -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_CUDA=ON \
+  -DSTRATA_GEOMETRY=q4_lite \
   -DCMAKE_CUDA_ARCHITECTURES=86 \
   -DCUDAToolkit_ROOT=/usr/local/cuda \
   -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
-cmake --build build -j
+cmake --build build -j --target strata
+# STRATA_ENABLE_CUDA defaults to OFF (no `strata` target without it), and STRATA_GEOMETRY defaults to
+# flash_next; Qwen4-35B-A3B needs the q4_lite kernels.
 
 # Optional CPU Vision encoder (0 MiB VRAM)
 cmake -B build-vision -S terminal/tools/vision -DCMAKE_BUILD_TYPE=Release
@@ -60,16 +64,21 @@ Download `UD-IQ4_XS` (both shards), `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, and `mmpr
 ```bash
 # 1. Extract 40-layer trunk GGUF (leaves blk.40 MTP and per_layer_token_embd out)
 python3 terminal/tools/qwen4_split_gguf.py \
-  --in Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --gguf Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --out Qwen4-35B-A3B-UD-IQ4_XS-trunk40.gguf
 
-# 2. Pack runtime experts directory (pack-trunk40) and expert profile
-#    using Strata packer / terminal tools (see terminal/tools/qwen4_intake.py)
+# 2. Pack the trunk (expert pack + tokenizer) and write a 40x256 expert profile
+python3 terminal/tools/iq_pack.py \
+  --gguf Qwen4-35B-A3B-UD-IQ4_XS-trunk40.gguf \
+  --out UD-IQ4_XS/pack-trunk40 --compat-bf16
+python3 terminal/tools/qwen4_profile.py expert-profile-40x256.bin
 
 # 3. Build native Qwen4 MTP runtime pack (Q4_0 experts + 40.5K EN draft vocab)
 python3 terminal/tools/qwen4_mtp_rt.py \
-  --mtp-gguf MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf \
-  --out MTP/rt-q4_0-dvocab
+  --gguf MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf \
+  --out MTP/rt-q4_0-dvocab --experts q4_0
+# the English draft vocabulary (40,525 ids; Qwen4 shares Qwen3.8's tokenizer)
+cp terminal/data/draft_vocab_en.bin MTP/rt-q4_0-dvocab/draft_vocab.bin
 ```
 
 ### 3. Launch (256K `int8` KV + Native MTP + CPU Vision, 1x RTX 3090)
