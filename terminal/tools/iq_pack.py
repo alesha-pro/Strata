@@ -419,10 +419,11 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
                 return 1
             for name, shape, kind, data, dst_bytes, rec in parts:
                 ne0, ne1 = int(shape[0]), int(shape[1])
-                rec = {"name": name, "shard": p.name, **rec, "source_tensor": src_name, "source_sha256": src_sha}
-                records.append(rec)
-                if "--compat-bf16" in rec["method"]:
-                    converted.append({"name": name, "source_type": t.type_name, "bytes": len(data)})
+                if rec is not None:   # None: the part is the source's bytes, nothing converted (as above)
+                    rec = {"name": name, "shard": p.name, **rec, "source_tensor": src_name, "source_sha256": src_sha}
+                    records.append(rec)
+                    if "--compat-bf16" in rec["method"]:
+                        converted.append({"name": name, "source_type": t.type_name, "bytes": len(data)})
                 rows.append([name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
                              "0", "0", "0", "1"] + ["0"] * 7)
                 fo.write(data)
