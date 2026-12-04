@@ -9768,6 +9768,36 @@ int main(int argc, char** argv) {
             if (free_b < ((size_t) 16 << 20))
                 give = std::max<int64_t>(give, ++zero_reads <= 2 ? 1ll << 30 : xcache.bytes() / 4);
             const int64_t keep_bytes = xcache.bytes() - give;
+            // LOCAL FIX (2026-12-05): the serve prompt path borrows the cache's tail for its chunk buffers, a
+            // loan sized by Prefill::bytes_needed.  A cache shrunk for the reserve cannot lend a full chunk:
+            // at 392 of the 3666 planned slots the prompt path gave up the loan and streamed every expert
+            // from the model file - measured 681 tok/s against 3044 with the loan.  In serve the reserve is
+            // best-effort: refuse a shrink that crosses the planned size, log it, and let the runtime's own
+            // eviction hold the cards' floor.  STRATA_CACHE_MIN_SLOTS=N allows shrinking down to N slots;
+            // =0 restores the old behavior.
+            int64_t floor_slots = (auto_cache && o.serve) ? (int64_t) o.expert_cache : 0;
+            if (const char* min_env = std::getenv("STRATA_CACHE_MIN_SLOTS")) {
+                const long long v = std::atoll(min_env);
+                if (v <= 0) floor_slots = 0;
+                else if (floor_slots == 0 || v < floor_slots) floor_slots = (int64_t) v;
+            }
+            if (floor_slots > 0) {
+                int64_t floor_bytes = 0;
+                if (sized_slots.empty()) {
+                    floor_bytes = floor_slots * (int64_t) strata::kernels::cpu::expert_layout().max_blob;
+                } else {
+                    const int64_t keep_n = std::min<int64_t>(floor_slots, (int64_t) sized_slots.size());
+                    for (int64_t i = 0; i < keep_n; ++i)
+                        floor_bytes += strata::core::ExpertCache::slot_stride(sized_slots[(size_t) i], slot_guard);
+                }
+                if (keep_bytes < floor_bytes) {
+                    std::fprintf(stderr, "strata generate: the %d MiB reserve would shrink the expert cache below the serve "
+                                         "prompt path's loan (free after the write %lld MiB, wanted %lld MiB): keeping %d slots; "
+                                         "the cards' floor is the runtime's (STRATA_CACHE_MIN_SLOTS=0 restores the shrink)\n",
+                                 o.vram_reserve_mib, (long long) (free_b >> 20), (long long) (want >> 20), o.expert_cache);
+                    break;
+                }
+            }
             std::fprintf(stderr, "strata generate: only %lld MiB free once the slots are written (need %lld MiB: reserve %d MiB + %lld MiB post-cache); "
                                  "shrinking the expert cache\n", (long long) (free_b >> 20), (long long) (want >> 20),
                          o.vram_reserve_mib, (long long) ((pipe_first + post_cache_extra_b) >> 20));
