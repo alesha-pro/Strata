@@ -49,7 +49,7 @@ cmake -B build -S engine -G Ninja \
 cmake --build build -j
 
 # Optional CPU Vision encoder (0 MiB VRAM)
-cmake -B build-vision -S engine/vision -DCMAKE_BUILD_TYPE=Release
+cmake -B build-vision -S terminal/tools/vision -DCMAKE_BUILD_TYPE=Release
 cmake --build build-vision -j
 ```
 
