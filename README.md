@@ -40,17 +40,30 @@ Pure `T=1` decode (MTP off) on `UD-IQ4_XS` improved from **165.6 tok/s** (baseli
 git clone https://github.com/alesha-pro/Strata.git
 cd Strata
 
-# Main CUDA engine (sm_86 for RTX 3090; adjust CMAKE_CUDA_ARCHITECTURES for your GPU)
+# Main CUDA engine (sm_86 for RTX 3090; adjust CMAKE_CUDA_ARCHITECTURES for your GPU).
+# STRATA_ENABLE_CUDA is OFF by default: without it cmake builds a CPU-only engine and only warns that
+# -DCUDAToolkit_ROOT / -DCMAKE_CUDA_COMPILER were unused.
+# STRATA_GEOMETRY=q4_lite is this model's shape (2048 hidden, 40 trunk layers, 16:2 heads, 32 GDN value
+# heads, 256 experts top-8, ff 512, hyper-connection rank 256).  With the default flash_next geometry the
+# engine refuses the model at load ("the kernels are compiled for 48 / 2560"); qwen4_intake.py reports this
+# as verdict "case B".
 cmake -B build -S engine -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_ARCHITECTURES=86 \
+  -DSTRATA_ENABLE_CUDA=ON \
+  -DSTRATA_GEOMETRY=q4_lite \
   -DCUDAToolkit_ROOT=/usr/local/cuda \
   -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
-cmake --build build -j
+# CUDA 13.4 rejects newer distro compilers (gcc 16 on Arch): add
+#   -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-15
+# Build the `strata` target explicitly: a full build also builds tools/strata-device, which currently fails
+# to link (undefined reference to strata::kernels::cpu::expert_layout) and leaves the documented command
+# exiting non-zero even though the engine links fine.
+cmake --build build --target strata -j
 
-# Optional CPU Vision encoder (0 MiB VRAM)
+# Optional CPU Vision encoder (0 MiB VRAM); the binary lands at build-vision/bin/strata-vision
 cmake -B build-vision -S terminal/tools/vision -DCMAKE_BUILD_TYPE=Release
-cmake --build build-vision -j
+cmake --build build-vision --target strata-vision -j
 ```
 
 ### 2. Prepare `Qwen4-35B-A3B` Weights
@@ -60,17 +73,29 @@ Download `UD-IQ4_XS` (both shards), `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, and `mmpr
 ```bash
 # 1. Extract 40-layer trunk GGUF (leaves blk.40 MTP and per_layer_token_embd out)
 python3 terminal/tools/qwen4_split_gguf.py \
-  --in Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --gguf Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --out Qwen4-35B-A3B-UD-IQ4_XS-trunk40.gguf
 
-# 2. Pack runtime experts directory (pack-trunk40) and expert profile
-#    using Strata packer / terminal tools (see terminal/tools/qwen4_intake.py)
+# 2. Pack the trunk: index/dense/tokenizer; the experts are read from the GGUF in place
+python3 terminal/tools/iq_pack.py \
+  --gguf Qwen4-35B-A3B-UD-IQ4_XS-trunk40.gguf \
+  --out UD-IQ4_XS/pack-trunk40 --compat-bf16
 
-# 3. Build native Qwen4 MTP runtime pack (Q4_0 experts + 40.5K EN draft vocab)
+# 3. Expert-cache profile for this model's 40 x 256 (10,240 pairs).  Without a traced profile pass
+#    --no-base: the shipped data/expert-profile.bin is Flash-Next's 48 x 512.
+python3 terminal/tools/make_profile.py \
+  --pack UD-IQ4_XS/pack-trunk40 --no-base \
+  --out expert-profile-40x256.bin
+
+# 4. Build native Qwen4 MTP runtime pack (Q4_0 experts + 40.5K EN draft vocab)
 python3 terminal/tools/qwen4_mtp_rt.py \
-  --mtp-gguf MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf \
-  --out MTP/rt-q4_0-dvocab
+  --gguf MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf \
+  --out MTP/rt-q4_0-dvocab --experts q4_0
+# `--mtp-q4 all` needs the draft head's token subset and the tool does not write it:
+cp terminal/data/draft_vocab_en.bin MTP/rt-q4_0-dvocab/draft_vocab.bin
 ```
+
+`make_profile.py` takes the 40 x 256 shape from `--pack` only with [alesha-pro/Strata#11](https://github.com/alesha-pro/Strata/pull/11); before that it carries the shape as a `N_LAYER, N_EXPERT = 48, 512` constant, so either patch that line to `40, 256` or pass `--n-layer 40 --n-expert 256` once the change is in. A profile written with the constant left alone claims 48 layers and the engine refuses it.
 
 ### 3. Launch (256K `int8` KV + Native MTP + CPU Vision, 1x RTX 3090)
 
@@ -79,11 +104,22 @@ CUDA_VISIBLE_DEVICES=0 ./build/strata \
   --pack UD-IQ4_XS/pack-trunk40 \
   --native Qwen4-35B-A3B-UD-IQ4_XS-trunk40.gguf \
   --ple-gguf Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf \
-  --ple-io ram --kv int8 --max-context 262144 --vram-reserve-mib 64 \
+  --ple-io ram --kv int8 --max-context 262144 \
   --expert-profile expert-profile-40x256.bin --expert-cache 10240 \
   --mtp MTP/rt-q4_0-dvocab --mtp-hnorm stream --mtp-q4 all \
   --spec 4 --spec-min-p 0.35 --prefill 512 --vision --serve
 ```
+
+The engine's `--serve` speaks a line protocol; the OpenAI/Anthropic endpoint is the Python front, which reads the same flags from a JSON config (`exe`, `args`, `tokenizer: <pack>/tokenizer`, `model_name`, `host`, `port`):
+
+```bash
+PATH=$PWD/build-vision/bin:$PATH terminal/.venv/bin/python terminal/serve/server.py \
+  --engine strata --config strata-qwen4.json --port 8081
+```
+
+`--vram-reserve-mib` is not a flag in this engine (0.1.70-era `--help`); the VRAM knob that matters is `--expert-cache`, and 10,240 slots already lands at 23.7 of 24.0 GiB with the 256K `int8` window.
+
+Measured on this Quickstart, 1x RTX 3090 at a 320 W cap, CUDA 13.4.92, driver 615.78.08: 225-249 tok/s decode on prose/code (14-prompt mixed corpus, mean 229.7), 2,413-2,490 tok/s prefill at ~1-1.5k-token prompts, 23,702 MiB VRAM, MTP accepting 52-58% of drafts. Arabic decodes at 150-161 tok/s — draft acceptance drops to ~10-20% on Arabic text, which is worth knowing before reading that as a regression. Detail and the CUDA-13.4-specific corrections are in [Niko1221/Strata#7832](https://github.com/Niko1221/Strata/issues/7832).
 
 ---
 
