@@ -130,6 +130,7 @@
 #include "strata/program/conv_cache.hpp"
 #include "strata/program/split_rules.hpp"
 #include "strata/program/stage_reserve.hpp"
+#include "strata/program/cache_floor.hpp"
 #include "strata/program/split_walk.hpp"
 #include "strata/program/gpu_report.hpp"
 #include "strata/prefill/loan_rules.hpp"
@@ -9768,6 +9769,38 @@ int main(int argc, char** argv) {
             if (free_b < ((size_t) 16 << 20))
                 give = std::max<int64_t>(give, ++zero_reads <= 2 ? 1ll << 30 : xcache.bytes() / 4);
             const int64_t keep_bytes = xcache.bytes() - give;
+            // The serve prompt path borrows the cache's tail for its chunk buffers, a loan sized by
+            // Prefill::bytes_needed, and a cache shrunk for the reserve cannot lend a full one: at 392 of the
+            // 3666 planned slots the prompt path gave up the loan and streamed every expert from the model file
+            // - measured 681 tok/s against 3044 with the loan.  So the floor is OPT-IN: STRATA_CACHE_MIN_SLOTS=N
+            // keeps the cache at N slots, but only while the mandatory tail (pipe_first + post_cache_extra_b)
+            // still fits in VRAM after the write.  Default is the previous release's shrink; mandatory
+            // allocations always beat the floor (with 64 MiB free and a 256 MiB tail, a floor over the whole
+            // plan would breakout before the shrink and starve the engine, the reserve being the expendable
+            // part).  The decision is pinned by tests/program/cache_floor_test.cpp.
+            const int64_t cur_slots = (int64_t) o.expert_cache;
+            const int64_t floor_slots =
+                strata::program::cache_floor::resolve_floor_slots(std::getenv("STRATA_CACHE_MIN_SLOTS"), cur_slots);
+            int64_t floor_bytes = 0;
+            if (floor_slots > 0) {
+                if (sized_slots.empty()) {
+                    floor_bytes = floor_slots * (int64_t) strata::kernels::cpu::expert_layout().max_blob;
+                } else {
+                    for (int64_t i = 0; i < floor_slots; ++i)
+                        floor_bytes += strata::core::ExpertCache::slot_stride(sized_slots[(size_t) i], slot_guard);
+                }
+            }
+            if (!strata::program::cache_floor::shrink_allowed(floor_slots > 0, keep_bytes, floor_bytes,
+                                                              (int64_t) free_b, pipe_first + post_cache_extra_b)) {
+                std::fprintf(stderr, "strata generate: the %d MiB reserve would shrink the expert cache below "
+                                     "STRATA_CACHE_MIN_SLOTS=%lld (free after the write %lld MiB, wanted %lld MiB): "
+                                     "keeping %lld slots; the %lld MiB mandatory tail still fits, so the reserve is "
+                                     "the one that yields (STRATA_CACHE_MIN_SLOTS=0 restores the shrink)\n",
+                             o.vram_reserve_mib, (long long) floor_slots, (long long) (free_b >> 20),
+                             (long long) (want >> 20), (long long) cur_slots,
+                             (long long) ((pipe_first + post_cache_extra_b) >> 20));
+                break;
+            }
             std::fprintf(stderr, "strata generate: only %lld MiB free once the slots are written (need %lld MiB: reserve %d MiB + %lld MiB post-cache); "
                                  "shrinking the expert cache\n", (long long) (free_b >> 20), (long long) (want >> 20),
                          o.vram_reserve_mib, (long long) ((pipe_first + post_cache_extra_b) >> 20));
