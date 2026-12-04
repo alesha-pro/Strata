@@ -98,7 +98,7 @@ namespace {
 bool loop_prefill_ws_on() {
     static const bool single = [] {
         const char* v = std::getenv("STRATA_LOOP_PREFILL_SINGLE");
-        return v == nullptr || std::atoi(v) != 0;
+        return v != nullptr && std::atoi(v) != 0;   // opt-in: the single-pass prompt loses the pass-1 prompt KV
     }();
     return strata::kernels::loop_adapter().loaded() && !single;
 }
@@ -4656,13 +4656,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
 
         std::vector<strata::kernels::LoopStep> loop_plan = cyc_vis_ != nullptr ? cyc_vis_->steps : strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE);
-        // STRATA_LOOP_PREFILL_SINGLE (default on while probing): the prompt runs single-pass — the loop
-        // adapter steers generation only.  The looped prompt re-prefill measured 17x slower than stock
-        // (85k tokens in 417 s): the extra core passes ran their full layer stack plus the workspace
-        // entry/mixer kernels per chunk.  =0 restores the looped prompt plan.
+        // STRATA_LOOP_PREFILL_SINGLE (opt-in, default off): the prompt runs pass-0 only - the loop adapter
+        // steers generation only.  The 17x re-prefill that motivated it was the expert cache shrinking to
+        // 392 slots, not the looped prompt itself: with the cache floor fixed the full loop reads 46k at
+        // 2310 tok/s and 60k at 2269.  It stays as an opt-in for short prompts, but it is NOT the default:
+        // pass 1's QSA slots then hold no prompt KV, and long-context retrieval regresses - a 46k needle
+        // prompt kept 1 of 3 codes (the 12k one invented its answers).  =1 enables it.
         static const bool loop_prefill_single = [] {
             const char* v = std::getenv("STRATA_LOOP_PREFILL_SINGLE");
-            return v == nullptr || std::atoi(v) != 0;
+            return v != nullptr && std::atoi(v) != 0;
         }();
         if (strata::kernels::loop_adapter().loaded() && loop_prefill_single) {
             std::vector<strata::kernels::LoopStep> single;
@@ -4682,7 +4684,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     cur.pending_before = (idx > 0) && !loop_plan[idx - 1].materialize_after;
                 }
                 static const bool said = [] {
-                    std::fprintf(stderr, "strata: STRATA_LOOP_PREFILL_SINGLE: the prompt runs single-pass, the loop steers generation only\n");
+                    std::fprintf(stderr, "strata: STRATA_LOOP_PREFILL_SINGLE=1: the prompt runs pass-0 only - pass 1's QSA slots hold no prompt KV, so long-context retrieval can regress\n");
                     return true;
                 }();
                 (void) said;
