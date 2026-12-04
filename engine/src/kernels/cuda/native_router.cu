@@ -164,23 +164,15 @@ __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict
     float values[V];
 #pragma unroll
     for (int i = 0; i < V; ++i) values[i] = logits[lane + i * 32];
-    float maximum = -INFINITY;
-#pragma unroll
-    for (int i = 0; i < V; ++i) maximum = max(maximum, values[i]);
-    maximum = warp_max(maximum);
-    float sum = 0.0f;
+    // Top-K directly on logits (exp is monotonic; 1/sum_all cancels identically in top-K renorm).
+    // Unrolled register mask avoids dynamic values[expert/32] local-memory spill!
 #pragma unroll
     for (int i = 0; i < V; ++i) {
-        values[i] = expf(values[i] - maximum);
-        sum += values[i];
-    }
-    const float reciprocal = 1.0f / warp_sum(sum);
-#pragma unroll
-    for (int i = 0; i < V; ++i) {
-        values[i] *= reciprocal;
         if (__isnanf(values[i])) values[i] = -FLT_MAX;
     }
-    float selected = 0.0f, selected_sum = 0.0f;
+    float sel_logit = -FLT_MAX;
+    float top0_logit = -FLT_MAX;
+#pragma unroll
     for (int rank = 0; rank < K; ++rank) {
         float best = values[0];
         int expert = lane;
@@ -194,16 +186,23 @@ __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict
             const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
             if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
         }
+        if (rank == 0) top0_logit = best;
         if ((expert & 31) == lane) {
-            values[expert / 32] = -INFINITY;
+#pragma unroll
+            for (int i = 0; i < V; ++i) {
+                if (lane + i * 32 == expert) values[i] = -INFINITY;
+            }
             ids[rank] = expert;
-            selected_sum += best;
         }
-        if (rank == lane) selected = best;
+        if (rank == lane) sel_logit = best;
     }
-    selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
-    const float inverse_selected_sum = 1.0f / selected_sum;
-    if (lane < K) weights[lane] = selected * inverse_selected_sum;
+    // Softmax only over the K selected logits (8 expf instead of 256!)
+    const float w_raw = (lane < K) ? expf(sel_logit - top0_logit) : 0.0f;
+    float selected_sum = w_raw;
+#pragma unroll
+    for (int mask = 16; mask; mask >>= 1) selected_sum += __shfl_xor_sync(0xffffffffu, selected_sum, mask, 32);
+    selected_sum = max(selected_sum, 6.103515625e-5f);
+    if (lane < K) weights[lane] = w_raw / selected_sum;
 }
 bool valid(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
@@ -244,7 +243,7 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
         !valid(logits, (size_t) n_tok * n_expert * 4) || !valid(ids, (size_t) n_tok * k * 4) ||
         !valid(weights, (size_t) n_tok * k * 4))
         throw std::invalid_argument("native_router_topk: a stream, a supported (experts, k) and aligned buffers");
-    route_topk<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
+    route_topk<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, n_tok < 8 ? n_tok : 8), 0, static_cast<cudaStream_t>(stream)>>>(
         logits, ids, weights, n_tok);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));

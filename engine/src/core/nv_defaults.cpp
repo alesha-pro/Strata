@@ -69,6 +69,11 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_Q80_ROWS1", "1"},
             {"STRATA_EXP_MODE", "8"},
             {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
+            {"STRATA_QFUSE", "1"},
+            {"STRATA_SMALL_UNR", "3"},
+            {"STRATA_Q8_INPLACE", "1"},
+            {"STRATA_Q8_INPLACE_MIN_OUT", "1"},
+            {"STRATA_Q8_SM60_BPS", "6"},
         };
         if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
