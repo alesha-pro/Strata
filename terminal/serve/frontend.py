@@ -61,6 +61,8 @@ class ChatTemplate:
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
                                             extensions=["jinja2.ext.loopcontrols", _GenerationExtension])
         env.filters["tojson"] = tojson
+        if "items" not in env.filters:  # Jinja2 < 3.1 (e.g. Ubuntu 22.04 system python3 3.0.3) lacks built-in items filter used by Qwen4 tool templates
+            env.filters["items"] = lambda x: x.items() if hasattr(x, "items") else ()
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
         self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
