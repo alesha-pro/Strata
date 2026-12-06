@@ -169,7 +169,7 @@ constexpr int T_IQ2_XXS = (int) strata::quant::Type::IQ2_XXS, T_IQ2_XS = (int) s
 // These signed codebooks have no additive minimum. Down uses the same per-16
 // or per-32 decoder and activation scales as gate/up, four stages per block.
 __host__ __device__ constexpr bool iq_down_format(int t) {
-    return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S;
+    return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS;
 }
 // Turing (sm_75, STRATA_PF_FUSED_SM75): the i-quant gate/up formats and the IQ4_NL down that have a set-up instance of native_kernel there, one bit each (DevInfo::t75_set; a down's bits are
 // 8 up).  The kernels are the same source as sm_80+'s (the Turing MMAs are m8n8k16, mma32 / mma16 below); the block gets 64 KB of shared memory there, so a format is set up only if its
@@ -3014,7 +3014,8 @@ const DevInfo& dev_info() {
     if constexpr (kKqDownGeo) {
         int iq_occ = 1 << 20;
         if (d.ok && setup_one<T_IQ2_XXS, false>(iq_occ) && setup_one<T_IQ2_XS, false>(iq_occ) &&
-            setup_one<T_IQ2_S, false>(iq_occ) && setup_one<T_IQ3_XXS, false>(iq_occ) && setup_one<T_IQ3_S, false>(iq_occ))
+            setup_one<T_IQ2_S, false>(iq_occ) && setup_one<T_IQ3_XXS, false>(iq_occ) && setup_one<T_IQ3_S, false>(iq_occ) &&
+            setup_one<T_IQ4_XS, false>(iq_occ))
             d.occ_iq_down = iq_occ;
     }
     // STRATA_PF_FUSED_Q50=1 (opt-in on CUDA, off by default): the Q5_0 down projections (UD-IQ4_XS v31: 33 of 48 layers, which have
@@ -4077,6 +4078,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                 case T_IQ2_S: launch<T_IQ2_S, false>(ww, grid, b, g, tb, ha, src, nullptr, dm, s); break;
                 case T_IQ3_XXS: launch<T_IQ3_XXS, false>(ww, grid, b, g, tb, ha, src, nullptr, dm, s); break;
                 case T_IQ3_S: launch<T_IQ3_S, false>(ww, grid, b, g, tb, ha, src, nullptr, dm, s); break;
+                case T_IQ4_XS: launch<T_IQ4_XS, false>(ww, grid, b, g, tb, ha, src, nullptr, dm, s); break;
             }
             ck(cudaGetLastError(), "experts_native IQ down");
             return;
