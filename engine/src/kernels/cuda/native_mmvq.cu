@@ -24,6 +24,7 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_mmvq.hpp"
+#include "w2_3090.cuh"
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -1834,10 +1835,80 @@ bool q8_v70_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* 
     return true;
 }
 #endif
+#if !defined(__HIPCC__)
+template<int NC, int R>
+__global__ void __maxnreg__(64) w2_q80_2048(
+        const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
+        float* __restrict__ y, int nout) {
+    using F = SmallTraits<Q80Block, 8>;
+    constexpr int NB = 64, P = s26ts::pow2_ceil(NC);
+    constexpr int V = R * NB * sizeof(Q80Block) / 16;
+    static_assert(NB * sizeof(Q80Block) == 2176 && (R == 1 || R == 2));
+    __shared__ uint4 buf[4][V];
+
+    const int lane = int(threadIdx.x) & 31, warp = int(threadIdx.x) >> 5;
+    const int row = (4 * int(blockIdx.x) + warp) * R;
+    w2_stage(buf[warp], reinterpret_cast<const uint4*>(w + size_t(row) * NB), lane);
+    const auto* wr = reinterpret_cast<const Q80Block*>(buf[warp]);
+    const int iq = 2 * (lane & 3);
+    float total[R][P] = {};
+
+#pragma unroll 1
+    for (int v = 0; v < 4; ++v) {
+        int b = 8 * v + (lane >> 2);
+        typename F::W wa[R], wb[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            wa[r] = F::load(wr + r * NB + b, iq);
+            wb[r] = F::load(wr + r * NB + b + 32, iq);
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const Q81Block* xa = x + c * NB + b;
+            const Q81Block* xb = xa + 32;
+            const int* qa = reinterpret_cast<const int*>(xa->qs) + iq;
+            const int* qb = reinterpret_cast<const int*>(xb->qs) + iq;
+            const int a0 = qa[0], a1 = qa[1], b0 = qb[0], b1 = qb[1];
+            const float da = __low2float(xa->ds), db = __low2float(xb->ds);
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                int sa = STRATA_DP4A(wa[r].v[1], a1, STRATA_DP4A(wa[r].v[0], a0, 0));
+                int sb = STRATA_DP4A(wb[r].v[1], b1, STRATA_DP4A(wb[r].v[0], b0, 0));
+                float part = 0.0f;
+                part += wa[r].d0 * da * float(sa);
+                part += wb[r].d0 * db * float(sb);
+                total[r][c] = v == 0 ? part : __fadd_rn(total[r][c], part);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float value = s26ts::tsum<P>(total[r], lane);
+        int c = s26ts::tsum_token<P>(lane);
+        if (c < NC && lane == s26ts::tsum_lane<P>(c))
+            y[size_t(c) * nout + row + r] = value;
+    }
+}
+#endif
+
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
+#if !defined(__HIPCC__)
+    if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>> && NCOLS >= 2 && NCOLS <= 8) {
+        if (g_multi_exact && n_in == 2048 &&
+            (n_out == 2048 || n_out == 4096 || n_out == 8192) &&
+            (reinterpret_cast<uintptr_t>(w) & 15u) == 0 &&
+            (w2_3090_mask() & 8u)) {
+            if (n_out == 2048)
+                w2_q80_2048<NCOLS, 1><<<unsigned(n_out / 4), 128, 0, s>>>(w, x, y, n_out);
+            else
+                w2_q80_2048<NCOLS, 2><<<unsigned(n_out / 8), 128, 0, s>>>(w, x, y, n_out);
+            return;
+        }
+    }
+#endif
     if (b6_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_B6_MMVQ_ROWS
 #if !defined(__HIPCC__)
     if (q8_hoist_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_Q8_HOIST
@@ -2583,9 +2654,73 @@ int il_pf_for(int type, int ncols, int n_out, int* rows) {
     return t >> 4;
 }
 // one (type, columns, rows) launch: today's kernel, or the variant il_pf_for names for a type that has them
+#if !defined(__HIPCC__)
+template<class I, int NC>
+__global__ void __maxnreg__(80) w2_il_2048(
+        const typename I::F::Block* __restrict__ w, const int* xq,
+        const float* xd, float* __restrict__ y, int nout) {
+    using F = typename I::F;
+    using B = typename F::Block;
+    constexpr int NB = 2048 / F::DIV, SUB = 32 / F::T;
+    constexpr int P = s26ts::pow2_ceil(NC), NW = F::T == 32 ? 8 : 4;
+    static_assert(NB % (4 * SUB) == 0 && NB * sizeof(B) % 16 == 0);
+    constexpr int V = NB * sizeof(B) / 16;
+    __shared__ uint4 buf[NW][V];
+
+    const int lane = int(threadIdx.x) & 31, warp = int(threadIdx.x) >> 5;
+    const int row = NW * int(blockIdx.x) + warp;
+    if (row >= nout) return;
+    w2_stage(buf[warp], reinterpret_cast<const uint4*>(w + size_t(row) * NB), lane);
+
+    const B* wr = reinterpret_cast<const B*>(buf[warp]);
+    const auto x = q8_1_cols<NC, I::PM>(xq, xd, 64);
+    const int iq = F::kqs(lane);
+    float sum[P] = {};
+
+#pragma unroll 1
+    for (int v = 0; v < 4; ++v) {
+        float part[NC] = {};
+#pragma unroll
+        for (int j = 0; j < NB / (4 * SUB); ++j) {
+            int b = (4 * j + v) * SUB + lane / F::T;
+            auto weight = F::load(wr + b, iq);
+            float out[NC];
+            I::template apply<NC>(weight, x, b * F::KBY, iq, out);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) part[c] += out[c];
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            sum[c] = v == 0 ? part[c] : __fadd_rn(sum[c], part[c]);
+    }
+
+    float value = s26ts::tsum<P>(sum, lane);
+    int c = s26ts::tsum_token<P>(lane);
+    if (c < NC && lane == s26ts::tsum_lane<P>(c))
+        y[size_t(c) * nout + row] = value;
+}
+#endif
+
 template <typename I, int NC, int R, int NOUT = NC>
 void launch_il_one(unsigned blocks, const typename I::F::Block* w, const int* xq, const float* xd, float* y, int n_in, int n_out,
                    cudaStream_t s, int pf) {
+#if !defined(__HIPCC__)
+    if constexpr (NOUT == NC &&
+                  (std::is_same_v<I, IlQ5K> || std::is_same_v<I, IlQ6K>)) {
+        constexpr bool q6 = std::is_same_v<I, IlQ6K>;
+        constexpr int nw = q6 ? 8 : 4;
+        const bool shape = q6 ? (n_out == 248320 && NC >= 5)
+                              : (n_out == 4096 || n_out == 8192);
+        if (pf == 0 && n_in == 2048 && shape &&
+            (reinterpret_cast<uintptr_t>(w) & 15u) == 0 &&
+            (w2_3090_mask() & 1u)) {
+            w2_il_2048<I, NC><<<unsigned((n_out + nw - 1) / nw), nw * 32, 0, s>>>(
+                w, xq, xd, y, n_out);
+            return;
+        }
+    }
+#endif
+
     if constexpr (I::HAS_PF && NOUT == NC) {
         switch (pf) {
         case 6: native_mmvq_il_pf_kernel<I, NC, R, 0, 4, false><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); return;
