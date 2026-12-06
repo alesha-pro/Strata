@@ -7436,6 +7436,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #define STRATA_GU_FUSED_PDL(T) launch_pdl(native_gu_fused_kernel<T>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq)
 #define STRATA_GU_FUSED_PDL_512(T) launch_pdl(native_gu_fused_kernel<T, 512>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq)
         const bool nt512 = gu_nt512() && L.n_embd == 2048 && (L.gu_type == 8 || (L.gu_type >= 10 && L.gu_type <= 13)
+                                                                || L.gu_type == 20 || L.gu_type == 23
 #ifdef STRATA_Q6K_EXPERTS
                                                                 || L.gu_type == 14
 #endif
@@ -7447,6 +7448,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                 case 11: STRATA_GU_FUSED_PDL_512(11); break;
                 case 12: STRATA_GU_FUSED_PDL_512(12); break;
                 case 13: STRATA_GU_FUSED_PDL_512(13); break;
+                case 20: STRATA_GU_FUSED_PDL_512(20); break;
+                case 23: STRATA_GU_FUSED_PDL_512(23); break;
 #ifdef STRATA_Q6K_EXPERTS
                 case 14: STRATA_GU_FUSED_PDL_512(14); break;
 #endif
