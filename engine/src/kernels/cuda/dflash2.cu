@@ -1847,6 +1847,19 @@ static int df2_q4_auto(int rows) {
         // <=3072: v31 (1w x 1r), <=6144: v40, >6144: v45 (1w x 8r).
         return rows <= 3072 ? 31 : rows <= 6144 ? 40 : 45;
     }
+    if (df2_current_dev(dev)) {
+        static strata::core::PerDeviceFlag<> sm86_q4_dev;
+        const bool sm86 = sm86_q4_dev.get(dev, [](int d) {
+            int maj = 0, mnr = 0;
+            if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+                cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+                (void) cudaGetLastError(); return false;
+            }
+            return maj == 8 && mnr == 6;
+        });
+        // Ampere (sm_86, RTX 3090 bitwise winners): 31 <=640, 24 <=6144, 41 >6144
+        if (sm86) return rows <= 640 ? 31 : rows <= 6144 ? 24 : 41;
+    }
 #endif
     (void) rows;
     return 17;
@@ -1866,6 +1879,18 @@ static int df2_q8_auto(int rows) {
         // Measured RTX 5090 (sm_120) bitwise winners across all 16 Qwen4 & Flash-Next shapes:
         // <=3072: v24 (1w x 1r u2, 0 spill), >3072: v26 (1w x 1r u8, 0 spill; eliminates 12288-row cliff).
         return rows <= 3072 ? 24 : 26;
+    }
+    if (df2_current_dev(dev)) {
+        static strata::core::PerDeviceFlag<> sm86_q8_dev;
+        const bool sm86 = sm86_q8_dev.get(dev, [](int d) {
+            int maj = 0, mnr = 0;
+            if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+                cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+                (void) cudaGetLastError(); return false;
+            }
+            return maj == 8 && mnr == 6;
+        });
+        if (sm86) return rows <= 640 ? 20 : 11;
     }
 #endif
     return rows <= 1024  ? 20
