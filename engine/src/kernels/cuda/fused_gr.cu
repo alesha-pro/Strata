@@ -10,6 +10,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include "w2_3090.cuh"
 #include <stdexcept>
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/bf16_bits.hpp"
@@ -4385,6 +4386,35 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
             return ok;
 #endif
         }();
+#if !defined(__HIPCC__)
+        const unsigned w2gr = w2_3090_mask() & 22u; // bit 2 = sm70_v2 down, bit 16 = q4_kernel down, bit 4 = mid+up_q4_8
+        if (tc_mode == 1 && q4_sm80_bin && w2gr && (reinterpret_cast<uintptr_t>(ssg) & 15u) == 0) {
+            if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+            if (w2gr & 16u) {
+                if constexpr (T <= 2) {
+                    gr_down_q8_q4_kernel<T, 1, false><<<dim3(LR / WARPS + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+                } else {
+                    gr_down_q8_q4_kernel<T, 2, true><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+                }
+            } else if (w2gr & 2u) {
+                gr_down_q8_sm70_v2_kernel<T, 1><<<dim3(LR / WARPS + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+            } else {
+                launch_down_fast_pfs<T>(m, part, ssg, st);
+            }
+            if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+            if (w2gr & 4u) {
+                if constexpr (T <= 2) {
+                    gr_up_q8_tc_q4_8_kernel<T, false><<<UP8_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
+                } else {
+                    gr_mid_q8_tc_q4_kernel<T><<<T, THREADS, 0, st>>>(m, part, ssg);
+                    gr_up_q8_tc_q4_8_kernel<T, true><<<UP8_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
+                }
+            } else {
+                gr_up_q8_tc_kernel<T><<<UP8_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
+            }
+            return;
+        }
+#endif
         if (tc_mode == 1 && q4_sm80_bin && (reinterpret_cast<uintptr_t>(ssg) & 15u) == 0 && hc_q8_sm120_q4_opt()) {
             if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
             if constexpr (T <= 2) {
