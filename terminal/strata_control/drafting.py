@@ -1957,7 +1957,7 @@ def q4_lite_draft_mode(cfg: dict[str, Any], family: str | None = None) -> str | 
     directory = Path(cfg.get("cwd") or ".")
     facts = gguf_facts(directory / native) if native else None
     if facts:
-        return mode if facts["arch"] == TARGET_ARCH and facts["hidden"] == 2048 and facts["layers"] in (40, 41) else None
+        return mode if facts["arch"] == TARGET_ARCH and facts["hidden"] == 2048 and facts["layers"] in (None, 40, 41) else None
     if TARGET_ARCH in (cfg.get("arch"), family, cfg.get("family")):
         target = _pack_target(directory / pack)
         if target and target.get("hidden") == 2048 and target.get("taps") == (19, 23, 27, 31, 35):
