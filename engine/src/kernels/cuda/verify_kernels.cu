@@ -1632,12 +1632,12 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                 const int n = std::atoi(v);
                 return n > 1 ? n : 2;
             }
-            if (!strata::qwen_defaults_026() && strata::sm120_series() && fa.binaryVersion >= 90) {
+            if (!strata::qwen_defaults_026()) {
                 int dev = 0, maj = 0, mnr = 0;
                 if (cudaGetDevice(&dev) == cudaSuccess &&
                     cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                     cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                    strata::is_sm120(maj, mnr)) {
+                    ((strata::sm120_series() && fa.binaryVersion >= 90 && strata::is_sm120(maj, mnr)) || (maj == 8 && mnr == 6))) {
                     return 2;
                 }
                 (void) cudaGetLastError();
