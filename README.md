@@ -33,26 +33,31 @@ This fork ships native `sm_86` `IQ2/IQ3` GSQ-RCO kernels, DFlash 2 `--q4_0-selec
 
 One branch (`main`), one binary (`build/strata`) handles **both** 1×3090 solo + DFlash 2 and 1×/2×3090 continuous batching. Requires CUDA 12.8+, CMake 3.24+, Ninja, and Python 3.10+ (`numpy`, `regex`).
 
-### 1. Clone & build `strata`
+### 1. Clone & build `strata` + CPU `strata-vision` *(0 MiB VRAM)*
 
 ```bash
 git clone https://github.com/alesha-pro/Strata.git && cd Strata
 
-# Set CMAKE_CUDA_ARCHITECTURES to your GPU: 86 = RTX 3090, 89 = RTX 4090, 120 = RTX 5090
+# Main CUDA engine (set CMAKE_CUDA_ARCHITECTURES: 86 = RTX 3090, 89 = RTX 4090, 120 = RTX 5090)
 cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DSTRATA_ENABLE_CUDA=ON \
   -DCMAKE_CUDA_ARCHITECTURES=86 \
   -DSTRATA_GEOMETRY=q4_lite \
   -DSTRATA_WINDOW_MAX_T=64
 cmake --build build --target strata -j
+
+# CPU Vision encoder (standalone, ~3s build, 0 MiB VRAM — handles images on CPU)
+cmake -S terminal/tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-vision --target strata-vision -j
 ```
 
-### 2. Pull the turnkey GSQ-RCO pack (`14.03 GB`, PPL `8.369`, uncensored)
+### 2. Pull the turnkey GSQ-RCO pack (`14.03 GB`, PPL `8.369`, vision + uncensored)
 
 ```bash
 hf download alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF \
   Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
   ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf \
+  mmproj-F16.gguf \
   qwen4-35b-a3b-cvec-nht.gguf \
   dflash2-q4_0-sel4.pack \
   expert-profile-40x256.bin \
@@ -74,7 +79,7 @@ python3 terminal/tools/iq_pack.py \
 
 ### 4. Run the OpenAI / Anthropic server
 
-**1× RTX 3090 Solo** *(256K `int8` KV · 10,240/10,240 experts resident · DFlash 2 · uncensored by default)*:
+**1× RTX 3090 Solo** *(256K `int8` KV · 10,240/10,240 experts resident · DFlash 2 · CPU Vision 0 MiB VRAM · uncensored by default)*:
 
 ```bash
 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 \
