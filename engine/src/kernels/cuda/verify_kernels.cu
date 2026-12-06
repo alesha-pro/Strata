@@ -411,6 +411,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         beta += (size_t) f * h_v;
         z += (size_t) f * S * h_v;
         y += (size_t) f * S * h_v;
+        if constexpr (ALL_OUT && Q) xq += (size_t) f * (size_t) (S * h_v / 32);
         T = grp.ntok[gi];
         n_keep = grp.keep[gi];
     }
@@ -1580,6 +1581,29 @@ static bool gdn_split_win_on() {
     });
 }
 #endif
+
+void gdn_step_norm_groups_q8(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
+                             const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
+                             void* stream, void* xq_out) {
+    if (commit || xq_out == nullptr) {
+        gdn_step_norm_groups(groups, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, commit, stream);
+        return;
+    }
+    if (groups.n < 1 || groups.n > kGdnGroupsMax || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k) {
+        std::fprintf(stderr, "gdn_step_norm_groups_q8: invalid arguments\n");
+        std::exit(1);
+    }
+    for (int i = 0; i < groups.n; ++i)
+        if (!groups.state[i] || groups.ntok[i] < 1 || groups.ntok[i] > kVerifyMaxT) {
+            std::fprintf(stderr, "gdn_step_norm_groups_q8: invalid group %d\n", i);
+            std::exit(1);
+        }
+    const dim3 g1((unsigned) h_v, (unsigned) groups.n), b1(S, RG);
+    gdn_step_norm_multi_kernel<true, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+        nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, (GdnQ81*) xq_out, groups);
+    check("gdn_step_norm_groups_q8");
+}
+
 
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,

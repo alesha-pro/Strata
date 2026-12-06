@@ -18292,10 +18292,28 @@ int main(int argc, char** argv) {
                     ++kp;
                 keep[b] = kp;
             }
-            if (!(bm_draft || blk_any ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
+            static const bool batch_async_commit = [] {
+#if defined(STRATA_GPU_METAL)
+                return false;
+#else
+                const char* v = std::getenv("STRATA_BATCH_ASYNC_COMMIT");
+                return !(v != nullptr && v[0] == '0');
+#endif
+            }();
+            const bool has_prefix_draft = bm_draft || blk_any;
+            const bool async_commit_active = has_prefix_draft && batch_async_commit;
+            if (!(async_commit_active ? ver.commit_slot_prefixes_async(keep.data(), err)
+                                      : (has_prefix_draft ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err)))) {
                 std::printf("ERR %s\n", err.c_str());
                 return false;
             }
+            struct BatchCommitGuard {
+                strata::core::Verifier& v;
+                bool pending;
+                ~BatchCommitGuard() {
+                    if (pending) { std::string ign; (void) v.commit_slot_prefixes_wait(ign); }
+                }
+            } batch_commit_guard{ver, async_commit_active};
             const Clock::time_point w2 = Clock::now();
             auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
             bt_run += msd(w0, w1);
@@ -18494,7 +18512,16 @@ int main(int argc, char** argv) {
             } else {
                 std::fflush(stdout);
             }
-            bt_emit += msd(w2, Clock::now());
+            const Clock::time_point w3 = Clock::now();
+            bt_emit += msd(w2, w3);
+            if (batch_commit_guard.pending) {
+                batch_commit_guard.pending = false;
+                if (!ver.commit_slot_prefixes_wait(err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return false;
+                }
+                bt_commit += msd(w3, Clock::now());
+            }
             if (adapt_run.th.joinable()) {
                 const Clock::time_point wa = Clock::now();
                 adapt_run.th.join();
