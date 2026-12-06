@@ -207,10 +207,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
     const int k_begin = chunk * kDf2Chunk;
     const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
     float* const pbase = part + (((size_t) chunk * gridDim.x + qgroup) * 32) * 130;
-    if (k_begin >= nkeys) {
-        for (int i = tid; i < 32 * 130; i += 128) pbase[i] = (i % 130 == 0) ? -INFINITY : 0.0f;
-        return;
-    }
+    if (k_begin >= nkeys) return;
     const float scale = rsqrtf((float) HD);
     for (int i = tid; i < 32 * HD / 4; i += 128) {   // Q: 32 queries x 128, float4
         const int a = i / (HD / 4), d4 = i % (HD / 4);
@@ -399,10 +396,7 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
     const int k_begin = chunk * kDf2Chunk;
     const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
     float* const pbase = part + (((size_t) chunk * gridDim.x + qgroup) * 32) * 130;
-    if (k_begin >= nkeys) {
-        for (int i = tid; i < 32 * 130; i += 128) pbase[i] = (i % 130 == 0) ? -INFINITY : 0.0f;
-        return;
-    }
+    if (k_begin >= nkeys) return;
     const float scale = rsqrtf((float) HD);
     for (int i = tid; i < 32 * HD / 4; i += 128) {
         const int a = i / (HD / 4), d4 = i % (HD / 4);
@@ -621,10 +615,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     const int k_begin = chunk * kDf2Chunk;
     const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
     float* const pbase = part + (((size_t) chunk * gridDim.x + qgroup) * 32) * 130;
-    if (k_begin >= nkeys) {
-        for (int i = tid; i < 32 * 130; i += 128) pbase[i] = (i % 130 == 0) ? -INFINITY : 0.0f;
-        return;
-    }
+    if (k_begin >= nkeys) return;
 
     auto f2bf16x2 = [](float a, float b) -> uint32_t {
         const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
@@ -815,13 +806,18 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
 }
 __device__ __forceinline__ void quant_block(float v, int blk, int col, int K, int8_t* __restrict__ xq, float* __restrict__ xd);
 
-__global__ void attn_merge_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd) {
+__global__ void attn_merge_kernel(const float* __restrict__ part, const int32_t* __restrict__ anchor_pos, int window,
+                                  int8_t* __restrict__ xq, float* __restrict__ xd) {
     const int a = blockIdx.x;                      // qgroup * 32 + qi
     const int qgroup = a >> 5, qi = a & 31, d = threadIdx.x;
+    const int s = *anchor_pos;
+    const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
+    const int nkeys = (s - lo) + kDf2Rows;
+    const int nchunks = min(kDf2MaxChunks, (nkeys + kDf2Chunk - 1) / kDf2Chunk);
     float M = -INFINITY;
-    for (int c = 0; c < kDf2MaxChunks; ++c) M = fmaxf(M, part[((size_t) c * gridDim.x + a) * 130]);
+    for (int c = 0; c < nchunks; ++c) M = fmaxf(M, part[((size_t) c * gridDim.x + a) * 130]);
     float L = 0.0f, o = 0.0f;
-    for (int c = 0; c < kDf2MaxChunks; ++c) {
+    for (int c = 0; c < nchunks; ++c) {
         const float* p = part + ((size_t) c * gridDim.x + a) * 130;
         const float mc = p[0];
         const float w = (mc == -INFINITY) ? 0.0f : __expf(mc - M);
@@ -1782,7 +1778,7 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
         attn_part_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, g_attn_variant, tag, epoch, causal);
         check("attn_part");
     }
-    attn_merge_kernel<<<groups * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd);
+    attn_merge_kernel<<<groups * 32, HD, 0, (cudaStream_t) stream>>>(part, anchor_pos, window, static_cast<int8_t*>(xq), xd);
     check("attn_merge");
 }
 
