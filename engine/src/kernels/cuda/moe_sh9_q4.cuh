@@ -419,7 +419,7 @@ inline bool moe_sh9_type_ok(int ty) {
 #ifdef STRATA_Q6K_EXPERTS
         || ty == 14
 #endif
-        || ty == 8 || ty == 20 || ty == 23;
+        || ty == 8 || ty == 16 || ty == 17 || ty == 18 || ty == 20 || ty == 21 || ty == 22 || ty == 23 || ty == 29;
 }
 
 }  // namespace
