@@ -80,6 +80,9 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         if (strata::core::q4_opt_enabled()) {
             t.push_back({"STRATA_QFUSE", "1"});
             t.push_back({"STRATA_SMALL_UNR", "3"});
+            t.push_back({"STRATA_BATCH_SIDE_MIXER", "1"});
+            t.push_back({"STRATA_BATCH_QSA_STREAM_OPT", "1"});
+            t.push_back({"STRATA_BATCH_SLOT_RUNS", "1"});
         }
 #endif
         if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});

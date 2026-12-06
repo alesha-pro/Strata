@@ -2466,27 +2466,36 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 }
                 bool gdn_q_done = false;
-                if (batch_rec_ && g_batch_gdn_groups && n_gdn_grp > 0 && n_gdn_grp <= batch_gdn_groups_max(device_)) {
-                    strata::kernels::GdnGroups gg;
-                    for (int t = tb; t < te;) {
-                        const int first = t;
-                        while (t < te && brow_[t] == brow_[first]) ++t;
-                        SessionState& sx = slot_ss(first);
-                        gg.state[gg.n] = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats;
-                        gg.first[gg.n] = first;
-                        gg.ntok[gg.n] = t - first;
-                        gg.keep[gg.n] = keep_rows ? one_ : nullptr;   // STRATA_BATCH_SELF_COMMIT: the window keeps its one-row groups itself
-                        ++gg.n;
-                    }
+                if (batch_rec_ && g_batch_gdn_groups && n_gdn_grp > 0) {
+                    const int gmax = batch_gdn_groups_max(device_);
+                    const bool qf_ok =
 #if !defined(STRATA_GPU_METAL)
-                    if (g_qfuse() && !keep_rows && tb == 0) {
-                        strata::kernels::gdn_step_norm_groups_q8(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
-                                                                 y_, (int) HK, (int) HV, false, cs, (void*) xq_);
-                        gdn_q_done = true;
-                    } else
+                        g_qfuse() && tb == 0;
+#else
+                        false;
 #endif
-                    strata::kernels::gdn_step_norm_groups(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
-                                                          y_, (int) HK, (int) HV, keep_rows, cs);
+                    for (int t = tb; t < te;) {
+                        strata::kernels::GdnGroups gg;
+                        while (t < te && gg.n < gmax) {
+                            const int first = t;
+                            while (t < te && brow_[t] == brow_[first]) ++t;
+                            SessionState& sx = slot_ss(first);
+                            gg.state[gg.n] = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats;
+                            gg.first[gg.n] = first;
+                            gg.ntok[gg.n] = t - first;
+                            gg.keep[gg.n] = keep_rows ? one_ : nullptr;   // STRATA_BATCH_SELF_COMMIT: the window keeps its one-row groups itself
+                            ++gg.n;
+                        }
+#if !defined(STRATA_GPU_METAL)
+                        if (qf_ok) {
+                            strata::kernels::gdn_step_norm_groups_q8(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
+                                                                     y_, (int) HK, (int) HV, keep_rows, cs, (void*) xq_);
+                        } else
+#endif
+                        strata::kernels::gdn_step_norm_groups(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
+                                                              y_, (int) HK, (int) HV, keep_rows, cs);
+                    }
+                    if (qf_ok) gdn_q_done = true;
                 } else
                 if (batch_rec_) {   // each slot's recurrence over its own proposed-token group
                     for (int t = tb; t < te;) {

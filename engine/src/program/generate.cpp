@@ -8466,7 +8466,14 @@ int main(int argc, char** argv) {
     constexpr int kBlkK = 4;
     // dec2 (a 32 / 64-row build): batch windows stay at most 16 rows - the wide windows are measured on one request's verify
     // (CLI and serve, one sm_86 card); the batch path keeps the 16-row build's widths.  kVerifyMaxT in an 8 / 12 / 16-row build.
-    constexpr int kBatchWindowMaxT = strata::kernels::kVerifyMaxT > 16 ? 16 : (int) strata::kernels::kVerifyMaxT;
+    const int kBatchWindowMaxT = [] {
+        const int lim = (int) strata::kernels::kVerifyMaxT;
+        if (const char* v = std::getenv("STRATA_BATCH_WIN_MAX"); v && v[0]) {
+            const int n = std::atoi(v);
+            if (n >= 8) return std::min(n, lim);
+        }
+        return lim > 16 ? 16 : lim;
+    }();
     bool blk_on = [&] {   // (not const: an explicit --expert-cache that leaves no room for the draft rows turns it off, below)
 #if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_VULKAN)
         return false;

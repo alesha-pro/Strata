@@ -537,7 +537,11 @@ class ReplicaEngine:
                 return -1
             cost = {k: (len(ids) - got[k]) + self.load_tokens * self.inflight[k] for k in alive}
             # the least loaded wins a tie of cost (equal cards, nothing cached): spread, do not pile on replica 0
-            k = min(alive, key=lambda k: (cost[k], self.inflight[k], self.routed[k]))
+            available = [
+                k for k in alive
+                if self.inflight[k] < max(1, int(getattr(self.engines[k], "batch", 0) or 0))
+            ]
+            k = min(available or alive, key=lambda k: (cost[k], self.inflight[k], self.routed[k]))
             self.inflight[k] += 1
             self.routed[k] += 1
         if len(alive) < len(self.engines):
