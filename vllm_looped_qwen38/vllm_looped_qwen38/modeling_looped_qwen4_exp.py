@@ -994,11 +994,18 @@ def build_qwen4_exp_classes():
 
             if self._uses_deferred_hc and hasattr(self.hyper_connection_mixer, "combine_and_mix"):
                 if block_output is not None:
-                    _, sample_hidden_states, _ = self.hyper_connection_mixer.combine_and_mix(
+                    multi_hidden, sample_hidden_states, _ = self.hyper_connection_mixer.combine_and_mix(
                         hidden_states, block_output, injection
                     )
                 else:
-                    _, sample_hidden_states, _ = self.hyper_connection_mixer.mix(hidden_states)
+                    multi_hidden, sample_hidden_states, _ = self.hyper_connection_mixer.mix(hidden_states)
+                # MTPFIX: capture pre-final-mixer multi-stream hidden
+                # [T, hc_count*H] into _mtp_hidden_buffer so the MTP drafter
+                # (get_mtp_target_hidden_states) reads real hidden instead of
+                # the never-written torch.empty. Mirrors base model.py L605-610.
+                if self._mtp_hidden_buffer is not None:
+                    num_tokens = multi_hidden.shape[0]
+                    self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
                 return sample_hidden_states
             return self.hyper_connection_mixer(hidden_states)
 
