@@ -63,6 +63,13 @@ if(STRATA_PORTABLE AND MSVC)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 endif()
 
+# Windows gives a program's main thread a 1 MiB stack where Linux gives 8 MiB. The verify-window capture with
+# --draft dflash2 keeps more than that on the stack, and strata.exe died with 0xC00000FD (stack overflow) on the
+# first generation. 32 MiB leaves headroom over the Linux default.
+if(MSVC)
+  string(APPEND CMAKE_EXE_LINKER_FLAGS " /STACK:33554432")
+endif()
+
 # #3202: Windows hands a program its command line in the system's ANSI code page (cp1251 / cp866 on a Russian Windows, cp1252 on an
 # English one), but the engine reads every path as UTF-8 (the run configs and the server write UTF-8). A model folder with
 # Cyrillic letters arrived as other bytes, or as "?" where the page has no such letter, and the model did not open. This manifest
