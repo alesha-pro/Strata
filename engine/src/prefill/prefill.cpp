@@ -90,6 +90,18 @@ bool native_expert_i8_floor_gated() noexcept;   // true: the unset int8 default 
 }  // namespace strata::kernels
 
 namespace {
+// 2026-12-05: STRATA_LOOP_PREFILL_SINGLE runs the prompt plan pass-0 only, so the loop adapter's residual
+// checkpoints (R_anchor/R_mprev/R_m0) are read by nothing: no extra pass and no cyclic visit.  carve(),
+// bytes_needed_impl() and run_impl() must agree - counted but not allocated sizes the loan for bytes that do
+// not exist, allocated but not needed costs ~3 chunks of prompt buffers (measured on a 44k prompt: cache
+// 3122 slots against 3785, six prompt chunks against three, 2779 against 3071 tok/s).
+bool loop_prefill_ws_on() {
+    static const bool single = [] {
+        const char* v = std::getenv("STRATA_LOOP_PREFILL_SINGLE");
+        return v != nullptr && std::atoi(v) != 0;   // opt-in: the single-pass prompt loses the pass-1 prompt KV
+    }();
+    return strata::kernels::loop_adapter().loaded() && !single;
+}
 // STRATA_PLE_BATCH for the prompt path: the user's variable wins; unset, it is on except for an engine built with CUDA 12.8 on a compute capability 12.0 card
 // (sm120_series.hpp ple_batch_default), which says so once.
 bool ple_batch_enabled() {
@@ -2797,7 +2809,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     core::SessionState& ss = *m.ss;
     bool ok = true;
     m.emb = o.take<float>(T * N, ok); m.R = o.take<float>(T * D, ok);
-    if (strata::kernels::loop_adapter().loaded()) {
+    if (loop_prefill_ws_on()) {
         m.R_anchor = o.take<float>(T * D, ok);
         m.R_mprev = o.take<float>(T * D, ok);
         m.R_m0 = o.take<float>(T * D, ok);
@@ -3774,12 +3786,12 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     // still bounds-checks - but it under-sizes every loan, so every chunk the scan picks is one step smaller.
     if (ring_bytes_on()) {
         f(T * N); f(T * D);
-        if (strata::kernels::loop_adapter().loaded()) { f(T * D); f(T * D); f(T * D); }
+        if (loop_prefill_ws_on()) { f(T * D); f(T * D); f(T * D); }
         if (gr_unfused()) f(T * D);
         f(T * HC);
     } else {   // STRATA_RING_BYTES=0: 0.1.39's count
         f(T * N); f(T * D);
-        if (strata::kernels::loop_adapter().loaded()) { f(T * D); f(T * D); f(T * D); }
+        if (loop_prefill_ws_on()) { f(T * D); f(T * D); f(T * D); }
         f(T * D);
     }
     const bool hcr = pf_hc_region();
@@ -4507,7 +4519,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         // a cyclic visit on a later pass: the previous pass's core output - the handed-in rows themselves on the wrap
         // into the core's first stage, else relayed beside them (the workspace entry overwrites R: never an alias)
-        if (cyc_vis_ != nullptr && cyc_vis_->mprev_in != 0 &&
+        if (cyc_vis_ != nullptr && cyc_vis_->mprev_in != 0 && m.R_mprev != nullptr &&
             (cyc_vis_->mprev_in == 1
                  ? cudaMemcpyAsync(m.R_mprev, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, m.cs)
                  : cudaMemcpyAsync(m.R_mprev, cyc_mprev_in_, (size_t) T * D * 4, cudaMemcpyHostToDevice, m.cs)) != cudaSuccess) {
@@ -4643,7 +4655,41 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             return false;
         }
 
-        const auto loop_plan = cyc_vis_ != nullptr ? cyc_vis_->steps : strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE);
+        std::vector<strata::kernels::LoopStep> loop_plan = cyc_vis_ != nullptr ? cyc_vis_->steps : strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE);
+        // STRATA_LOOP_PREFILL_SINGLE (opt-in, default off): the prompt runs pass-0 only - the loop adapter
+        // steers generation only.  The 17x re-prefill that motivated it was the expert cache shrinking to
+        // 392 slots, not the looped prompt itself: with the cache floor fixed the full loop reads 46k at
+        // 2310 tok/s and 60k at 2269.  It stays as an opt-in for short prompts, but it is NOT the default:
+        // pass 1's QSA slots then hold no prompt KV, and long-context retrieval regresses - a 46k needle
+        // prompt kept 1 of 3 codes (the 12k one invented its answers).  =1 enables it.
+        static const bool loop_prefill_single = [] {
+            const char* v = std::getenv("STRATA_LOOP_PREFILL_SINGLE");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        if (strata::kernels::loop_adapter().loaded() && loop_prefill_single) {
+            std::vector<strata::kernels::LoopStep> single;
+            single.reserve(loop_plan.size());
+            for (const auto& stp : loop_plan) if (stp.pass == 0) single.push_back(stp);
+            if (!single.empty() && single.size() < loop_plan.size()) {
+                loop_plan.swap(single);
+                // the same materialization/pending normalization build_loop_schedule applies to its plan
+                for (size_t idx = 0; idx < loop_plan.size(); ++idx) {
+                    strata::kernels::LoopStep& cur = loop_plan[idx];
+                    const bool next_needs_r = (idx + 1 < loop_plan.size()) &&
+                        (loop_plan[idx + 1].run_workspace_entry || loop_plan[idx + 1].run_cross_pass_mixer ||
+                         loop_plan[idx + 1].save_anchor_before);
+                    const bool stage_exit = (idx + 1 == loop_plan.size() && LE < g.n_layers);
+                    cur.materialize_after = (cur.layer == g.n_layers - 1 && cur.pass == 0) || stage_exit ||
+                                            cur.save_anchor_after || cur.save_mprev_after || next_needs_r;
+                    cur.pending_before = (idx > 0) && !loop_plan[idx - 1].materialize_after;
+                }
+                static const bool said = [] {
+                    std::fprintf(stderr, "strata: STRATA_LOOP_PREFILL_SINGLE=1: the prompt runs pass-0 only - pass 1's QSA slots hold no prompt KV, so long-context retrieval can regress\n");
+                    return true;
+                }();
+                (void) said;
+            }
+        }
         const bool loop_on = strata::kernels::loop_adapter().loaded();
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
@@ -5127,14 +5173,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (!kva_oracle.read(l, m.R, T, p0, D, cs)) { err = kva_oracle.err; return false; }
                 normed = false;   // the previous half's norm of R is stale once the input is replaced
             }
-            if (stp.save_anchor_before) {
+            if (stp.save_anchor_before && m.R_anchor != nullptr) {
                 cudaMemcpyAsync(m.R_anchor, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
             }
-            if (stp.run_workspace_entry) {
+            if (stp.run_workspace_entry && m.R_anchor != nullptr && m.R_mprev != nullptr) {
                 strata::kernels::loop_workspace_entry(m.R_anchor, m.R_mprev, m.R, pass - 1, (int) T, m.cs);
                 normed = false;
             }
-            if (stp.run_cross_pass_mixer) {
+            if (stp.run_cross_pass_mixer && m.R_mprev != nullptr) {
                 strata::kernels::loop_cross_pass_mixer(m.R, m.R_mprev, m.R, pass - 1, stp.core_step, (int) T, m.cs);
                 normed = false;
             }
@@ -7746,7 +7792,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const bool next_exists = (half == 0) || (sidx + 1 < loop_plan.size());
                 const int64_t nl = half == 0 ? l : (next_exists ? loop_plan[sidx + 1].layer : LE);
                 const bool steered = half == 1 && strata::kernels::cvec().covers(l);
-                const bool loop_mat = half == 1 && loop_on && stp.materialize_after;
+                const bool loop_mat = half == 1 && loop_on && stp.materialize_after && !loop_prefill_single;
                 const float *cv_dir = nullptr, *cv_s = nullptr;
                 const int* cv_on = nullptr;
                 const bool cv_fused = steered && !loop_mat && cvec_fuse() && !gr_unfused() && next_exists &&
@@ -7854,7 +7900,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             // the next visit's stage reads once this returns (run_cyclic); the stage's taps and its checkpoint part
             // after its last visit of the chunk
             bool ok = cudaMemcpyAsync(cyc_out_, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToHost, m.cs) == cudaSuccess;
-            if (ok && cyc_mprev_out_ != nullptr)
+            if (ok && cyc_mprev_out_ != nullptr && m.R_mprev != nullptr)
                 ok = cudaMemcpyAsync(cyc_mprev_out_, m.R_mprev, (size_t) T * D * 4, cudaMemcpyDeviceToHost, m.cs) == cudaSuccess;
             if (!ok || cudaStreamSynchronize(m.cs) != cudaSuccess) {
                 err = std::string("prefill: the cyclic layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
