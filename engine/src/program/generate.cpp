@@ -21995,13 +21995,13 @@ int main(int argc, char** argv) {
                                     const int64_t mid = lo + (hi - lo + 1) / 2;
                                     if (count(mid) >= want_ch) lo = mid; else hi = mid - 1;
                                 }
-                                std::vector<strata::core::VmmChunk> far;
-                                strata::core::qsa_kv_elastic_tail(lo, [&](strata::core::VmmChunk h) { far.push_back(h); });
+                                std::vector<strata::core::VmmChunk> far_chunks;
+                                strata::core::qsa_kv_elastic_tail(lo, [&](strata::core::VmmChunk h) { far_chunks.push_back(h); });
                                 size_t next = 0;
                                 skvl.n_kv = (int64_t) want_ch;
-                                mapped = far.size() >= want_ch && skvl.r.reserve((uint64_t) want_ch * G) &&
+                                mapped = far_chunks.size() >= want_ch && skvl.r.reserve((uint64_t) want_ch * G) &&
                                          skvl.r.map_range(0, skvl.r.chunks(), [&] {
-                                             return next < want_ch ? far[next++] : (strata::core::VmmChunk) 0;
+                                             return next < want_ch ? far_chunks[next++] : (strata::core::VmmChunk) 0;
                                          });
                                 skvl.keep = mapped;
                                 have = want_ch;
