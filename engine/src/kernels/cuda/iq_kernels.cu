@@ -6609,10 +6609,12 @@ bool gu_nt512() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
     if (!per_dev[dev]) {
-        int major = 0, minor = 0;
+        int major = 0, minor = 0, sm = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        per_dev[dev] = (major == 12 && minor == 0) || (major == 8 && minor == 9) || (major == 8 && minor == 6) ? 2 : 1;
+        cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev);
+        per_dev[dev] = (major == 12 && minor == 0) || (major == 8 && minor == 9) ||
+                       (major == 8 && minor == 6 && sm >= 68) ? 2 : 1;
     }
     return per_dev[dev] == 2;
 }
@@ -7204,10 +7206,11 @@ bool native_expert_sh9_enabled() {
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
     int cur = per_dev[dev].load(std::memory_order_acquire);
     if (cur == 0) {
-        int maj = 0, mnr = 0;
+        int maj = 0, mnr = 0, sm = 0;
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                        (maj == 12 && mnr == 0) || (maj == 8 && mnr == 6);   // sm_120 + sm_86 (RTX 3090)
+                        cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                        ((maj == 12 && mnr == 0) || (maj == 8 && mnr == 6 && sm >= 68));   // sm_120 + high-SM sm_86 (RTX 3080/3090)
         (void) cudaGetLastError();
         cur = ok ? 2 : 1;
         per_dev[dev].store(cur, std::memory_order_release);

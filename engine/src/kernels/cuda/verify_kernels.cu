@@ -1637,11 +1637,13 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                 return n > 1 ? n : 2;
             }
             if (!strata::qwen_defaults_026()) {
-                int dev = 0, maj = 0, mnr = 0;
+                int dev = 0, maj = 0, mnr = 0, sm = 0;
                 if (cudaGetDevice(&dev) == cudaSuccess &&
                     cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                     cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                    ((strata::sm120_series() && fa.binaryVersion >= 90 && strata::is_sm120(maj, mnr)) || (maj == 8 && mnr == 6))) {
+                    cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                    ((strata::sm120_series() && fa.binaryVersion >= 90 && strata::is_sm120(maj, mnr)) ||
+                     (maj == 8 && mnr == 6 && sm >= 68))) {
                     return 2;
                 }
                 (void) cudaGetLastError();
