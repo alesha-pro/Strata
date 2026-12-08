@@ -72,7 +72,7 @@ What is built into this fork that you will not necessarily find in upstream `Nik
 
 One branch (`main`), one binary (`build/strata`) handles **both** 1x 3090 solo + DFlash 2 and 1x / 2x 3090 continuous batching. Requires CUDA 12.8+, CMake 3.24+, Ninja, and Python 3.10+ (`numpy`, `regex`).
 
-### 1. Clone & build `strata` + CPU `strata-vision` *(0 MiB VRAM)*
+### 1. Clone & build `strata` + `strata-vision`
 
 ```bash
 git clone https://github.com/alesha-pro/Strata.git && cd Strata
@@ -86,10 +86,21 @@ cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DSTRATA_WINDOW_MAX_T=64
 cmake --build build --target strata -j
 
-# CPU Vision encoder (standalone, ~3s build, 0 MiB VRAM - handles images on CPU)
-cmake -S terminal/tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release
+# Vision encoder for the card (~2 min; the pack's config sets "vision": {"gpu": true})
+cmake -S terminal/tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_VISION_CUDA=ON \
+  -DCMAKE_CUDA_ARCHITECTURES=86
 cmake --build build-vision --target strata-vision -j
 ```
+
+The pack's config asks for the reader on the card (`"vision": {"gpu": true, ...}`), and `-DSTRATA_VISION_CUDA=ON` is
+the flag `setup.py` (`--vision gpu`) and `tools/packaging/build_cuda_linux.sh` already build it with. Without the flag
+the program has no GPU vision backend: the server logs `the GPU picture reader did not start (... this build has no
+GPU backend for the own tower)` and reads every picture on the processor. Measured on 1x RTX 3090 + E5-2673 v4, a
+1280x714 frame at ~1,045 image tokens: **0.9 s on the card against 7-8 s on the processor**; the reader holds 1,519 MiB
+of VRAM while it runs (it stops again after 120 s without a picture), so the expert cache has that much less. Build
+without the flag for a text-only install or a card with no room to spare - [docs/QWEN4_35B.md](docs/QWEN4_35B.md)
+covers the CPU reader.
 
 *(Building for 125B `Qwen3.8-Flash-Next` + `--loop-adapter`? Check out branch `feat/looped-qwen4exp` and omit `-DSTRATA_GEOMETRY=q4_lite`.)*
 
