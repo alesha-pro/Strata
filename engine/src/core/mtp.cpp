@@ -185,6 +185,7 @@ const char* mtp_ggml_type_name(int t) {
         case 21: return "IQ3_S";
         case 22: return "IQ2_S";
         case 23: return "IQ4_XS";
+        case 19: return "IQ1_S";
         case 29: return "IQ1_M";
         case 40: return "NVFP4";
         case 42: return "Q2_0";
