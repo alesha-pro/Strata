@@ -175,6 +175,23 @@ Measured on **NVIDIA RTX 3090** (stock clocks, no GPU overclock, 10,240/10,240 e
 
 ---
 
+## Reading `docs/` in this fork
+
+`docs/` follows the upstream product (Niko1221/Strata), so its pages sometimes describe things this fork
+does differently. The map:
+
+- **Model names.** `docs/` uses the upstream catalog names (`Qwen3.8-Flash-Next`, `Qwen3.6-35B-A3B`).
+  This fork's main line is the **Qwen4-35B-A3B** quants in the tables above.
+- **Versions.** `docs/` states the upstream release numbers (app/Terminal 0.2.28, engine 0.1.74); a build
+  of this fork reports its own engine version (0.1.75.2 at the time of writing).
+- **Entry points.** The installer and `strata launch` flows in `docs/AI_SETUP.md` and
+  `docs/TERMINAL_LAUNCH.md` describe the upstream released app. This fork's path is the Quick Start
+  above: build `build/strata`, then run `terminal/serve/server.py --engine strata --config <config> --port <port>`.
+- Engine mechanics and measurement discipline (`docs/DETAILS.md`, `docs/BENCHMARK_PROTOCOL.md`, the
+  paper) carry over; treat the per-hardware numbers there as upstream measurements, not this fork's.
+
+---
+
 ## Technical Breakdown
 
 <details>
