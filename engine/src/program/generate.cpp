@@ -14106,6 +14106,7 @@ int main(int argc, char** argv) {
                 in.pack = o.pack;
                 in.mtp = o.mtp;
                 if (srcp != nullptr) in.experts = srcp->model_inputs();
+                if (strata::kernels::loop_adapter().loaded()) in.loop_adapter = strata::kernels::loop_adapter().ckpt_path;
                 std::vector<strata::core::SessionModelFile> files = strata::core::session_model_inputs(in);
                 // the pack's other files the loader reads (weights.cpp, expert_layout.cpp)
                 if (!o.pack.empty()) {
@@ -14156,6 +14157,10 @@ int main(int argc, char** argv) {
                     {"keep_canonical", o.keep_canonical}, {"no_fused_gr", o.no_fused_gr},
                     {"no_fast_attn", o.no_fast_attn}, {"no_fused_gdn", o.no_fused_gdn},
                     {"no_fast_select", o.no_fast_select}, {"vision", o.vision}};
+                if (const auto& lad = strata::kernels::loop_adapter(); lad.loaded()) {
+                    c.loop_passes = lad.num_passes;      // resolved passes (default 2 when o.loop_passes == 0)
+                    c.loop_cd_omega = (double) lad.cd_omega;
+                }
                 config_fp = strata::core::session_config_fingerprint(c);
             }
             id.model = *model_fp;

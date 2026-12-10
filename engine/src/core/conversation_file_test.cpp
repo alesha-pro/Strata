@@ -384,6 +384,24 @@ int main() {
         check(differs([](SessionConfig& d) { d.cvec = 7; }), "control vectors enter the config");
         check(differs([](SessionConfig& d) { d.switches[0].second = 1; }), "a switch value enters the config");
         check(differs([](SessionConfig& d) { d.switches.push_back({"X", 0}); }), "the switch list enters the config");
+        // loop adapter config: inactive (loop_passes <= 0) is bit-identical to stock; active enters passes & cd_omega (-0.0 == +0.0)
+        check(!differs([](SessionConfig& d) { d.loop_passes = 0; d.loop_cd_omega = 0.0; }),
+              "loop adapter off (0 passes, omega 0.0) matches base config");
+        check(!differs([](SessionConfig& d) { d.loop_passes = 0; d.loop_cd_omega = 0.5; }),
+              "loop adapter off ignores loop_cd_omega");
+        SessionConfig l2 = c; l2.loop_passes = 2; l2.loop_cd_omega = 0.0;
+        SessionConfig l3 = c; l3.loop_passes = 3; l3.loop_cd_omega = 0.0;
+        SessionConfig l2_cd = c; l2_cd.loop_passes = 2; l2_cd.loop_cd_omega = 0.25;
+        SessionConfig l2_neg0 = c; l2_neg0.loop_passes = 2; l2_neg0.loop_cd_omega = -0.0;
+        const uint64_t fp_l2 = session_config_fingerprint(l2);
+        const uint64_t fp_l3 = session_config_fingerprint(l3);
+        const uint64_t fp_l2_cd = session_config_fingerprint(l2_cd);
+        check(fp_l2 != base && fp_l3 != base && fp_l2 != fp_l3,
+              "loop_passes 2 vs 3 produce distinct fingerprints from base and each other");
+        check(fp_l2_cd != fp_l2 && fp_l2_cd != fp_l3 && fp_l2_cd != base,
+              "loop_cd_omega 0.0 vs 0.25 produce distinct fingerprints");
+        check(session_config_fingerprint(l2_neg0) == fp_l2,
+              "loop_cd_omega -0.0 normalizes to +0.0");
         // field boundaries: ("ab","c") and ("a","bc") hash differently
         SessionIdentityBuilder x(1), y(1);
         x.str("ab", "c"); y.str("a", "bc");
@@ -468,6 +486,58 @@ int main() {
         std::swap(swapped.experts[0].second, swapped.experts[1].second);
         check(session_model_fingerprint(session_model_inputs(swapped), c, error) && c != b,
               "inputs: the role each expert file plays enters the fingerprint");
+    }
+    // loop_adapter model inputs: empty leaves inputs unchanged; .safetensors adds required adapter + optional <stem>.json
+    {
+        SessionInputs plain;
+        plain.native_shards = {(dir / "ext-a.gguf").string()};
+        const auto base_inputs = session_model_inputs(plain);
+        SessionInputs empty_loop = plain;
+        empty_loop.loop_adapter = "";
+        const auto empty_inputs = session_model_inputs(empty_loop);
+        check(empty_inputs.size() == base_inputs.size() && empty_inputs.size() == 1 &&
+              empty_inputs[0].role == base_inputs[0].role && empty_inputs[0].path == base_inputs[0].path &&
+              empty_inputs[0].optional == base_inputs[0].optional,
+              "loop_adapter: empty path leaves session_model_inputs unchanged");
+        check(session_model_inputs(SessionInputs{}).empty(), "loop_adapter: default SessionInputs is empty");
+
+        const fs::path st = dir / "loop.safetensors";
+        const fs::path cfg = dir / "loop.json";
+        spit(st, std::vector<char>(1024, 'L'));
+        SessionInputs in;
+        in.loop_adapter = st.string();
+        const auto list = session_model_inputs(in);
+        check(list.size() == 2 &&
+              list[0].role == "loop_adapter" && list[0].path == st.string() && !list[0].optional &&
+              list[1].role == "loop_adapter config" && list[1].path == cfg.string() && list[1].optional,
+              "loop_adapter: .safetensors adds required adapter and optional sibling .json");
+        uint64_t fp_no_json = 0, fp_with_json = 0, fp_json_edit = 0, fp_st_edit = 0;
+        check(session_model_fingerprint(list, fp_no_json, error),
+              "loop_adapter: missing optional sibling .json fingerprints cleanly");
+        spit(cfg, std::vector<char>(64, 'J'));
+        check(session_model_fingerprint(list, fp_with_json, error) && fp_with_json != fp_no_json,
+              "loop_adapter: adding sibling .json changes model fingerprint");
+        spit(cfg, std::vector<char>(64, 'K'));
+        check(session_model_fingerprint(list, fp_json_edit, error) && fp_json_edit != fp_with_json,
+              "loop_adapter: modifying sibling .json invalidates model fingerprint");
+        auto sd = slurp(st); sd[0] = 'M'; spit(st, sd);
+        check(session_model_fingerprint(list, fp_st_edit, error) && fp_st_edit != fp_json_edit,
+              "loop_adapter: modifying .safetensors invalidates model fingerprint");
+
+        for (const char* name : {"loop.bin", "loop.safetensors.bak"}) {
+            const fs::path other = dir / name;
+            spit(other, std::vector<char>(256, 'B'));
+            SessionInputs non_st;
+            non_st.loop_adapter = other.string();
+            const auto other_list = session_model_inputs(non_st);
+            check(other_list.size() == 1 &&
+                  other_list[0].role == "loop_adapter" && other_list[0].path == other.string() &&
+                  !other_list[0].optional,
+                  "loop_adapter: non-.safetensors path adds only loop_adapter");
+            uint64_t fp_other = 0;
+            check(session_model_fingerprint(other_list, fp_other, error),
+                  "loop_adapter: non-.safetensors path fingerprints");
+        }
     }
     // spill fp: an --mtp directory holding only draft_vocab.bin (an rt dir) resolves to the sibling GGUF the Metal
     // loader opens, not to dense.bin it never has; a pack dir keeps its own files; a cleared drafter lists nothing

@@ -896,6 +896,10 @@ uint64_t session_config_fingerprint(const SessionConfig& c) {
     b.u64("cvec", c.cvec);
     b.u64("switches", c.switches.size());
     for (const auto& [name, value] : c.switches) b.i64("switch." + name, value);
+    if (c.loop_passes > 0) {
+        b.i64("loop_passes", c.loop_passes);
+        b.f64("loop_cd_omega", c.loop_cd_omega == 0.0 ? 0.0 : c.loop_cd_omega);
+    }
     return b.digest();
 }
 
@@ -938,6 +942,15 @@ std::vector<SessionModelFile> session_model_inputs(const SessionInputs& in) {
     // nothing is listed here (a directory without dense.bin is an rt directory, not a missing pack file)
     if (!in.pack.empty()) f.push_back({"pack native_experts.txt", in.pack + "/native_experts.txt", true});
     for (const auto& [role, path] : in.experts) f.push_back({role, path});
+    if (!in.loop_adapter.empty()) {
+        f.push_back({"loop_adapter", in.loop_adapter});
+        std::string jpath = in.loop_adapter;
+        const size_t dot = jpath.rfind(".safetensors");
+        if (dot != std::string::npos && dot + 12 == jpath.size()) {
+            jpath.replace(dot, 12, ".json");
+            f.push_back({"loop_adapter config", jpath, true});
+        }
+    }
     return f;
 }
 

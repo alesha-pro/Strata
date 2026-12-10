@@ -80,6 +80,8 @@ struct SessionConfig {
     uint64_t cvec = 0;
     // the arithmetic switches that change the computed state (name, value), in a fixed order
     std::vector<std::pair<std::string, int64_t>> switches;
+    int64_t loop_passes = 0;        ///< 0 when no --loop-adapter is loaded; else resolved pass count (>= 2)
+    double loop_cd_omega = 0.0;     ///< LoopCD-Hidden weight when loop_passes > 0
 };
 uint64_t session_config_fingerprint(const SessionConfig& config);
 
@@ -105,6 +107,7 @@ struct SessionInputs {
     std::vector<std::string> native_shards, native_dense, native_head;
     std::string embedding, ple, pack, mtp;
     std::vector<std::pair<std::string, std::string>> experts;
+    std::string loop_adapter;       ///< --loop-adapter FILE (.safetensors, optional sibling .json)
 };
 // The fingerprint's list: every role with its file, none merged (a path in two roles is two entries).
 std::vector<SessionModelFile> session_model_inputs(const SessionInputs& inputs);
