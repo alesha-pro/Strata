@@ -132,6 +132,8 @@ python3 terminal/serve/server.py \
   --port 18451
 ```
 
+**1x RTX 4090 (24 GB, `sm_89`):** the 1x 3090 config above runs as is (build with `-DCMAKE_CUDA_ARCHITECTURES=89`). On this card change `"--prefill", "512"` to `"4096"` in the config: all 10,240 experts still stay resident (22.1 GB VRAM in total, desktop included), prompt reading doubles (~4,450 → ~8,700 tok/s on 16K-token prompts) and decode is unchanged (prose 211-224 tok/s, code edits up to ~920 tok/s). `--prefill 512` only pays off when the expert cache cannot hold every expert (see `docs/GYRO.md`).
+
 **2x RTX 3090 Continuous Batching** *(32 concurrent slots `int8` KV at **967 tok/s**, or 48 slots at **1,026 tok/s**)*:
 
 ```bash
