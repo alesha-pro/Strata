@@ -24,6 +24,7 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/head_mmvq.hpp"
 #include "w2_3090.cuh"
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/dp4a.hpp"
@@ -4701,13 +4702,8 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
            (ggml_type == 23 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 11);
 }
 
-void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
-                    int n_out, int ncols, void* stream) {
-    if (!native_mmvq_il_supported(ggml_type, ncols, n_out)) {
-        native_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
-        return;
-    }
-    const int r = g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out);
+static void launch_interleaved_rows(int r, int ggml_type, const void* weights, const void* x_q8_1,
+                                    const void* x_il, float* y, int n_in, int n_out, int ncols, void* stream) {
     strata::dispatch::kernel(strata::dispatch::kDense, 10 + r, ggml_type, n_in, n_out, ncols);   // BW-MEASURE: the interleaved MMVQ, r rows a warp
     validate_shape(n_in, ncols, QK);
     validate_pointer(weights);
@@ -4724,6 +4720,58 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
     case 11: launch_il_rows<IlQ3K>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
     }
     launch_check();
+}
+
+void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
+                    int n_out, int ncols, void* stream) {
+    if (!native_mmvq_il_supported(ggml_type, ncols, n_out)) {
+        native_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
+        return;
+    }
+    const int r = g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out);
+    launch_interleaved_rows(r, ggml_type, weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream);
+}
+
+static int ada_q6_head_rows(int type, int n_in, int n_out, int ncols) {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    static const bool enabled = [] {
+        const char* value = std::getenv("STRATA_SM89_Q6_HEAD_IL");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    if (!enabled || !strata::core::q4_opt_enabled() || !g_multi_exact || g_tune_rows != 0 ||
+        type != 14 || n_in != 2048 || ncols < 5 || ncols > 8 ||
+        (n_out != 248320 && !(n_out == 106299 && ncols == 7))) return 0;
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess) return 0;
+    static thread_local int last_device = -1;
+    static thread_local bool supported = false;
+    if (device != last_device) {
+        int major = 0, minor = 0, sms = 0;
+        supported = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) == cudaSuccess &&
+                    major == 8 && minor == 9 && sms == 128;
+        last_device = device;
+    }
+    if (supported) return ncols == 5 ? 1 : 2;
+#else
+    (void) type; (void) n_in; (void) n_out; (void) ncols;
+#endif
+    return 0;
+}
+
+void native_head_mmvq(int type, const void* weights, const void* x_q8_1, void* x_il, float* y,
+                      int n_in, int n_out, int ncols, bool allow_il, void* stream) {
+    if (allow_il) {
+        const int rows = ada_q6_head_rows(type, n_in, n_out, ncols);
+        if (rows || native_mmvq_il_supported(type, ncols, n_out)) {
+            if (ncols >= 2) native_q8_1_interleave(x_q8_1, x_il, n_in, ncols, stream);
+            if (rows) launch_interleaved_rows(rows, type, weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream);
+            else native_mmvq_il(type, weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream);
+            return;
+        }
+    }
+    native_mmvq(type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
 #else  // HIP: no interleaved path
