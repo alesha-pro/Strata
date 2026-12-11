@@ -1,0 +1,2422 @@
+{
+  "compare-ref": {
+    "meta": {
+      "arm": "native",
+      "settings": {},
+      "argument_changes": {},
+      "start_utc": "2026-12-11T08:59:37.944210+00:00",
+      "profile": "full",
+      "port_released": true,
+      "unit_active": false,
+      "after": {
+        "apps": ""
+      },
+      "before_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 33,
+        "temp": 23,
+        "util": 0
+      },
+      "loaded_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 18808,
+        "temp": 32,
+        "util": 56
+      },
+      "after_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 33,
+        "temp": 27,
+        "util": 69
+      }
+    },
+    "samples": {
+      "schema": 1,
+      "label": "compare-ref",
+      "profile": "full",
+      "started_at": "2026-12-11T08:59:52.450600+00:00",
+      "model": "qwen4-35b-a3b-gsq-iq3xxs-uncensored",
+      "cases": [
+        "zh-chat",
+        "en-code",
+        "zh-code",
+        "long-zh"
+      ],
+      "complete": true,
+      "runs": [
+        {
+          "case": "zh-chat",
+          "finish_reason": "stop",
+          "ttft_s": 0.0585019129794091,
+          "total_s": 1.7988198770035524,
+          "decode_tps": 274.5,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1215.6,
+          "usage": {
+            "prompt_tokens": 53,
+            "completion_tokens": 479,
+            "total_tokens": 532,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 53,
+            "prompt_ms": 43.6,
+            "prompt_per_token_ms": 0.823,
+            "prompt_per_second": 1215.6,
+            "predicted_n": 479,
+            "predicted_ms": 1745.0,
+            "predicted_per_token_ms": 3.643,
+            "predicted_per_second": 274.5,
+            "draft_n": 441,
+            "draft_n_accepted": 185
+          },
+          "output_sha256": {
+            "content": "0b2cc38295dd2f1576978d09ee8b46ed9cd02459fac23ce646cfac4f67f6a373",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "6d88a2f6dee2267c420446d8ce9896843b51377c2c5e75ee12ad2b4f0bb94fa6"
+        },
+        {
+          "case": "en-code",
+          "finish_reason": "length",
+          "ttft_s": 0.0566111899970565,
+          "total_s": 1.6647825350228231,
+          "decode_tps": 558.1,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1250.0,
+          "usage": {
+            "prompt_tokens": 53,
+            "completion_tokens": 900,
+            "total_tokens": 953,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 53,
+            "prompt_ms": 42.4,
+            "prompt_per_token_ms": 0.8,
+            "prompt_per_second": 1250.0,
+            "predicted_n": 900,
+            "predicted_ms": 1612.7,
+            "predicted_per_token_ms": 1.792,
+            "predicted_per_second": 558.1,
+            "draft_n": 1005,
+            "draft_n_accepted": 701
+          },
+          "output_sha256": {
+            "content": "9ebae8162c059688f5a8db46b8aceae2d25a9ddb781b9d8ca03fcd0390e02d60",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "72b2400ec6f1d141b10bf00e5367d981a0891fe8f9aef6e325444e30e0d4bcfb"
+        },
+        {
+          "case": "zh-code",
+          "finish_reason": "length",
+          "ttft_s": 0.0667927390022669,
+          "total_s": 1.6394593360018916,
+          "decode_tps": 570.6,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1255.7,
+          "usage": {
+            "prompt_tokens": 55,
+            "completion_tokens": 900,
+            "total_tokens": 955,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 55,
+            "prompt_ms": 43.8,
+            "prompt_per_token_ms": 0.796,
+            "prompt_per_second": 1255.7,
+            "predicted_n": 900,
+            "predicted_ms": 1577.4,
+            "predicted_per_token_ms": 1.753,
+            "predicted_per_second": 570.6,
+            "draft_n": 906,
+            "draft_n_accepted": 695
+          },
+          "output_sha256": {
+            "content": "b133402d0dbdaa6bfaafbec9e47e81d8fe00227e61faf15415ba17317dc947ef",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "75520fb2146c7361455ddbfab15d75fec98d9abaee2300ae4fe4eb7172aaf385"
+        },
+        {
+          "case": "long-zh",
+          "finish_reason": "length",
+          "ttft_s": 6.469673900981434,
+          "total_s": 7.542040828993777,
+          "decode_tps": 356.5,
+          "decode_tps_source": "engine",
+          "prompt_tps": 9536.5,
+          "usage": {
+            "prompt_tokens": 61330,
+            "completion_tokens": 384,
+            "total_tokens": 61714,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 61330,
+            "prompt_ms": 6431.1,
+            "prompt_per_token_ms": 0.105,
+            "prompt_per_second": 9536.5,
+            "predicted_n": 384,
+            "predicted_ms": 1077.2,
+            "predicted_per_token_ms": 2.805,
+            "predicted_per_second": 356.5,
+            "draft_n": 387,
+            "draft_n_accepted": 233
+          },
+          "output_sha256": {
+            "content": "66506479931a70271007b16bdd0377731db74db4d9234c40fb81590b4d306e86",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "71573e84849a877aabf1e6047d0c11c03e8d3364793e6064528663b87ffcd96e"
+        }
+      ]
+    }
+  },
+  "pair1-a": {
+    "meta": {
+      "arm": "off",
+      "settings": {
+        "STRATA_PLE_COMPACT": "0"
+      },
+      "argument_changes": {},
+      "start_utc": "2026-12-11T09:00:07.539491+00:00",
+      "profile": "full",
+      "port_released": true,
+      "unit_active": false,
+      "after": {
+        "apps": ""
+      },
+      "before_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 33,
+        "temp": 26,
+        "util": 0
+      },
+      "loaded_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 18802,
+        "temp": 27,
+        "util": 0
+      },
+      "after_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 33,
+        "temp": 28,
+        "util": 80
+      }
+    },
+    "samples": {
+      "schema": 1,
+      "label": "pair1-a",
+      "profile": "full",
+      "started_at": "2026-12-11T09:00:22.822401+00:00",
+      "model": "qwen4-35b-a3b-gsq-iq3xxs-uncensored",
+      "cases": [
+        "zh-chat",
+        "en-code",
+        "zh-code",
+        "long-zh"
+      ],
+      "complete": true,
+      "runs": [
+        {
+          "case": "zh-chat",
+          "finish_reason": "stop",
+          "ttft_s": 0.06886724999640137,
+          "total_s": 1.8149456790124532,
+          "decode_tps": 273.7,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1241.2,
+          "usage": {
+            "prompt_tokens": 53,
+            "completion_tokens": 479,
+            "total_tokens": 532,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 53,
+            "prompt_ms": 42.7,
+            "prompt_per_token_ms": 0.806,
+            "prompt_per_second": 1241.2,
+            "predicted_n": 479,
+            "predicted_ms": 1750.2,
+            "predicted_per_token_ms": 3.654,
+            "predicted_per_second": 273.7,
+            "draft_n": 441,
+            "draft_n_accepted": 185
+          },
+          "output_sha256": {
+            "content": "0b2cc38295dd2f1576978d09ee8b46ed9cd02459fac23ce646cfac4f67f6a373",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "6d88a2f6dee2267c420446d8ce9896843b51377c2c5e75ee12ad2b4f0bb94fa6"
+        },
+        {
+          "case": "en-code",
+          "finish_reason": "length",
+          "ttft_s": 0.05806152199511416,
+          "total_s": 1.6666469589981716,
+          "decode_tps": 557.9,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1261.9,
+          "usage": {
+            "prompt_tokens": 53,
+            "completion_tokens": 900,
+            "total_tokens": 953,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 53,
+            "prompt_ms": 42.0,
+            "prompt_per_token_ms": 0.792,
+            "prompt_per_second": 1261.9,
+            "predicted_n": 900,
+            "predicted_ms": 1613.1,
+            "predicted_per_token_ms": 1.792,
+            "predicted_per_second": 557.9,
+            "draft_n": 1005,
+            "draft_n_accepted": 701
+          },
+          "output_sha256": {
+            "content": "9ebae8162c059688f5a8db46b8aceae2d25a9ddb781b9d8ca03fcd0390e02d60",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "72b2400ec6f1d141b10bf00e5367d981a0891fe8f9aef6e325444e30e0d4bcfb"
+        },
+        {
+          "case": "zh-code",
+          "finish_reason": "length",
+          "ttft_s": 0.05608494600164704,
+          "total_s": 1.6285076109925285,
+          "decode_tps": 570.8,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1270.2,
+          "usage": {
+            "prompt_tokens": 55,
+            "completion_tokens": 900,
+            "total_tokens": 955,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 55,
+            "prompt_ms": 43.3,
+            "prompt_per_token_ms": 0.787,
+            "prompt_per_second": 1270.2,
+            "predicted_n": 900,
+            "predicted_ms": 1576.8,
+            "predicted_per_token_ms": 1.752,
+            "predicted_per_second": 570.8,
+            "draft_n": 906,
+            "draft_n_accepted": 695
+          },
+          "output_sha256": {
+            "content": "b133402d0dbdaa6bfaafbec9e47e81d8fe00227e61faf15415ba17317dc947ef",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "75520fb2146c7361455ddbfab15d75fec98d9abaee2300ae4fe4eb7172aaf385"
+        },
+        {
+          "case": "long-zh",
+          "finish_reason": "length",
+          "ttft_s": 6.462358057004167,
+          "total_s": 7.538883291999809,
+          "decode_tps": 354.9,
+          "decode_tps_source": "engine",
+          "prompt_tps": 9542.9,
+          "usage": {
+            "prompt_tokens": 61330,
+            "completion_tokens": 384,
+            "total_tokens": 61714,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 61330,
+            "prompt_ms": 6426.8,
+            "prompt_per_token_ms": 0.105,
+            "prompt_per_second": 9542.9,
+            "predicted_n": 384,
+            "predicted_ms": 1081.9,
+            "predicted_per_token_ms": 2.817,
+            "predicted_per_second": 354.9,
+            "draft_n": 387,
+            "draft_n_accepted": 233
+          },
+          "output_sha256": {
+            "content": "66506479931a70271007b16bdd0377731db74db4d9234c40fb81590b4d306e86",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "71573e84849a877aabf1e6047d0c11c03e8d3364793e6064528663b87ffcd96e"
+        }
+      ]
+    }
+  },
+  "pair1-b": {
+    "meta": {
+      "arm": "compact",
+      "settings": {
+        "STRATA_PLE_COMPACT": "1"
+      },
+      "argument_changes": {},
+      "start_utc": "2026-12-11T09:00:37.576102+00:00",
+      "profile": "full",
+      "port_released": true,
+      "unit_active": false,
+      "after": {
+        "apps": ""
+      },
+      "before_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 33,
+        "temp": 27,
+        "util": 0
+      },
+      "loaded_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 18812,
+        "temp": 27,
+        "util": 0
+      },
+      "after_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 33,
+        "temp": 28,
+        "util": 0
+      }
+    },
+    "samples": {
+      "schema": 1,
+      "label": "pair1-b",
+      "profile": "full",
+      "started_at": "2026-12-11T09:00:52.831858+00:00",
+      "model": "qwen4-35b-a3b-gsq-iq3xxs-uncensored",
+      "cases": [
+        "zh-chat",
+        "en-code",
+        "zh-code",
+        "long-zh"
+      ],
+      "complete": true,
+      "runs": [
+        {
+          "case": "zh-chat",
+          "finish_reason": "stop",
+          "ttft_s": 0.05643762199906632,
+          "total_s": 1.7977323319937568,
+          "decode_tps": 274.4,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1267.9,
+          "usage": {
+            "prompt_tokens": 53,
+            "completion_tokens": 479,
+            "total_tokens": 532,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 53,
+            "prompt_ms": 41.8,
+            "prompt_per_token_ms": 0.789,
+            "prompt_per_second": 1267.9,
+            "predicted_n": 479,
+            "predicted_ms": 1745.5,
+            "predicted_per_token_ms": 3.644,
+            "predicted_per_second": 274.4,
+            "draft_n": 441,
+            "draft_n_accepted": 185
+          },
+          "output_sha256": {
+            "content": "0b2cc38295dd2f1576978d09ee8b46ed9cd02459fac23ce646cfac4f67f6a373",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "6d88a2f6dee2267c420446d8ce9896843b51377c2c5e75ee12ad2b4f0bb94fa6"
+        },
+        {
+          "case": "en-code",
+          "finish_reason": "length",
+          "ttft_s": 0.05702196600032039,
+          "total_s": 1.666654070984805,
+          "decode_tps": 558.5,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1235.4,
+          "usage": {
+            "prompt_tokens": 53,
+            "completion_tokens": 900,
+            "total_tokens": 953,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 53,
+            "prompt_ms": 42.9,
+            "prompt_per_token_ms": 0.809,
+            "prompt_per_second": 1235.4,
+            "predicted_n": 900,
+            "predicted_ms": 1611.4,
+            "predicted_per_token_ms": 1.79,
+            "predicted_per_second": 558.5,
+            "draft_n": 1005,
+            "draft_n_accepted": 701
+          },
+          "output_sha256": {
+            "content": "9ebae8162c059688f5a8db46b8aceae2d25a9ddb781b9d8ca03fcd0390e02d60",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "72b2400ec6f1d141b10bf00e5367d981a0891fe8f9aef6e325444e30e0d4bcfb"
+        },
+        {
+          "case": "zh-code",
+          "finish_reason": "length",
+          "ttft_s": 0.0664920209965203,
+          "total_s": 1.6395304899779148,
+          "decode_tps": 570.3,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1264.4,
+          "usage": {
+            "prompt_tokens": 55,
+            "completion_tokens": 900,
+            "total_tokens": 955,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 55,
+            "prompt_ms": 43.5,
+            "prompt_per_token_ms": 0.791,
+            "prompt_per_second": 1264.4,
+            "predicted_n": 900,
+            "predicted_ms": 1578.0,
+            "predicted_per_token_ms": 1.753,
+            "predicted_per_second": 570.3,
+            "draft_n": 906,
+            "draft_n_accepted": 695
+          },
+          "output_sha256": {
+            "content": "b133402d0dbdaa6bfaafbec9e47e81d8fe00227e61faf15415ba17317dc947ef",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "75520fb2146c7361455ddbfab15d75fec98d9abaee2300ae4fe4eb7172aaf385"
+        },
+        {
+          "case": "long-zh",
+          "finish_reason": "length",
+          "ttft_s": 6.43449739299831,
+          "total_s": 7.510801289987285,
+          "decode_tps": 355.1,
+          "decode_tps_source": "engine",
+          "prompt_tps": 9581.0,
+          "usage": {
+            "prompt_tokens": 61330,
+            "completion_tokens": 384,
+            "total_tokens": 61714,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 61330,
+            "prompt_ms": 6401.2,
+            "prompt_per_token_ms": 0.104,
+            "prompt_per_second": 9581.0,
+            "predicted_n": 384,
+            "predicted_ms": 1081.3,
+            "predicted_per_token_ms": 2.816,
+            "predicted_per_second": 355.1,
+            "draft_n": 387,
+            "draft_n_accepted": 233
+          },
+          "output_sha256": {
+            "content": "66506479931a70271007b16bdd0377731db74db4d9234c40fb81590b4d306e86",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "71573e84849a877aabf1e6047d0c11c03e8d3364793e6064528663b87ffcd96e"
+        }
+      ]
+    }
+  },
+  "pair2-a": {
+    "meta": {
+      "arm": "off",
+      "settings": {
+        "STRATA_PLE_COMPACT": "0"
+      },
+      "argument_changes": {},
+      "start_utc": "2026-12-11T09:01:37.093526+00:00",
+      "profile": "full",
+      "port_released": true,
+      "unit_active": false,
+      "after": {
+        "apps": ""
+      },
+      "before_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 33,
+        "temp": 28,
+        "util": 0
+      },
+      "loaded_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 18802,
+        "temp": 28,
+        "util": 0
+      },
+      "after_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 33,
+        "temp": 29,
+        "util": 34
+      }
+    },
+    "samples": {
+      "schema": 1,
+      "label": "pair2-a",
+      "profile": "full",
+      "started_at": "2026-12-11T09:01:52.420196+00:00",
+      "model": "qwen4-35b-a3b-gsq-iq3xxs-uncensored",
+      "cases": [
+        "zh-chat",
+        "en-code",
+        "zh-code",
+        "long-zh"
+      ],
+      "complete": true,
+      "runs": [
+        {
+          "case": "zh-chat",
+          "finish_reason": "stop",
+          "ttft_s": 0.060393697989638895,
+          "total_s": 1.8020259159966372,
+          "decode_tps": 274.3,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1224.0,
+          "usage": {
+            "prompt_tokens": 53,
+            "completion_tokens": 479,
+            "total_tokens": 532,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 53,
+            "prompt_ms": 43.3,
+            "prompt_per_token_ms": 0.817,
+            "prompt_per_second": 1224.0,
+            "predicted_n": 479,
+            "predicted_ms": 1746.0,
+            "predicted_per_token_ms": 3.645,
+            "predicted_per_second": 274.3,
+            "draft_n": 441,
+            "draft_n_accepted": 185
+          },
+          "output_sha256": {
+            "content": "0b2cc38295dd2f1576978d09ee8b46ed9cd02459fac23ce646cfac4f67f6a373",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "6d88a2f6dee2267c420446d8ce9896843b51377c2c5e75ee12ad2b4f0bb94fa6"
+        },
+        {
+          "case": "en-code",
+          "finish_reason": "length",
+          "ttft_s": 0.06632960398565046,
+          "total_s": 1.6747350609803107,
+          "decode_tps": 558.0,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1070.7,
+          "usage": {
+            "prompt_tokens": 53,
+            "completion_tokens": 900,
+            "total_tokens": 953,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 53,
+            "prompt_ms": 49.5,
+            "prompt_per_token_ms": 0.934,
+            "prompt_per_second": 1070.7,
+            "predicted_n": 900,
+            "predicted_ms": 1612.8,
+            "predicted_per_token_ms": 1.792,
+            "predicted_per_second": 558.0,
+            "draft_n": 1006,
+            "draft_n_accepted": 701
+          },
+          "output_sha256": {
+            "content": "9ebae8162c059688f5a8db46b8aceae2d25a9ddb781b9d8ca03fcd0390e02d60",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "72b2400ec6f1d141b10bf00e5367d981a0891fe8f9aef6e325444e30e0d4bcfb"
+        },
+        {
+          "case": "zh-code",
+          "finish_reason": "length",
+          "ttft_s": 0.058854248985880986,
+          "total_s": 1.6287820599973202,
+          "decode_tps": 571.6,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1250.0,
+          "usage": {
+            "prompt_tokens": 55,
+            "completion_tokens": 900,
+            "total_tokens": 955,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 55,
+            "prompt_ms": 44.0,
+            "prompt_per_token_ms": 0.8,
+            "prompt_per_second": 1250.0,
+            "predicted_n": 900,
+            "predicted_ms": 1574.4,
+            "predicted_per_token_ms": 1.749,
+            "predicted_per_second": 571.6,
+            "draft_n": 906,
+            "draft_n_accepted": 695
+          },
+          "output_sha256": {
+            "content": "b133402d0dbdaa6bfaafbec9e47e81d8fe00227e61faf15415ba17317dc947ef",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "75520fb2146c7361455ddbfab15d75fec98d9abaee2300ae4fe4eb7172aaf385"
+        },
+        {
+          "case": "long-zh",
+          "finish_reason": "length",
+          "ttft_s": 6.485872320015915,
+          "total_s": 7.554224810999585,
+          "decode_tps": 357.8,
+          "decode_tps_source": "engine",
+          "prompt_tps": 9529.2,
+          "usage": {
+            "prompt_tokens": 61330,
+            "completion_tokens": 384,
+            "total_tokens": 61714,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 61330,
+            "prompt_ms": 6436.0,
+            "prompt_per_token_ms": 0.105,
+            "prompt_per_second": 9529.2,
+            "predicted_n": 384,
+            "predicted_ms": 1073.2,
+            "predicted_per_token_ms": 2.795,
+            "predicted_per_second": 357.8,
+            "draft_n": 387,
+            "draft_n_accepted": 233
+          },
+          "output_sha256": {
+            "content": "66506479931a70271007b16bdd0377731db74db4d9234c40fb81590b4d306e86",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "71573e84849a877aabf1e6047d0c11c03e8d3364793e6064528663b87ffcd96e"
+        }
+      ]
+    }
+  },
+  "pair2-b": {
+    "meta": {
+      "arm": "compact",
+      "settings": {
+        "STRATA_PLE_COMPACT": "1"
+      },
+      "argument_changes": {},
+      "start_utc": "2026-12-11T09:01:07.319747+00:00",
+      "profile": "full",
+      "port_released": true,
+      "unit_active": false,
+      "after": {
+        "apps": ""
+      },
+      "before_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 33,
+        "temp": 28,
+        "util": 0
+      },
+      "loaded_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 18812,
+        "temp": 27,
+        "util": 55
+      },
+      "after_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 33,
+        "temp": 29,
+        "util": 80
+      }
+    },
+    "samples": {
+      "schema": 1,
+      "label": "pair2-b",
+      "profile": "full",
+      "started_at": "2026-12-11T09:01:22.603337+00:00",
+      "model": "qwen4-35b-a3b-gsq-iq3xxs-uncensored",
+      "cases": [
+        "zh-chat",
+        "en-code",
+        "zh-code",
+        "long-zh"
+      ],
+      "complete": true,
+      "runs": [
+        {
+          "case": "zh-chat",
+          "finish_reason": "stop",
+          "ttft_s": 0.05618310201680288,
+          "total_s": 1.7969706139992923,
+          "decode_tps": 274.5,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1250.0,
+          "usage": {
+            "prompt_tokens": 53,
+            "completion_tokens": 479,
+            "total_tokens": 532,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 53,
+            "prompt_ms": 42.4,
+            "prompt_per_token_ms": 0.8,
+            "prompt_per_second": 1250.0,
+            "predicted_n": 479,
+            "predicted_ms": 1745.2,
+            "predicted_per_token_ms": 3.643,
+            "predicted_per_second": 274.5,
+            "draft_n": 441,
+            "draft_n_accepted": 185
+          },
+          "output_sha256": {
+            "content": "0b2cc38295dd2f1576978d09ee8b46ed9cd02459fac23ce646cfac4f67f6a373",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "6d88a2f6dee2267c420446d8ce9896843b51377c2c5e75ee12ad2b4f0bb94fa6"
+        },
+        {
+          "case": "en-code",
+          "finish_reason": "length",
+          "ttft_s": 0.05696087100659497,
+          "total_s": 1.661849642987363,
+          "decode_tps": 559.3,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1255.9,
+          "usage": {
+            "prompt_tokens": 53,
+            "completion_tokens": 900,
+            "total_tokens": 953,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 53,
+            "prompt_ms": 42.2,
+            "prompt_per_token_ms": 0.796,
+            "prompt_per_second": 1255.9,
+            "predicted_n": 900,
+            "predicted_ms": 1609.1,
+            "predicted_per_token_ms": 1.788,
+            "predicted_per_second": 559.3,
+            "draft_n": 1005,
+            "draft_n_accepted": 701
+          },
+          "output_sha256": {
+            "content": "9ebae8162c059688f5a8db46b8aceae2d25a9ddb781b9d8ca03fcd0390e02d60",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "72b2400ec6f1d141b10bf00e5367d981a0891fe8f9aef6e325444e30e0d4bcfb"
+        },
+        {
+          "case": "zh-code",
+          "finish_reason": "length",
+          "ttft_s": 0.06189274101052433,
+          "total_s": 1.639632694015745,
+          "decode_tps": 569.8,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1264.4,
+          "usage": {
+            "prompt_tokens": 55,
+            "completion_tokens": 900,
+            "total_tokens": 955,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 55,
+            "prompt_ms": 43.5,
+            "prompt_per_token_ms": 0.791,
+            "prompt_per_second": 1264.4,
+            "predicted_n": 900,
+            "predicted_ms": 1579.4,
+            "predicted_per_token_ms": 1.755,
+            "predicted_per_second": 569.8,
+            "draft_n": 906,
+            "draft_n_accepted": 695
+          },
+          "output_sha256": {
+            "content": "b133402d0dbdaa6bfaafbec9e47e81d8fe00227e61faf15415ba17317dc947ef",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "75520fb2146c7361455ddbfab15d75fec98d9abaee2300ae4fe4eb7172aaf385"
+        },
+        {
+          "case": "long-zh",
+          "finish_reason": "length",
+          "ttft_s": 6.411651835020166,
+          "total_s": 7.485534156003268,
+          "decode_tps": 356.3,
+          "decode_tps_source": "engine",
+          "prompt_tps": 9618.9,
+          "usage": {
+            "prompt_tokens": 61330,
+            "completion_tokens": 384,
+            "total_tokens": 61714,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 61330,
+            "prompt_ms": 6376.0,
+            "prompt_per_token_ms": 0.104,
+            "prompt_per_second": 9618.9,
+            "predicted_n": 384,
+            "predicted_ms": 1077.6,
+            "predicted_per_token_ms": 2.806,
+            "predicted_per_second": 356.3,
+            "draft_n": 387,
+            "draft_n_accepted": 233
+          },
+          "output_sha256": {
+            "content": "66506479931a70271007b16bdd0377731db74db4d9234c40fb81590b4d306e86",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "71573e84849a877aabf1e6047d0c11c03e8d3364793e6064528663b87ffcd96e"
+        }
+      ]
+    }
+  },
+  "pair3-a": {
+    "meta": {
+      "arm": "off",
+      "settings": {
+        "STRATA_PLE_COMPACT": "0"
+      },
+      "argument_changes": {},
+      "start_utc": "2026-12-11T09:02:07.532733+00:00",
+      "profile": "full",
+      "port_released": true,
+      "unit_active": false,
+      "after": {
+        "apps": ""
+      },
+      "before_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 33,
+        "temp": 29,
+        "util": 0
+      },
+      "loaded_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 18802,
+        "temp": 27,
+        "util": 0
+      },
+      "after_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 33,
+        "temp": 29,
+        "util": 0
+      }
+    },
+    "samples": {
+      "schema": 1,
+      "label": "pair3-a",
+      "profile": "full",
+      "started_at": "2026-12-11T09:02:28.825196+00:00",
+      "model": "qwen4-35b-a3b-gsq-iq3xxs-uncensored",
+      "cases": [
+        "zh-chat",
+        "en-code",
+        "zh-code",
+        "long-zh"
+      ],
+      "complete": true,
+      "runs": [
+        {
+          "case": "zh-chat",
+          "finish_reason": "stop",
+          "ttft_s": 0.055167392012663186,
+          "total_s": 1.785831646004226,
+          "decode_tps": 276.1,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1253.0,
+          "usage": {
+            "prompt_tokens": 53,
+            "completion_tokens": 479,
+            "total_tokens": 532,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 53,
+            "prompt_ms": 42.3,
+            "prompt_per_token_ms": 0.798,
+            "prompt_per_second": 1253.0,
+            "predicted_n": 479,
+            "predicted_ms": 1735.1,
+            "predicted_per_token_ms": 3.622,
+            "predicted_per_second": 276.1,
+            "draft_n": 441,
+            "draft_n_accepted": 185
+          },
+          "output_sha256": {
+            "content": "0b2cc38295dd2f1576978d09ee8b46ed9cd02459fac23ce646cfac4f67f6a373",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "6d88a2f6dee2267c420446d8ce9896843b51377c2c5e75ee12ad2b4f0bb94fa6"
+        },
+        {
+          "case": "en-code",
+          "finish_reason": "length",
+          "ttft_s": 0.056497134995879605,
+          "total_s": 1.661819747008849,
+          "decode_tps": 559.2,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1255.9,
+          "usage": {
+            "prompt_tokens": 53,
+            "completion_tokens": 900,
+            "total_tokens": 953,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 53,
+            "prompt_ms": 42.2,
+            "prompt_per_token_ms": 0.796,
+            "prompt_per_second": 1255.9,
+            "predicted_n": 900,
+            "predicted_ms": 1609.4,
+            "predicted_per_token_ms": 1.788,
+            "predicted_per_second": 559.2,
+            "draft_n": 1005,
+            "draft_n_accepted": 701
+          },
+          "output_sha256": {
+            "content": "9ebae8162c059688f5a8db46b8aceae2d25a9ddb781b9d8ca03fcd0390e02d60",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "72b2400ec6f1d141b10bf00e5367d981a0891fe8f9aef6e325444e30e0d4bcfb"
+        },
+        {
+          "case": "zh-code",
+          "finish_reason": "length",
+          "ttft_s": 0.057253303995821625,
+          "total_s": 1.6353042639966588,
+          "decode_tps": 568.8,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1267.3,
+          "usage": {
+            "prompt_tokens": 55,
+            "completion_tokens": 900,
+            "total_tokens": 955,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 55,
+            "prompt_ms": 43.4,
+            "prompt_per_token_ms": 0.789,
+            "prompt_per_second": 1267.3,
+            "predicted_n": 900,
+            "predicted_ms": 1582.2,
+            "predicted_per_token_ms": 1.758,
+            "predicted_per_second": 568.8,
+            "draft_n": 906,
+            "draft_n_accepted": 695
+          },
+          "output_sha256": {
+            "content": "b133402d0dbdaa6bfaafbec9e47e81d8fe00227e61faf15415ba17317dc947ef",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "75520fb2146c7361455ddbfab15d75fec98d9abaee2300ae4fe4eb7172aaf385"
+        },
+        {
+          "case": "long-zh",
+          "finish_reason": "length",
+          "ttft_s": 6.473023219994502,
+          "total_s": 7.544787819002522,
+          "decode_tps": 356.6,
+          "decode_tps_source": "engine",
+          "prompt_tps": 9538.5,
+          "usage": {
+            "prompt_tokens": 61330,
+            "completion_tokens": 384,
+            "total_tokens": 61714,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 61330,
+            "prompt_ms": 6429.7,
+            "prompt_per_token_ms": 0.105,
+            "prompt_per_second": 9538.5,
+            "predicted_n": 384,
+            "predicted_ms": 1076.8,
+            "predicted_per_token_ms": 2.804,
+            "predicted_per_second": 356.6,
+            "draft_n": 386,
+            "draft_n_accepted": 233
+          },
+          "output_sha256": {
+            "content": "66506479931a70271007b16bdd0377731db74db4d9234c40fb81590b4d306e86",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "71573e84849a877aabf1e6047d0c11c03e8d3364793e6064528663b87ffcd96e"
+        }
+      ]
+    }
+  },
+  "pair3-b": {
+    "meta": {
+      "arm": "compact",
+      "settings": {
+        "STRATA_PLE_COMPACT": "1"
+      },
+      "argument_changes": {},
+      "start_utc": "2026-12-11T09:02:43.211582+00:00",
+      "profile": "full",
+      "port_released": true,
+      "unit_active": false,
+      "after": {
+        "apps": ""
+      },
+      "before_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 33,
+        "temp": 29,
+        "util": 0
+      },
+      "loaded_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 18812,
+        "temp": 31,
+        "util": 73
+      },
+      "after_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 33,
+        "temp": 29,
+        "util": 0
+      }
+    },
+    "samples": {
+      "schema": 1,
+      "label": "pair3-b",
+      "profile": "full",
+      "started_at": "2026-12-11T09:02:57.550720+00:00",
+      "model": "qwen4-35b-a3b-gsq-iq3xxs-uncensored",
+      "cases": [
+        "zh-chat",
+        "en-code",
+        "zh-code",
+        "long-zh"
+      ],
+      "complete": true,
+      "runs": [
+        {
+          "case": "zh-chat",
+          "finish_reason": "stop",
+          "ttft_s": 0.0572968159976881,
+          "total_s": 1.7936004450020846,
+          "decode_tps": 275.2,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1244.1,
+          "usage": {
+            "prompt_tokens": 53,
+            "completion_tokens": 479,
+            "total_tokens": 532,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 53,
+            "prompt_ms": 42.6,
+            "prompt_per_token_ms": 0.804,
+            "prompt_per_second": 1244.1,
+            "predicted_n": 479,
+            "predicted_ms": 1740.7,
+            "predicted_per_token_ms": 3.634,
+            "predicted_per_second": 275.2,
+            "draft_n": 441,
+            "draft_n_accepted": 185
+          },
+          "output_sha256": {
+            "content": "0b2cc38295dd2f1576978d09ee8b46ed9cd02459fac23ce646cfac4f67f6a373",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "6d88a2f6dee2267c420446d8ce9896843b51377c2c5e75ee12ad2b4f0bb94fa6"
+        },
+        {
+          "case": "en-code",
+          "finish_reason": "length",
+          "ttft_s": 0.05557592399418354,
+          "total_s": 1.6569367399788462,
+          "decode_tps": 561.1,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1258.9,
+          "usage": {
+            "prompt_tokens": 53,
+            "completion_tokens": 900,
+            "total_tokens": 953,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 53,
+            "prompt_ms": 42.1,
+            "prompt_per_token_ms": 0.794,
+            "prompt_per_second": 1258.9,
+            "predicted_n": 900,
+            "predicted_ms": 1603.9,
+            "predicted_per_token_ms": 1.782,
+            "predicted_per_second": 561.1,
+            "draft_n": 1005,
+            "draft_n_accepted": 701
+          },
+          "output_sha256": {
+            "content": "9ebae8162c059688f5a8db46b8aceae2d25a9ddb781b9d8ca03fcd0390e02d60",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "72b2400ec6f1d141b10bf00e5367d981a0891fe8f9aef6e325444e30e0d4bcfb"
+        },
+        {
+          "case": "zh-code",
+          "finish_reason": "length",
+          "ttft_s": 0.05920615399372764,
+          "total_s": 1.6319215719995555,
+          "decode_tps": 570.6,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1267.3,
+          "usage": {
+            "prompt_tokens": 55,
+            "completion_tokens": 900,
+            "total_tokens": 955,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 55,
+            "prompt_ms": 43.4,
+            "prompt_per_token_ms": 0.789,
+            "prompt_per_second": 1267.3,
+            "predicted_n": 900,
+            "predicted_ms": 1577.2,
+            "predicted_per_token_ms": 1.752,
+            "predicted_per_second": 570.6,
+            "draft_n": 906,
+            "draft_n_accepted": 695
+          },
+          "output_sha256": {
+            "content": "b133402d0dbdaa6bfaafbec9e47e81d8fe00227e61faf15415ba17317dc947ef",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "75520fb2146c7361455ddbfab15d75fec98d9abaee2300ae4fe4eb7172aaf385"
+        },
+        {
+          "case": "long-zh",
+          "finish_reason": "length",
+          "ttft_s": 6.435855199000798,
+          "total_s": 7.505649174010614,
+          "decode_tps": 357.3,
+          "decode_tps_source": "engine",
+          "prompt_tps": 9581.8,
+          "usage": {
+            "prompt_tokens": 61330,
+            "completion_tokens": 384,
+            "total_tokens": 61714,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 61330,
+            "prompt_ms": 6400.7,
+            "prompt_per_token_ms": 0.104,
+            "prompt_per_second": 9581.8,
+            "predicted_n": 384,
+            "predicted_ms": 1074.7,
+            "predicted_per_token_ms": 2.799,
+            "predicted_per_second": 357.3,
+            "draft_n": 387,
+            "draft_n_accepted": 233
+          },
+          "output_sha256": {
+            "content": "66506479931a70271007b16bdd0377731db74db4d9234c40fb81590b4d306e86",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "71573e84849a877aabf1e6047d0c11c03e8d3364793e6064528663b87ffcd96e"
+        }
+      ]
+    }
+  },
+  "pair4-a": {
+    "meta": {
+      "arm": "off",
+      "settings": {
+        "STRATA_PLE_COMPACT": "0"
+      },
+      "argument_changes": {},
+      "start_utc": "2026-12-11T09:03:39.686973+00:00",
+      "profile": "full",
+      "port_released": true,
+      "unit_active": false,
+      "after": {
+        "apps": ""
+      },
+      "before_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 33,
+        "temp": 29,
+        "util": 0
+      },
+      "loaded_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 18802,
+        "temp": 35,
+        "util": 26
+      },
+      "after_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 33,
+        "temp": 29,
+        "util": 0
+      }
+    },
+    "samples": {
+      "schema": 1,
+      "label": "pair4-a",
+      "profile": "full",
+      "started_at": "2026-12-11T09:03:54.099943+00:00",
+      "model": "qwen4-35b-a3b-gsq-iq3xxs-uncensored",
+      "cases": [
+        "zh-chat",
+        "en-code",
+        "zh-code",
+        "long-zh"
+      ],
+      "complete": true,
+      "runs": [
+        {
+          "case": "zh-chat",
+          "finish_reason": "stop",
+          "ttft_s": 0.05916126898955554,
+          "total_s": 1.7944435579993296,
+          "decode_tps": 275.4,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1247.1,
+          "usage": {
+            "prompt_tokens": 53,
+            "completion_tokens": 479,
+            "total_tokens": 532,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 53,
+            "prompt_ms": 42.5,
+            "prompt_per_token_ms": 0.802,
+            "prompt_per_second": 1247.1,
+            "predicted_n": 479,
+            "predicted_ms": 1739.4,
+            "predicted_per_token_ms": 3.631,
+            "predicted_per_second": 275.4,
+            "draft_n": 441,
+            "draft_n_accepted": 185
+          },
+          "output_sha256": {
+            "content": "0b2cc38295dd2f1576978d09ee8b46ed9cd02459fac23ce646cfac4f67f6a373",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "6d88a2f6dee2267c420446d8ce9896843b51377c2c5e75ee12ad2b4f0bb94fa6"
+        },
+        {
+          "case": "en-code",
+          "finish_reason": "length",
+          "ttft_s": 0.05337134801084176,
+          "total_s": 1.6636640010110568,
+          "decode_tps": 557.5,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1264.9,
+          "usage": {
+            "prompt_tokens": 53,
+            "completion_tokens": 900,
+            "total_tokens": 953,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 53,
+            "prompt_ms": 41.9,
+            "prompt_per_token_ms": 0.791,
+            "prompt_per_second": 1264.9,
+            "predicted_n": 900,
+            "predicted_ms": 1614.4,
+            "predicted_per_token_ms": 1.794,
+            "predicted_per_second": 557.5,
+            "draft_n": 1005,
+            "draft_n_accepted": 701
+          },
+          "output_sha256": {
+            "content": "9ebae8162c059688f5a8db46b8aceae2d25a9ddb781b9d8ca03fcd0390e02d60",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "72b2400ec6f1d141b10bf00e5367d981a0891fe8f9aef6e325444e30e0d4bcfb"
+        },
+        {
+          "case": "zh-code",
+          "finish_reason": "length",
+          "ttft_s": 0.05769664098625071,
+          "total_s": 1.62745582399657,
+          "decode_tps": 571.8,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1258.6,
+          "usage": {
+            "prompt_tokens": 55,
+            "completion_tokens": 900,
+            "total_tokens": 955,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 55,
+            "prompt_ms": 43.7,
+            "prompt_per_token_ms": 0.795,
+            "prompt_per_second": 1258.6,
+            "predicted_n": 900,
+            "predicted_ms": 1574.0,
+            "predicted_per_token_ms": 1.749,
+            "predicted_per_second": 571.8,
+            "draft_n": 906,
+            "draft_n_accepted": 695
+          },
+          "output_sha256": {
+            "content": "b133402d0dbdaa6bfaafbec9e47e81d8fe00227e61faf15415ba17317dc947ef",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "75520fb2146c7361455ddbfab15d75fec98d9abaee2300ae4fe4eb7172aaf385"
+        },
+        {
+          "case": "long-zh",
+          "finish_reason": "length",
+          "ttft_s": 6.4801187370030675,
+          "total_s": 7.552496324991807,
+          "decode_tps": 356.4,
+          "decode_tps_source": "engine",
+          "prompt_tps": 9525.2,
+          "usage": {
+            "prompt_tokens": 61330,
+            "completion_tokens": 384,
+            "total_tokens": 61714,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 61330,
+            "prompt_ms": 6438.7,
+            "prompt_per_token_ms": 0.105,
+            "prompt_per_second": 9525.2,
+            "predicted_n": 384,
+            "predicted_ms": 1077.3,
+            "predicted_per_token_ms": 2.805,
+            "predicted_per_second": 356.4,
+            "draft_n": 387,
+            "draft_n_accepted": 233
+          },
+          "output_sha256": {
+            "content": "66506479931a70271007b16bdd0377731db74db4d9234c40fb81590b4d306e86",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "71573e84849a877aabf1e6047d0c11c03e8d3364793e6064528663b87ffcd96e"
+        }
+      ]
+    }
+  },
+  "pair4-b": {
+    "meta": {
+      "arm": "compact",
+      "settings": {
+        "STRATA_PLE_COMPACT": "1"
+      },
+      "argument_changes": {},
+      "start_utc": "2026-12-11T09:03:11.895422+00:00",
+      "profile": "full",
+      "port_released": true,
+      "unit_active": false,
+      "after": {
+        "apps": ""
+      },
+      "before_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 33,
+        "temp": 29,
+        "util": 0
+      },
+      "loaded_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 18812,
+        "temp": 30,
+        "util": 0
+      },
+      "after_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 33,
+        "temp": 29,
+        "util": 0
+      }
+    },
+    "samples": {
+      "schema": 1,
+      "label": "pair4-b",
+      "profile": "full",
+      "started_at": "2026-12-11T09:03:25.162661+00:00",
+      "model": "qwen4-35b-a3b-gsq-iq3xxs-uncensored",
+      "cases": [
+        "zh-chat",
+        "en-code",
+        "zh-code",
+        "long-zh"
+      ],
+      "complete": true,
+      "runs": [
+        {
+          "case": "zh-chat",
+          "finish_reason": "stop",
+          "ttft_s": 0.05799944399041124,
+          "total_s": 1.8009648309962358,
+          "decode_tps": 274.2,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1267.9,
+          "usage": {
+            "prompt_tokens": 53,
+            "completion_tokens": 479,
+            "total_tokens": 532,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 53,
+            "prompt_ms": 41.8,
+            "prompt_per_token_ms": 0.789,
+            "prompt_per_second": 1267.9,
+            "predicted_n": 479,
+            "predicted_ms": 1747.0,
+            "predicted_per_token_ms": 3.647,
+            "predicted_per_second": 274.2,
+            "draft_n": 441,
+            "draft_n_accepted": 185
+          },
+          "output_sha256": {
+            "content": "0b2cc38295dd2f1576978d09ee8b46ed9cd02459fac23ce646cfac4f67f6a373",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "6d88a2f6dee2267c420446d8ce9896843b51377c2c5e75ee12ad2b4f0bb94fa6"
+        },
+        {
+          "case": "en-code",
+          "finish_reason": "length",
+          "ttft_s": 0.056635437009390444,
+          "total_s": 1.6537790739967022,
+          "decode_tps": 562.2,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1250.0,
+          "usage": {
+            "prompt_tokens": 53,
+            "completion_tokens": 900,
+            "total_tokens": 953,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 53,
+            "prompt_ms": 42.4,
+            "prompt_per_token_ms": 0.8,
+            "prompt_per_second": 1250.0,
+            "predicted_n": 900,
+            "predicted_ms": 1600.8,
+            "predicted_per_token_ms": 1.779,
+            "predicted_per_second": 562.2,
+            "draft_n": 1005,
+            "draft_n_accepted": 701
+          },
+          "output_sha256": {
+            "content": "9ebae8162c059688f5a8db46b8aceae2d25a9ddb781b9d8ca03fcd0390e02d60",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "72b2400ec6f1d141b10bf00e5367d981a0891fe8f9aef6e325444e30e0d4bcfb"
+        },
+        {
+          "case": "zh-code",
+          "finish_reason": "length",
+          "ttft_s": 0.05886764399474487,
+          "total_s": 1.6429953769838903,
+          "decode_tps": 566.8,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1261.5,
+          "usage": {
+            "prompt_tokens": 55,
+            "completion_tokens": 900,
+            "total_tokens": 955,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 55,
+            "prompt_ms": 43.6,
+            "prompt_per_token_ms": 0.793,
+            "prompt_per_second": 1261.5,
+            "predicted_n": 900,
+            "predicted_ms": 1587.8,
+            "predicted_per_token_ms": 1.764,
+            "predicted_per_second": 566.8,
+            "draft_n": 906,
+            "draft_n_accepted": 695
+          },
+          "output_sha256": {
+            "content": "b133402d0dbdaa6bfaafbec9e47e81d8fe00227e61faf15415ba17317dc947ef",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "75520fb2146c7361455ddbfab15d75fec98d9abaee2300ae4fe4eb7172aaf385"
+        },
+        {
+          "case": "long-zh",
+          "finish_reason": "length",
+          "ttft_s": 6.434068783011753,
+          "total_s": 7.507223900000099,
+          "decode_tps": 356.2,
+          "decode_tps_source": "engine",
+          "prompt_tps": 9581.8,
+          "usage": {
+            "prompt_tokens": 61330,
+            "completion_tokens": 384,
+            "total_tokens": 61714,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 61330,
+            "prompt_ms": 6400.7,
+            "prompt_per_token_ms": 0.104,
+            "prompt_per_second": 9581.8,
+            "predicted_n": 384,
+            "predicted_ms": 1078.0,
+            "predicted_per_token_ms": 2.807,
+            "predicted_per_second": 356.2,
+            "draft_n": 387,
+            "draft_n_accepted": 233
+          },
+          "output_sha256": {
+            "content": "66506479931a70271007b16bdd0377731db74db4d9234c40fb81590b4d306e86",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "71573e84849a877aabf1e6047d0c11c03e8d3364793e6064528663b87ffcd96e"
+        }
+      ]
+    }
+  },
+  "token-ref": {
+    "meta": {
+      "arm": "native",
+      "settings": {},
+      "argument_changes": {},
+      "start_utc": "2026-12-11T09:04:08.749549+00:00",
+      "profile": "full",
+      "port_released": true,
+      "unit_active": false,
+      "after": {
+        "apps": ""
+      },
+      "before_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 33,
+        "temp": 29,
+        "util": 0
+      },
+      "loaded_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 18808,
+        "temp": 31,
+        "util": 14
+      },
+      "after_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 33,
+        "temp": 29,
+        "util": 22
+      }
+    },
+    "samples": {
+      "schema": 1,
+      "label": "token-ref",
+      "profile": "full",
+      "started_at": "2026-12-11T09:04:23.039115+00:00",
+      "model": "qwen4-35b-a3b-gsq-iq3xxs-uncensored",
+      "cases": [
+        "zh-chat",
+        "en-code",
+        "zh-code",
+        "long-zh"
+      ],
+      "complete": true,
+      "runs": [
+        {
+          "case": "zh-chat",
+          "finish_reason": "stop",
+          "ttft_s": 0.056456347985658795,
+          "total_s": 1.792429502995219,
+          "decode_tps": 275.3,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1267.9,
+          "usage": {
+            "prompt_tokens": 53,
+            "completion_tokens": 479,
+            "total_tokens": 532,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 53,
+            "prompt_ms": 41.8,
+            "prompt_per_token_ms": 0.789,
+            "prompt_per_second": 1267.9,
+            "predicted_n": 479,
+            "predicted_ms": 1740.1,
+            "predicted_per_token_ms": 3.633,
+            "predicted_per_second": 275.3,
+            "draft_n": 441,
+            "draft_n_accepted": 185
+          },
+          "output_sha256": {
+            "content": "0b2cc38295dd2f1576978d09ee8b46ed9cd02459fac23ce646cfac4f67f6a373",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "6d88a2f6dee2267c420446d8ce9896843b51377c2c5e75ee12ad2b4f0bb94fa6"
+        },
+        {
+          "case": "en-code",
+          "finish_reason": "length",
+          "ttft_s": 0.05577031199936755,
+          "total_s": 1.6600587599969003,
+          "decode_tps": 559.5,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1261.9,
+          "usage": {
+            "prompt_tokens": 53,
+            "completion_tokens": 900,
+            "total_tokens": 953,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 53,
+            "prompt_ms": 42.0,
+            "prompt_per_token_ms": 0.792,
+            "prompt_per_second": 1261.9,
+            "predicted_n": 900,
+            "predicted_ms": 1608.7,
+            "predicted_per_token_ms": 1.787,
+            "predicted_per_second": 559.5,
+            "draft_n": 1005,
+            "draft_n_accepted": 701
+          },
+          "output_sha256": {
+            "content": "9ebae8162c059688f5a8db46b8aceae2d25a9ddb781b9d8ca03fcd0390e02d60",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "72b2400ec6f1d141b10bf00e5367d981a0891fe8f9aef6e325444e30e0d4bcfb"
+        },
+        {
+          "case": "zh-code",
+          "finish_reason": "length",
+          "ttft_s": 0.05556710800738074,
+          "total_s": 1.6311622180219274,
+          "decode_tps": 569.7,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1270.2,
+          "usage": {
+            "prompt_tokens": 55,
+            "completion_tokens": 900,
+            "total_tokens": 955,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 55,
+            "prompt_ms": 43.3,
+            "prompt_per_token_ms": 0.787,
+            "prompt_per_second": 1270.2,
+            "predicted_n": 900,
+            "predicted_ms": 1579.8,
+            "predicted_per_token_ms": 1.755,
+            "predicted_per_second": 569.7,
+            "draft_n": 906,
+            "draft_n_accepted": 695
+          },
+          "output_sha256": {
+            "content": "b133402d0dbdaa6bfaafbec9e47e81d8fe00227e61faf15415ba17317dc947ef",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "75520fb2146c7361455ddbfab15d75fec98d9abaee2300ae4fe4eb7172aaf385"
+        },
+        {
+          "case": "long-zh",
+          "finish_reason": "length",
+          "ttft_s": 6.465105087991105,
+          "total_s": 7.538855660008267,
+          "decode_tps": 357.2,
+          "decode_tps_source": "engine",
+          "prompt_tps": 9538.8,
+          "usage": {
+            "prompt_tokens": 61330,
+            "completion_tokens": 384,
+            "total_tokens": 61714,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 61330,
+            "prompt_ms": 6429.5,
+            "prompt_per_token_ms": 0.105,
+            "prompt_per_second": 9538.8,
+            "predicted_n": 384,
+            "predicted_ms": 1075.0,
+            "predicted_per_token_ms": 2.799,
+            "predicted_per_second": 357.2,
+            "draft_n": 387,
+            "draft_n_accepted": 233
+          },
+          "output_sha256": {
+            "content": "66506479931a70271007b16bdd0377731db74db4d9234c40fb81590b4d306e86",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "71573e84849a877aabf1e6047d0c11c03e8d3364793e6064528663b87ffcd96e"
+        }
+      ]
+    }
+  },
+  "token-off": {
+    "meta": {
+      "arm": "off",
+      "settings": {
+        "STRATA_PLE_COMPACT": "0"
+      },
+      "argument_changes": {},
+      "start_utc": "2026-12-11T09:04:37.989306+00:00",
+      "profile": "full",
+      "port_released": true,
+      "unit_active": false,
+      "after": {
+        "apps": ""
+      },
+      "before_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 33,
+        "temp": 29,
+        "util": 0
+      },
+      "loaded_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 18802,
+        "temp": 30,
+        "util": 35
+      },
+      "after_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 33,
+        "temp": 29,
+        "util": 0
+      }
+    },
+    "samples": {
+      "schema": 1,
+      "label": "token-off",
+      "profile": "full",
+      "started_at": "2026-12-11T09:04:52.284196+00:00",
+      "model": "qwen4-35b-a3b-gsq-iq3xxs-uncensored",
+      "cases": [
+        "zh-chat",
+        "en-code",
+        "zh-code",
+        "long-zh"
+      ],
+      "complete": true,
+      "runs": [
+        {
+          "case": "zh-chat",
+          "finish_reason": "stop",
+          "ttft_s": 0.06011326800216921,
+          "total_s": 1.7992343610094395,
+          "decode_tps": 274.8,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1244.1,
+          "usage": {
+            "prompt_tokens": 53,
+            "completion_tokens": 479,
+            "total_tokens": 532,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 53,
+            "prompt_ms": 42.6,
+            "prompt_per_token_ms": 0.804,
+            "prompt_per_second": 1244.1,
+            "predicted_n": 479,
+            "predicted_ms": 1743.1,
+            "predicted_per_token_ms": 3.639,
+            "predicted_per_second": 274.8,
+            "draft_n": 441,
+            "draft_n_accepted": 185
+          },
+          "output_sha256": {
+            "content": "0b2cc38295dd2f1576978d09ee8b46ed9cd02459fac23ce646cfac4f67f6a373",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "6d88a2f6dee2267c420446d8ce9896843b51377c2c5e75ee12ad2b4f0bb94fa6"
+        },
+        {
+          "case": "en-code",
+          "finish_reason": "length",
+          "ttft_s": 0.054111667996039614,
+          "total_s": 1.6550208709959406,
+          "decode_tps": 560.7,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1258.9,
+          "usage": {
+            "prompt_tokens": 53,
+            "completion_tokens": 900,
+            "total_tokens": 953,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 53,
+            "prompt_ms": 42.1,
+            "prompt_per_token_ms": 0.794,
+            "prompt_per_second": 1258.9,
+            "predicted_n": 900,
+            "predicted_ms": 1605.0,
+            "predicted_per_token_ms": 1.783,
+            "predicted_per_second": 560.7,
+            "draft_n": 1005,
+            "draft_n_accepted": 701
+          },
+          "output_sha256": {
+            "content": "9ebae8162c059688f5a8db46b8aceae2d25a9ddb781b9d8ca03fcd0390e02d60",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "72b2400ec6f1d141b10bf00e5367d981a0891fe8f9aef6e325444e30e0d4bcfb"
+        },
+        {
+          "case": "zh-code",
+          "finish_reason": "length",
+          "ttft_s": 0.0632150289893616,
+          "total_s": 1.6378956609987654,
+          "decode_tps": 570.0,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1264.4,
+          "usage": {
+            "prompt_tokens": 55,
+            "completion_tokens": 900,
+            "total_tokens": 955,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 55,
+            "prompt_ms": 43.5,
+            "prompt_per_token_ms": 0.791,
+            "prompt_per_second": 1264.4,
+            "predicted_n": 900,
+            "predicted_ms": 1579.0,
+            "predicted_per_token_ms": 1.754,
+            "predicted_per_second": 570.0,
+            "draft_n": 906,
+            "draft_n_accepted": 695
+          },
+          "output_sha256": {
+            "content": "b133402d0dbdaa6bfaafbec9e47e81d8fe00227e61faf15415ba17317dc947ef",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "75520fb2146c7361455ddbfab15d75fec98d9abaee2300ae4fe4eb7172aaf385"
+        },
+        {
+          "case": "long-zh",
+          "finish_reason": "length",
+          "ttft_s": 6.48197900300147,
+          "total_s": 7.5515706059813965,
+          "decode_tps": 358.2,
+          "decode_tps_source": "engine",
+          "prompt_tps": 9526.7,
+          "usage": {
+            "prompt_tokens": 61330,
+            "completion_tokens": 384,
+            "total_tokens": 61714,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 61330,
+            "prompt_ms": 6437.7,
+            "prompt_per_token_ms": 0.105,
+            "prompt_per_second": 9526.7,
+            "predicted_n": 384,
+            "predicted_ms": 1072.1,
+            "predicted_per_token_ms": 2.792,
+            "predicted_per_second": 358.2,
+            "draft_n": 387,
+            "draft_n_accepted": 233
+          },
+          "output_sha256": {
+            "content": "66506479931a70271007b16bdd0377731db74db4d9234c40fb81590b4d306e86",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "71573e84849a877aabf1e6047d0c11c03e8d3364793e6064528663b87ffcd96e"
+        }
+      ]
+    }
+  },
+  "token-on": {
+    "meta": {
+      "arm": "compact",
+      "settings": {
+        "STRATA_PLE_COMPACT": "1"
+      },
+      "argument_changes": {},
+      "start_utc": "2026-12-11T09:05:06.717244+00:00",
+      "profile": "full",
+      "port_released": true,
+      "unit_active": false,
+      "after": {
+        "apps": ""
+      },
+      "before_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 33,
+        "temp": 29,
+        "util": 0
+      },
+      "loaded_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 18812,
+        "temp": 29,
+        "util": 0
+      },
+      "after_gpu": {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used": 33,
+        "temp": 30,
+        "util": 49
+      }
+    },
+    "samples": {
+      "schema": 1,
+      "label": "token-on",
+      "profile": "full",
+      "started_at": "2026-12-11T09:05:20.978841+00:00",
+      "model": "qwen4-35b-a3b-gsq-iq3xxs-uncensored",
+      "cases": [
+        "zh-chat",
+        "en-code",
+        "zh-code",
+        "long-zh"
+      ],
+      "complete": true,
+      "runs": [
+        {
+          "case": "zh-chat",
+          "finish_reason": "stop",
+          "ttft_s": 0.060901927994564176,
+          "total_s": 1.7968044889857993,
+          "decode_tps": 275.3,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1224.0,
+          "usage": {
+            "prompt_tokens": 53,
+            "completion_tokens": 479,
+            "total_tokens": 532,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 53,
+            "prompt_ms": 43.3,
+            "prompt_per_token_ms": 0.817,
+            "prompt_per_second": 1224.0,
+            "predicted_n": 479,
+            "predicted_ms": 1740.0,
+            "predicted_per_token_ms": 3.633,
+            "predicted_per_second": 275.3,
+            "draft_n": 441,
+            "draft_n_accepted": 185
+          },
+          "output_sha256": {
+            "content": "0b2cc38295dd2f1576978d09ee8b46ed9cd02459fac23ce646cfac4f67f6a373",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "6d88a2f6dee2267c420446d8ce9896843b51377c2c5e75ee12ad2b4f0bb94fa6"
+        },
+        {
+          "case": "en-code",
+          "finish_reason": "length",
+          "ttft_s": 0.05999519501347095,
+          "total_s": 1.6710297300014645,
+          "decode_tps": 557.2,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1264.9,
+          "usage": {
+            "prompt_tokens": 53,
+            "completion_tokens": 900,
+            "total_tokens": 953,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 53,
+            "prompt_ms": 41.9,
+            "prompt_per_token_ms": 0.791,
+            "prompt_per_second": 1264.9,
+            "predicted_n": 900,
+            "predicted_ms": 1615.3,
+            "predicted_per_token_ms": 1.795,
+            "predicted_per_second": 557.2,
+            "draft_n": 1005,
+            "draft_n_accepted": 701
+          },
+          "output_sha256": {
+            "content": "9ebae8162c059688f5a8db46b8aceae2d25a9ddb781b9d8ca03fcd0390e02d60",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "72b2400ec6f1d141b10bf00e5367d981a0891fe8f9aef6e325444e30e0d4bcfb"
+        },
+        {
+          "case": "zh-code",
+          "finish_reason": "length",
+          "ttft_s": 0.058332473010523245,
+          "total_s": 1.6282265500049107,
+          "decode_tps": 571.6,
+          "decode_tps_source": "engine",
+          "prompt_tps": 1252.8,
+          "usage": {
+            "prompt_tokens": 55,
+            "completion_tokens": 900,
+            "total_tokens": 955,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 55,
+            "prompt_ms": 43.9,
+            "prompt_per_token_ms": 0.798,
+            "prompt_per_second": 1252.8,
+            "predicted_n": 900,
+            "predicted_ms": 1574.6,
+            "predicted_per_token_ms": 1.75,
+            "predicted_per_second": 571.6,
+            "draft_n": 906,
+            "draft_n_accepted": 695
+          },
+          "output_sha256": {
+            "content": "b133402d0dbdaa6bfaafbec9e47e81d8fe00227e61faf15415ba17317dc947ef",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "75520fb2146c7361455ddbfab15d75fec98d9abaee2300ae4fe4eb7172aaf385"
+        },
+        {
+          "case": "long-zh",
+          "finish_reason": "length",
+          "ttft_s": 6.439269330003299,
+          "total_s": 7.515530345001025,
+          "decode_tps": 356.2,
+          "decode_tps_source": "engine",
+          "prompt_tps": 9579.1,
+          "usage": {
+            "prompt_tokens": 61330,
+            "completion_tokens": 384,
+            "total_tokens": 61714,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 61330,
+            "prompt_ms": 6402.5,
+            "prompt_per_token_ms": 0.104,
+            "prompt_per_second": 9579.1,
+            "predicted_n": 384,
+            "predicted_ms": 1077.9,
+            "predicted_per_token_ms": 2.807,
+            "predicted_per_second": 356.2,
+            "draft_n": 387,
+            "draft_n_accepted": 233
+          },
+          "output_sha256": {
+            "content": "66506479931a70271007b16bdd0377731db74db4d9234c40fb81590b4d306e86",
+            "reasoning_content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "request_sha256": "71573e84849a877aabf1e6047d0c11c03e8d3364793e6064528663b87ffcd96e"
+        }
+      ]
+    }
+  }
+}
