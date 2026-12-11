@@ -1,0 +1,7 @@
+  every fp16 scale pattern, random codes               13108 rows: bitwise equal
+  random bytes (odd row count)                         4133 rows: bitwise equal
+  out-of-table row (scale 0, code 8)                   16 rows: bitwise equal
+  Q8_0 every fp16 scale pattern, random codes          16384 rows: bitwise equal
+  Q8_0 random bytes (odd row count)                    4133 rows: bitwise equal
+  Q8_0 out-of-table row (zero-filled)                  16 rows: bitwise equal
+ple_iq4nl_dequant_test: OK
