@@ -1684,7 +1684,7 @@ bool df2_current_dev(int& dev) {
     return true;
 }
 
-#ifdef STRATA_Q4_OPT
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_GPU_METAL)
 bool df2_ada_q4_enabled() {
     static const bool enabled = [] {
         const char* v = std::getenv("STRATA_DF2_ADA_Q4");
@@ -1980,7 +1980,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     if (mats[0].q4) {   // the Q4_0 pack: 4 warps a block when the rows allow, else 2; the rows-a-warp variants (bitwise the same results) by matrix size
         static const int tune4 = [] { const char* e = std::getenv("STRATA_DF2_GEMM4"); return e ? std::atoi(e) : 0; }();   // 0: the table; 1: 8 rows a warp as before; 10 and up: that variant for every matrix (bench / A/B)
         int v4 = g_gemm_variant != 0 ? g_gemm_variant : tune4 >= 10 ? tune4 : tune4 != 0 ? 1 : 0;
-#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
         if (v4 == 0 && df2_ada_q4_enabled())
             v4 = strata::core::df2_ada_q4_variant(n_in, ncols, mats[0].n_out,
                                                   n > 1 ? mats[1].n_out : -1, n > 2 ? mats[2].n_out : -1);
