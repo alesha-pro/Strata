@@ -6,6 +6,13 @@
 
 namespace strata::kernels {
 
+// Only these exact Q6_K head shapes were measured. Zero keeps normal dispatch.
+constexpr int ada_q6_head_shape_rows(int type, int n_in, int n_out, int ncols) {
+    if (type != 14 || n_in != 2048 || ncols < 5 || ncols > 8) return 0;
+    if (n_out == 248320) return ncols == 5 ? 1 : 2;
+    return n_out == 106299 && ncols == 7 ? 2 : 0;
+}
+
 #if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
 // These backends use their ordinary native head projection.
 inline void native_head_mmvq(int type, const void* weights, const void* x_q8_1, void*, float* y,
