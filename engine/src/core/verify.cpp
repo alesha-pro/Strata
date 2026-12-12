@@ -46,6 +46,7 @@
 #include "strata/kernels/native_router.hpp"
 #include "strata/core/q4_opt.hpp"   // q4_opt_enabled() (a constant false outside the q4_lite build: the batch window defaults ask it)
 #ifdef STRATA_Q4_OPT
+#include "strata/core/emulate.hpp"
 #include "strata/kernels/window_limits.hpp"
 #endif
 #ifdef STRATA_WITH_LOOP
@@ -279,7 +280,7 @@ inline int64_t select_long_at() {
 inline int64_t ada_split_topk_at(int device, int64_t capacity) {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     const char* value = std::getenv("STRATA_TOPK_SPLIT_AT");
-    if (!value || !strata::core::q4_opt_enabled()) return 0;
+    if (!value || !strata::core::q4_opt_enabled() || strata::emulated_cc()) return 0;
     const int64_t at = qsa_split_threshold(value, capacity, std::getenv("STRATA_TOPK_SPLIT"),
                                            std::getenv("STRATA_TOPK_OLD"), select_long_on());
     if (!at) return 0;
@@ -1234,8 +1235,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const strata::kernels::QsaShapes s = shapes_of(g);
     cap_ = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     max_blocks_ = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    split_topk_at_ = lb_ == 0 && le_ == g.n_layers && max_blocks_ >= 16384
-                       ? ada_split_topk_at(device_, ss.qsa_states[ss.qsa_primary()].max_cells) : 0;
+    split_topk_at_ = 0;
+    if (lb_ == 0 && le_ == g.n_layers && !hand_in_ && !hand_out_ && !next_ &&
+        strata::kernels::qsa_split_capacity(max_blocks_)) {
+#ifdef STRATA_WITH_LOOP
+        if (!cyclic() && !strata::kernels::loop_adapter().loaded())
+#endif
+            split_topk_at_ = ada_split_topk_at(device_, ss.qsa_states[ss.qsa_primary()].max_cells);
+    }
     attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);
 
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
@@ -4358,9 +4365,16 @@ bool Verifier::capture(int T, std::string& err) {
     const bool made = instantiate_evicting(exec_t, graph, {}, "verify: instantiate: ", err, T, iflags);
     cudaGraphDestroy(graph);
     if (!made && capture_oom_ && split_topk_at_ && sel_long_) {
-        // The optional second graph must not cost us a usable window. Retry once on the original
-        // path (often already captured) and keep prepare(), run() and pipelined launches on it.
+        // Drop only the optional linear graphs. Retry once using the ordinary bank.
         std::fprintf(stderr, "strata verify: no VRAM for split top-k at T=%d, disabling adaptive top-k\n", T);
+        for (int t = 1; t <= max_t_; ++t) {
+            for (cudaGraphExec_t* e : {&exec_[1][t], &exec_nr_[1][t]})
+                if (*e != nullptr) {
+                    (void) cudaGraphExecDestroy(*e);
+                    *e = nullptr;
+                }
+            launched_[1][t] = launched_nr_[1][t] = false;
+        }
         split_topk_at_ = 0;
         sel_long_ = 0;
         capture_oom_ = false;
@@ -4737,7 +4751,7 @@ bool Verifier::chain_overlap() const {
 bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
     const OnDevice on_device(device_);
     prelaunched_ = 0;
-    sel_long_ = select_graph(pos0, T);   // the variant the previous stage captured
+    sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;   // the variant the previous stage captured
     cudaGraphExec_t exec_t = ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];   // #871: the variant the previous stage refreshed
     if (T < 1 || T > max_t_ || exec_t == nullptr) { err = "verify: prelaunch before the window was captured"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
@@ -6447,6 +6461,12 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
     graphs_made_counter().fetch_add(1, std::memory_order_relaxed);
     cudaGraphExec_t got = nullptr;
     cudaError_t ie = cudaGraphInstantiate(&got, graph, flags);
+    // Never evict a working graph to instantiate the optional Ada variant.
+    if (ie == cudaErrorMemoryAllocation && keep_t > 0 && split_topk_at_ && sel_long_) {
+        capture_oom_ = true;
+        (void) cudaGetLastError();
+        return false;
+    }
     int freed = 0;
     for (bool evicted = true; ie == cudaErrorMemoryAllocation && evicted;) {
         (void) cudaGetLastError();
@@ -7165,10 +7185,9 @@ bool Verifier::capture_all(std::string& err) {
     } no_evict(no_window_eviction_);
     // STRATA_SELECT_LONG: both select variants (see select_long_at): pl_launch takes the one its window's context
     // needs, and nothing can be captured once pipelined windows are in flight.  Without it only [0]
-    for (int sl = 0; sl < (split_topk_at_ || select_long_on() ? 2 : 1); ++sl) {
+    for (int sl = 0; sl < (select_long_on() ? 2 : 1); ++sl) {
         sel_long_ = sl;
-        const int top = sl && split_topk_at_ ? std::min(max_t_, strata::kernels::kSplitTopkMaxQueries) : max_t_;
-        for (int T = 1; T <= top; ++T)
+        for (int T = 1; T <= max_t_; ++T)
             if (!capture(T, err)) return false;
     }
     sel_long_ = 0;
@@ -7226,7 +7245,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (T < 1 || T > max_t_ || T > strata::kernels::kVerifyMaxT) { err = "verify: window size out of range"; return false; }
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
-    const int sl = select_graph(pos0, T);
+    const int sl = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;   // the variant this window's context pays off with
     if (exec_[sl][T] == nullptr || commit_exec_ == nullptr || ev_done_ == nullptr || pl_ple_rows_.empty()) {
         err = "verify: pipelined window not prepared (capture_all)";
         return false;

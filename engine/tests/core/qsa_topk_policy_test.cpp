@@ -31,6 +31,14 @@ int main() {
     check(!qsa_use_split_graph(at, at - 16, 17), "17 rows keep the original graph above threshold");
     check(qsa_use_split_graph(at, capacity - 1, 1), "single-row decode above threshold");
     check(!qsa_use_split_graph(at, 0, 1), "return to a short context");
+    check(!qsa_use_split_graph(at, capacity, 0), "empty window");
+    check(qsa_use_split_graph(49152, 999992, 8), "million-cell decode");
+    check(!qsa_use_split_graph(49152, 999983, 17), "wide window stays ordinary even if recorded in groups");
+    using strata::kernels::qsa_split_capacity;
+    check(!qsa_split_capacity(16383) && qsa_split_capacity(16384), "minimum split capacity");
+    check(qsa_split_capacity(1048576) && !qsa_split_capacity(1048577), "split scratch capacity");
+    check(!qsa_use_split_graph(1, -1, 3), "negative start");
+    check(qsa_use_split_graph(INT64_MAX, INT64_MAX - 2, 4), "threshold arithmetic is safe");
     std::puts("qsa_topk_policy_test: PASS");
     return 0;
 }
