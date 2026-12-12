@@ -7,6 +7,7 @@
 #include "strata/prefill/pf_fused_override.hpp"
 #include "strata/prefill/own_only_switches.hpp"
 #include "strata/core/spill_gate.hpp"
+#include "strata/kernels/head_mmvq.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -584,6 +585,27 @@ int main() {
         CHECK(!sm12x_default_v(8, 6, true, false) && !sm12x_default_v(10, 0, true, false) && !sm12x_default_v(7, 5, true, false));
         CHECK(small_unr_default(12, 0) == 3 && small_unr_default(12, 1) == (kGb10SmallUnr ? 3 : 0) && small_unr_default(8, 6) == 0);
         CHECK(gr_v3_pf_default(12, 0) == 133 && gr_v3_pf_default(12, 1) == (kGb10GrV3Pf ? 133 : 0) && gr_v3_pf_default(8, 6) == 0);
+        using strata::kernels::ampere_q6_head_device;
+        using strata::kernels::ampere_q6_head_prefetch;
+        CHECK(ampere_q6_head_device(8, 6, 68));
+        CHECK(!ampere_q6_head_device(8, 6, 82) && !ampere_q6_head_device(8, 6, 67));
+        CHECK(!ampere_q6_head_device(8, 9, 68) && !ampere_q6_head_device(7, 6, 68));
+        for (int cols = 1; cols <= 16; ++cols) {
+            CHECK(ampere_q6_head_prefetch(14, 2048, 248320, cols) == (cols == 5 ? 6 : cols == 6 ? 3 : 0));
+            CHECK(ampere_q6_head_prefetch(14, 2048, 106299, cols) == 0);
+            CHECK(ampere_q6_head_prefetch(14, 2048, 248319, cols) == 0);
+            CHECK(ampere_q6_head_prefetch(14, 4096, 248320, cols) == 0);
+            CHECK(ampere_q6_head_prefetch(13, 2048, 248320, cols) == 0);
+        }
+        using strata::kernels::ada_q6_head_shape_rows;
+        for (int cols = 1; cols <= 16; ++cols) {
+            const int main_rows = cols == 5 ? 1 : cols >= 6 && cols <= 8 ? 2 : 0;
+            CHECK(ada_q6_head_shape_rows(14, 2048, 248320, cols) == main_rows);
+            CHECK(ada_q6_head_shape_rows(14, 2048, 106299, cols) == (cols == 7 ? 2 : 0));
+            CHECK(ada_q6_head_shape_rows(14, 2048, 106300, cols) == 0);
+            CHECK(ada_q6_head_shape_rows(14, 4096, 248320, cols) == 0);
+            CHECK(ada_q6_head_shape_rows(12, 2048, 248320, cols) == 0);
+        }
         // #3453: the sm_89 MMVQ-IL tables: on by default for compute capability 8.9 only, off under 026 and in HIP; "1" and "0" win
         CHECK(mmvq_il_89_default(false, 89));
         CHECK(!mmvq_il_89_default(false, 86) && !mmvq_il_89_default(false, 80) && !mmvq_il_89_default(false, 90) &&
