@@ -1,5 +1,6 @@
 // src/core/arch_defaults_test.cpp - the per-architecture default table (no GPU needed).
 #include "strata/core/arch_defaults.hpp"
+#include "strata/core/dflash2_ada_q4.hpp"
 #include "strata/core/gfx12_platform_defaults.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
@@ -34,6 +35,35 @@ static void put(const char* k, const char* v) {
 
 int main() {
     using namespace strata::core;
+    constexpr auto ada = Df2Q4Table::rtx4090;
+    constexpr auto ampere = Df2Q4Table::rtx3080;
+    constexpr auto normal = Df2Q4Table::standard;
+    CHECK(df2_q4_device(8, 9, 128) == ada && df2_q4_device(8, 6, 68) == ampere);
+    CHECK(df2_q4_device(8, 9, 114) == normal && df2_q4_device(8, 6, 128) == normal);
+    CHECK(df2_q4_device(8, 6, 82) == normal && df2_q4_device(8, 9, 68) == normal);
+    CHECK(df2_q4_device(12, 0, 128) == normal && df2_q4_device(7, 6, 68) == normal);
+    CHECK(df2_q4_variant(ada, 2048, 8, 6144, 6144) == 40);
+    CHECK(df2_q4_variant(ada, 6144, 8, 2048) == 31);
+    CHECK(df2_q4_variant(ada, 2048, 8, 2048, 256, 256) == 20);
+    CHECK(df2_q4_variant(ada, 2048, 8, 2048) == 20);
+    CHECK(df2_q4_variant(ada, 2048, 8, 512) == 20);
+    CHECK(df2_q4_variant(ada, 2048, 7, 256) == 20);
+    CHECK(df2_q4_variant(ada, 2048, 7, 512) == 0 && df2_q4_variant(ada, 2048, 8, 256) == 0);
+    CHECK(df2_q4_variant(ada, 2048, 8, 256, 256) == 0 && df2_q4_variant(ada, 2048, 8, 2560) == 0);
+    CHECK(df2_q4_variant(ada, 10240, 8, 2048) == 0 && df2_q4_variant(ada, 2560, 8, 7680, 7680) == 0);
+    CHECK(df2_q4_variant(ampere, 2048, 8, 6144, 6144) == 0);
+    CHECK(df2_q4_variant(ampere, 6144, 8, 2048) == 0);
+    CHECK(df2_q4_variant(ampere, 2048, 8, 512) == 0);
+    CHECK(df2_q4_variant(ampere, 2048, 8, 2048, 256, 256) == 41);
+    CHECK(df2_q4_variant(ampere, 2048, 8, 2048) == 40);
+    CHECK(df2_q4_variant(ampere, 2048, 7, 256) == 28);
+    for (auto table : {normal, ampere, ada}) {
+        CHECK(df2_q4_variant(table, 2048, 8, 2048, 256) == 0);
+        CHECK(df2_q4_variant(table, 2048, 8, 2048, 256, 512) == 0);
+        CHECK(df2_q4_variant(table, 2048, 8, 256) == 0);
+        CHECK(df2_q4_variant(table, 4096, 7, 256) == 0);
+    }
+    CHECK(df2_q4_variant(normal, 2048, 8, 2048, 256, 256) == 0);
     unset("STRATA_GFX1151_DEFAULTS");
     // 0.2.10: the parallel-request stack, Windows gfx1151 with 2 or more batch slots only
     unset("STRATA_GFX1151_DEFAULTS");
