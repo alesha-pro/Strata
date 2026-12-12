@@ -37,6 +37,7 @@
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/q4_opt.hpp"
+#include "strata/core/per_device_flag.hpp"
 #include "s26_tsum.cuh"
 #if !defined(__HIPCC__)
 #include "q8_1_il.cuh"
@@ -2630,6 +2631,7 @@ __global__ void native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w
     }
 }
 
+int g_tune_rows = 0;   // native_mmvq_il_tune (tests, benchmarks): rows a warp for every shape (0: the table)
 int g_il_pf = -1;   // native_mmvq_il_pf (tests, benchmarks): the variant for every launch; -1: STRATA_MMVQ_IL_PF
 int il_pf_env() {
     static const int env = [] { const char* v = std::getenv("STRATA_MMVQ_IL_PF"); return v ? std::atoi(v) : 0; }();
@@ -2637,15 +2639,43 @@ int il_pf_env() {
 }
 int il_pf_table(int type, int ncols, int n_out);   // the sm_80 table below: pf << 4 | rows, 0 = today's kernel and table
 int il_pf_86_q4(int type, int ncols, int n_out);   // the sm_86 Qwen4 cells below (default with the Qwen4 path; =0 off)
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+bool ampere_q6_head_enabled() {
+    static const bool enabled = [] {
+        const char* wide = std::getenv("STRATA_MMVQ_IL_WIDE");
+        if (wide && wide[0] == '0') return false;
+        const char* v = std::getenv("STRATA_3080_HEAD_IL");
+        return v && v[0] == '1' && v[1] == '\0' && !strata::emulated_cc();
+    }();
+    if (!enabled || g_tune_rows != 0) return false;
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    static strata::core::PerDeviceFlag<> match;
+    return match.get(device, [](int d) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, d) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        return ampere_q6_head_device(p.major, p.minor, p.multiProcessorCount);
+    });
+}
+#endif
+
 // the variant of one launch (g_il_pf, else STRATA_MMVQ_IL_PF: 0 / unset today's kernel, 1 the measured table, 2-6 that
 // variant for every type and shape), and with the table its rows a warp (0: the rows table's)
-int il_pf_for(int type, int ncols, int n_out, int* rows) {
+int il_pf_for(int type, int n_in, int ncols, int n_out, int* rows) {
     *rows = 0;
     if (g_il_pf >= 0) return g_il_pf;
     static const bool env_set = std::getenv("STRATA_MMVQ_IL_PF") != nullptr;
     if (!env_set) {   // unset: the sm_86 Qwen4 cells (0 elsewhere: today's kernel)
         const int t = il_pf_86_q4(type, ncols, n_out);
         *rows = t & 15;
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        if (t == 0x02) {  // existing Q4 path, variant 0, two rows per warp
+            const int pf = ampere_q6_head_prefetch(type, n_in, n_out, ncols);
+            if (pf && ampere_q6_head_enabled()) return pf;
+        }
+#else
+        (void) n_in;
+#endif
         return t >> 4;
     }
     const int env = il_pf_env();
@@ -2775,7 +2805,7 @@ void launch_il(const void* weights, const void* x_il, float* y, int n_in, int n_
 template <typename I>
 void launch_il_rows(int r, const void* weights, const void* x_il, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     int pf_rows = 0;
-    const int pf = il_pf_for(I::F::TYPE, ncols, n_out, &pf_rows);
+    const int pf = il_pf_for(I::F::TYPE, n_in, ncols, n_out, &pf_rows);
     if (pf_rows != 0) r = pf_rows;   // the pf table measured its rows with its kernel
     if (ncols > 4 && r == 4) r = 2;   // 5..8 columns: 1 or 2 rows a warp
     switch (r) {
@@ -4651,7 +4681,6 @@ int il_pf_86_q4(int type, int ncols, int n_out) {
         if (t.type == type) return t.v[ncols - 2][cls];
     return 0;
 }
-int g_tune_rows = 0;   // native_mmvq_il_tune (tests, benchmarks): rows a warp for every shape (0: the table)
 }  // namespace
 void native_mmvq_il_tune(int rows) { g_tune_rows = rows; }
 void native_mmvq_il_pf(int pf) { g_il_pf = pf; }

@@ -6,6 +6,17 @@
 
 namespace strata::kernels {
 
+// The 68-SM RTX 3080 already uses two rows per warp for these projections.
+// Return only the prefetch variant. Zero preserves the ordinary table.
+constexpr int ampere_q6_head_prefetch(int type, int n_in, int n_out, int ncols) {
+    if (type != 14 || n_in != 2048 || n_out != 248320) return 0;
+    return ncols == 5 ? 6 : ncols == 6 ? 3 : 0;
+}
+
+constexpr bool ampere_q6_head_device(int major, int minor, int sms) {
+    return major == 8 && minor == 6 && sms == 68;
+}
+
 // Only these exact Q6_K head shapes were measured. Zero keeps normal dispatch.
 constexpr int ada_q6_head_shape_rows(int type, int n_in, int n_out, int ncols) {
     if (type != 14 || n_in != 2048 || ncols < 5 || ncols > 8) return 0;
