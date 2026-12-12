@@ -1271,6 +1271,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       set_tests_properties(qsa_topk_parity_split_${rows} PROPERTIES ENVIRONMENT "STRATA_TOPK_SPLIT=1;STRATA_QSA_CLUSTER=0")
     endforeach()
   endif()
+  if(STRATA_ENABLE_CUDA AND STRATA_GEOMETRY STREQUAL "q4_lite")
+    add_executable(qsa_topk_graph_test tests/core/qsa_topk_graph_test.cpp)
+    target_include_directories(qsa_topk_graph_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(qsa_topk_graph_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME qsa_topk_graph_test COMMAND qsa_topk_graph_test)
+    set_tests_properties(qsa_topk_graph_test PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
 
   # ---- P2.S4: the PLE n-gram hash, the IQ4_NL table read, and the PLE block ----
   # `ngram.cpp` is host-only but lives in `strata_kernels` because `ple.cu` shares its geometry constants, and

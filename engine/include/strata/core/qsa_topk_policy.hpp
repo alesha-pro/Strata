@@ -21,7 +21,7 @@ inline int64_t qsa_split_threshold(const char* value, int64_t capacity, const ch
 }
 
 inline bool qsa_use_split_graph(int64_t at, int64_t pos0, int T) {
-    return at > 0 && T <= strata::kernels::kSplitTopkMaxQueries && pos0 + T >= at;
+    return at > 0 && pos0 >= 0 && T > 0 && T <= strata::kernels::kSplitTopkMaxQueries && pos0 >= at - T;
 }
 
 }  // namespace strata::core
