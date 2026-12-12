@@ -1366,6 +1366,21 @@ Options that change answers stay separate: `STRATA_SELECT_SIMT=1|2`, `STRATA_PA_
 (Q2_0 pack, 7.5 card only), `STRATA_PF_FUSED_Q2N=1` (the native Q2_0 pack's prompt experts on sm_80+, below) and
 `STRATA_BF16_TC=1` with `STRATA_XN_F16`.
 
+### Adaptive split top-k on Ada and 68-SM Ampere (opt-in)
+
+For a single-stage Qwen4 (`q4_lite`) CUDA verifier, `STRATA_TOPK_SPLIT_AT=65536` selects the split top-k kernel
+when the window ends at or beyond 65,536 context cells (`pos0 + T`). Choose a positive threshold up to the context
+capacity. Windows of 1–16 rows can use a second CUDA graph, which costs extra memory and capture time on first use.
+Shorter contexts, wider windows, loop adapters and emulated devices retain the original behavior. The split kernel
+supports capacities of 16,384 to 1,048,576 index blocks. The switch applies to Ada (`sm_89`) and 68-SM Ampere
+(`sm_86`, tested on an RTX 3080). Other Ampere cards keep the existing path. The threshold is an example.
+
+Unset the threshold or set it to `0` to disable adaptation. `STRATA_Q4_OPT=0`, an explicit `STRATA_TOPK_SPLIT`
+or `STRATA_TOPK_OLD`, and an active `STRATA_SELECT_LONG` take precedence. `STRATA_TOPK_SPLIT_TRACE=1` logs graph
+switches and split captures to stderr. The split kernel uses device-wide scratch, so use one verifier at a time per GPU.
+If instantiating a split graph runs out of memory, the verifier releases its split graphs, disables adaptation
+and retries the original graph once. Leave enough free VRAM for the original windows.
+
 ### The native Q2_0 pack's prompt experts on the fused int8 kernels (`STRATA_PF_FUSED_Q2N=1`, opt-in, sm_80+)
 
 A PC whose CPU lacks the AVX-512 set that setup looks for gets the native Q2_0 pack. On a CUDA card of sm_80 or newer its
