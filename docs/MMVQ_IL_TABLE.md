@@ -16,6 +16,13 @@ The exact layout, wide interleaving, Ada table and the relevant head's interleav
 An explicit row tune or an eligible INT8 Tensor Core projection still wins. Unset the switch or set it to `0`
 to restore normal dispatch.
 
+On a 68-SM RTX 3080, `STRATA_3080_HEAD_IL=1` changes the prefetch variant for the Q6_K vocabulary
+projection in a `q4_lite` CUDA build. With 2,048 inputs and 248,320 outputs, it keeps two rows per warp
+and uses variant 6 at five columns and variant 3 at six. Other shapes, including the draft head, are unchanged.
+The setting is off by default. Unset it or set it to `0` to restore the ordinary table.
+An explicit `STRATA_MMVQ_IL_PF` (including `0`) takes priority. The option requires wide interleaving
+and the native Q4 path. The usual Tensor Core priority still applies.
+
 Which table a card gets:
 
 | card | table |
