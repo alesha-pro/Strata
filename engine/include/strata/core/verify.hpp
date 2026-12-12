@@ -784,7 +784,7 @@ private:
     cudaEvent_t df_fork_ = nullptr;
     cudaEvent_t df_join_[2] = {};
     // [sel_long_][T]: 1 is the long-context QSA select (STRATA_SELECT_LONG=1, or just split top-k with
-    // STRATA_TOPK_SPLIT_AT on Ada); without either switch only [0] is captured.
+    // STRATA_TOPK_SPLIT_AT on eligible GPUs); without either switch only [0] is captured.
     // (per window size T = 1..kVerifyLongT: a solo window is at most 8 rows (16 with --lookup-max-t), but a merge window of a wide batch is not)
     cudaGraphExec_t exec_[2][strata::kernels::kVerifyLongT + 1] = {};
     cudaGraphExec_t exec_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise

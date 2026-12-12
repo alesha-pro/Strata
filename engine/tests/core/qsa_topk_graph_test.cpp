@@ -17,8 +17,8 @@ void check(cudaError_t e) {
     }
 }
 
-bool replay(int width) {
-    constexpr int64_t capacity = 1003520, threshold = 49152;
+bool replay(int width, int threshold) {
+    constexpr int64_t capacity = 1003520;
     const k::QsaShapes s = k::qsa_real_shapes();
     const int64_t blocks = capacity / s.idx_block + 2;
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
@@ -36,7 +36,7 @@ bool replay(int width) {
     cudaGraphExec_t exec[2] = {};
     std::mt19937 rng(123);
     bool ok = true;
-    for (int end : {49151, 49152, 1000000, 8192}) {
+    for (int end : {threshold - 1, threshold, 1000000, 8192}) {
         const bool split = strata::core::qsa_use_split_graph(threshold, end - width, width);
         if (split != (end >= threshold && width <= 16)) ok = false;
         if (!exec[split]) {
@@ -97,7 +97,9 @@ bool replay(int width) {
 
 int main() {
     cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.major != 8 || prop.minor != 9) return 77;
-    for (int width : {1, 8, 16, 17}) if (!replay(width)) return 1;
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess ||
+        !strata::core::qsa_split_device(prop.major, prop.minor, prop.multiProcessorCount)) return 77;
+    const int threshold = prop.minor == 6 ? 65536 : 49152;
+    for (int width : {1, 8, 16, 17}) if (!replay(width, threshold)) return 1;
     return 0;
 }

@@ -71453,7 +71453,7 @@
    ],
    "status": "opt-in",
    "owner": "core",
-   "note": "Single-stage sm_89 q4_lite verifier: switch to split top-k at this context length in cells for windows of up to 16 rows.",
+   "note": "On single-stage q4_lite with sm_89 or 68-SM sm_86, try split top-k for decode windows of up to 16 rows that reach this context length in cells.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -71465,7 +71465,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 303,
+     "line": 309,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -71479,7 +71479,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1378"
+    "docs/DETAILS.md:1379"
    ],
    "status": "research",
    "owner": "core",
