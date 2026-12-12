@@ -9,6 +9,11 @@
 
 namespace strata::core {
 
+// Ada is eligible regardless of SM count. Limit Ampere to the measured 68-SM configuration.
+inline constexpr bool qsa_split_device(int major, int minor, int sm_count) {
+    return major == 8 && (minor == 9 || (minor == 6 && sm_count == 68));
+}
+
 // Both values of an explicit STRATA_TOPK_SPLIT pin the existing dispatch.
 inline int64_t qsa_split_threshold(const char* value, int64_t capacity, const char* split, const char* old,
                                    bool select_long) {

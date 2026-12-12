@@ -276,8 +276,8 @@ inline int64_t select_long_at() {
     return at;
 }
 
-// The automatic split is opt-in and for a single Ada stage. A pinned choice always wins.
-inline int64_t ada_split_topk_at(int device, int64_t capacity) {
+// Called for a single stage. Check the opt-in threshold and pins before querying the device.
+inline int64_t adaptive_split_topk_at(int device, int64_t capacity) {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     const char* value = std::getenv("STRATA_TOPK_SPLIT_AT");
     if (!value || !strata::core::q4_opt_enabled() || strata::emulated_cc()) return 0;
@@ -290,7 +290,13 @@ inline int64_t ada_split_topk_at(int device, int64_t capacity) {
         (void) cudaGetLastError();
         return 0;
     }
-    return major == 8 && minor == 9 ? at : 0;
+    int sm_count = 0;
+    if (major == 8 && minor == 6 &&
+        cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    return qsa_split_device(major, minor, sm_count) ? at : 0;
 #else
     (void) device;
     (void) capacity;
@@ -1241,7 +1247,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 #ifdef STRATA_WITH_LOOP
         if (!cyclic() && !strata::kernels::loop_adapter().loaded())
 #endif
-            split_topk_at_ = ada_split_topk_at(device_, ss.qsa_states[ss.qsa_primary()].max_cells);
+            split_topk_at_ = adaptive_split_topk_at(device_, ss.qsa_states[ss.qsa_primary()].max_cells);
     }
     attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);
 
@@ -6461,7 +6467,7 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
     graphs_made_counter().fetch_add(1, std::memory_order_relaxed);
     cudaGraphExec_t got = nullptr;
     cudaError_t ie = cudaGraphInstantiate(&got, graph, flags);
-    // Never evict a working graph to instantiate the optional Ada variant.
+    // Never evict a working graph to instantiate the optional split top-k graph.
     if (ie == cudaErrorMemoryAllocation && keep_t > 0 && split_topk_at_ && sel_long_) {
         capture_oom_ = true;
         (void) cudaGetLastError();

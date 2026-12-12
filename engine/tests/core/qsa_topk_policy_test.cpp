@@ -13,6 +13,13 @@ void check(bool value, const char* description) {
 }  // namespace
 
 int main() {
+    check(qsa_split_device(8, 9, 0) && qsa_split_device(8, 9, 128), "Ada does not need an SM count");
+    check(qsa_split_device(8, 6, 68), "68-SM Ampere");
+    check(!qsa_split_device(8, 6, 0) && !qsa_split_device(8, 6, 67) && !qsa_split_device(8, 6, 69),
+          "other or unknown Ampere SM counts");
+    check(!qsa_split_device(8, 0, 68) && !qsa_split_device(7, 6, 68) && !qsa_split_device(9, 0, 68),
+          "the SM count alone does not qualify a device");
+
     constexpr int64_t capacity = 131072;
     const char* invalid[] = {nullptr, "", "0", "-1", "1024k", " 65536", "131073", "9223372036854775808"};
     for (const char* value : invalid)
