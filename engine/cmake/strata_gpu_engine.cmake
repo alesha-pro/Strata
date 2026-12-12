@@ -1264,6 +1264,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # the register kernel from the smallest prompt batch (the line gfx1151 moves to 4096 blocks): same ids at every case
   add_test(NAME qsa_topk_parity_reg_always COMMAND qsa_topk_parity --selftest)
   set_tests_properties(qsa_topk_parity_reg_always PROPERTIES ENVIRONMENT "STRATA_TOPK_REG_MIN_BLOCKS=0")
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+    # Single-row decode, the split kernel's last supported width, and the fallback beyond it.
+    foreach(rows IN ITEMS 1 16 17)
+      add_test(NAME qsa_topk_parity_split_${rows} COMMAND qsa_topk_parity 131072 ${rows} 3 262144 0)
+      set_tests_properties(qsa_topk_parity_split_${rows} PROPERTIES ENVIRONMENT "STRATA_TOPK_SPLIT=1;STRATA_QSA_CLUSTER=0")
+    endforeach()
+  endif()
 
   # ---- P2.S4: the PLE n-gram hash, the IQ4_NL table read, and the PLE block ----
   # `ngram.cpp` is host-only but lives in `strata_kernels` because `ple.cu` shares its geometry constants, and
