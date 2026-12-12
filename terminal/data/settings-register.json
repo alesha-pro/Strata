@@ -65796,6 +65796,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SM89_Q6_HEAD_IL",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 4740,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MMVQ_IL_TABLE.md:12"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Optional Q6_K vocabulary-head projection layout on a 128-SM sm_89 card.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SMALL_UNR",
    "backends": [
     "cuda-hip"

@@ -4690,14 +4690,16 @@ bool il_arch_ok() {
 }
 }  // namespace
 
+static bool prefer_dense_i8_tc(int type, int ncols, int n_out) {
+    return g_tune_rows == 0 && n_out >= 1024 && ncols >= dense_i8_tc_min_t() &&
+           dense_i8_tc_type_ok(type) && dense_i8_tc_decode_enabled();
+}
+
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
     if (ncols < 1 || ncols > 8 || !g_multi_exact || !il_arch_ok()) return false;
     // When coalesced INT8 Tensor Core dense GEMM covers this shape (T >= min_t, n_out >= 1024), decline native_mmvq_il
     // so callers skip the redundant q8_1_interleave launch and dispatch straight into dense_i8_tc_mmvq via native_mmvq.
-    if (g_tune_rows == 0 && n_out >= 1024 && ncols >= dense_i8_tc_min_t() &&
-        dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
-        return false;
-    }
+    if (prefer_dense_i8_tc(ggml_type, ncols, n_out)) return false;
     return (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out)) != 0 &&
            (ggml_type == 23 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 11);
 }
@@ -4733,14 +4735,15 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
 }
 
 static int ada_q6_head_rows(int type, int n_in, int n_out, int ncols) {
-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
     static const bool enabled = [] {
         const char* value = std::getenv("STRATA_SM89_Q6_HEAD_IL");
-        return value && value[0] == '1' && value[1] == '\0';
+        return value && value[0] == '1' && value[1] == '\0' && strata::core::q4_opt_enabled() &&
+               !strata::emulated_cc() && il_89_opt_in() && il_env_on("STRATA_MMVQ_IL_WIDE");
     }();
-    if (!enabled || !strata::core::q4_opt_enabled() || !g_multi_exact || g_tune_rows != 0 ||
-        type != 14 || n_in != 2048 || ncols < 5 || ncols > 8 ||
-        (n_out != 248320 && !(n_out == 106299 && ncols == 7))) return 0;
+    if (!enabled || !g_multi_exact || g_tune_rows != 0) return 0;
+    const int rows = ada_q6_head_shape_rows(type, n_in, n_out, ncols);
+    if (!rows || prefer_dense_i8_tc(type, ncols, n_out)) return 0;
     int device = -1;
     if (cudaGetDevice(&device) != cudaSuccess) return 0;
     static thread_local int last_device = -1;
@@ -4753,7 +4756,7 @@ static int ada_q6_head_rows(int type, int n_in, int n_out, int ncols) {
                     major == 8 && minor == 9 && sms == 128;
         last_device = device;
     }
-    if (supported) return ncols == 5 ? 1 : 2;
+    if (supported) return rows;
 #else
     (void) type; (void) n_in; (void) n_out; (void) ncols;
 #endif
