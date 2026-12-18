@@ -7194,6 +7194,28 @@ class VisionShutdown(unittest.TestCase):
             v.shutdown()
             self.assertFalse(d.exists())
 
+    @unittest.skipIf(os.name == "nt", "SIGTERM to the reader is how systemd (KillMode=control-group) stops it")
+    def test_a_reader_already_ended_by_sigterm_does_not_fail_the_shutdown(self):
+        """systemctl stop sends SIGTERM to the whole cgroup, so the reader is gone before the server closes it: the
+        QUIT line stays in stdin's buffer, close() flushes it again and got BrokenPipeError, and the server exited 1."""
+        import signal
+        import subprocess
+        import serve.server as server
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t) / "strata-vision-x"
+            d.mkdir()
+            v = server.Vision.__new__(server.Vision)
+            v.dir = d
+            v.proc = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.readline()"],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
+                                      errors="replace", bufsize=1)
+            v.proc.send_signal(signal.SIGTERM)
+            v.proc.wait(timeout=10)
+            v.shutdown()                        # raised BrokenPipeError before the fix
+            self.assertTrue(v.stopped)
+            self.assertIsNone(v.proc)
+            self.assertFalse(d.exists(), "the closers after the reader still ran")
+
 
 class ClaudeCodeBillingStamp(unittest.TestCase):
     """Claude Code starts its system prompt with `x-anthropic-billing-header: cc_version=2.1.170.bf4;
