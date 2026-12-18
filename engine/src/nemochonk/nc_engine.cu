@@ -718,6 +718,25 @@ struct NcEngine::Impl {
     int packing(const std::string& name) const {
         if (q8all && (name=="mtp_linear.weight" || name.find("mtp_layers.")==0)) return 2;
         if (name == "output.weight") return low_head ? low_bits : quant_c ? 2 : 0;
+        if (is_gguf) {
+            if (q8all && name.find("blk.40.")==0) return 2;
+            if (name.find("blk.")!=0) return 0;
+            auto dot = name.find(".", 4);
+            if (dot == std::string::npos) return 0;
+            std::string bp = name.substr(0, dot + 1);
+            std::string suf = name.substr(dot + 1);
+            if (low_bits) {
+                if (gguf.has_tensor(bp + "ssm_a.weight") &&
+                    (suf.find("attn_")==0 || suf.find("ssm_")==0)) return low_bits;
+                if (low_trunk && (suf.find("ffn_up_shexp")==0 || suf.find("ffn_down_shexp")==0 ||
+                                  suf=="ffn_up.weight" || suf=="ffn_down.weight" || suf=="ffn_gate.weight")) return low_bits;
+            }
+            if (q8all && (suf.find("attn_")==0 || suf.find("ssm_")==0 ||
+                          suf.find("ffn_latent_")==0 || suf.find("ffn_up")==0 ||
+                          suf.find("ffn_down")==0 || suf.find("ffn_gate")==0)) return 2;
+            if (quant_b && (suf.find("ffn_latent_")==0 || suf.find("attn_")==0 || suf.find("ssm_")==0)) return 2;
+            return 0;
+        }
         if (name.find("layers.")!=0 || name.size()<7) return 0;
         if (low_bits) {
             auto attn=name.find(".attention.w");
@@ -747,7 +766,7 @@ struct NcEngine::Impl {
         size_t off=0;
         for (auto& it:items) {
             size_t cnt=size_t(it.second)*K;
-            if (!st.read_bf16(it.first,buf.data()+off,cnt,err)) return false;
+            if (is_gguf ? !gguf.read_bf16(it.first,buf.data()+off,cnt,err) : !st.read_bf16(it.first,buf.data()+off,cnt,err)) return false;
             if (mode==1) {
                 auto loc=st.find(it.first.substr(0,it.first.size()-7)+".qscale_weight");
                 if (!loc || loc->dtype!="F32" || loc->shape!=std::vector<int64_t>{it.second,K/32} ||
@@ -813,6 +832,8 @@ struct NcEngine::Impl {
         g.max_linear_elems = std::max(g.max_linear_elems, (size_t)N * (size_t)K);
         g.max_linear_io    = std::max(g.max_linear_io, (size_t)(N + K));
         if (is_gguf) {
+            if (int mode=packing(weight_name))
+                return pack_linear(g,{{weight_name,N}},out,mode,err);
             out.is_fp8 = false;
             return upload_bf16(g, weight_name, (size_t)N * K, out.bf16, err);
         }
@@ -882,11 +903,20 @@ struct NcEngine::Impl {
                 total_N += it.second;
             }
             out = NcLinearWeight{};
+            out.tp = rank >= 0;
             out.N = total_N;
             out.K = K;
             out.is_fp8 = false;
             g.max_linear_elems = std::max(g.max_linear_elems, (size_t)total_N * (size_t)K);
             g.max_linear_io    = std::max(g.max_linear_io, (size_t)(total_N + K));
+            int gmode = packing(items.front().first);
+            bool gsame = true;
+            for (const auto& it : items) if (packing(it.first) != gmode) gsame = false;
+            if (gmode && gsame) {
+                if (!pack_linear(g, items, out, gmode, err)) return false;
+                stacked = true;
+                return true;
+            }
             std::vector<uint16_t> buf((size_t)total_N * (size_t)K);
             size_t row_off = 0;
             for (const auto& it : items) {
@@ -2381,7 +2411,7 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
         if (!impl_->st.open(opts.model_dir, err)) return false;
     }
 
-    if ((impl_->stable || q!="bf16") && (impl_->is_gguf || cfg_.dim!=3072 || cfg_.num_blocks()!=40 ||
+    if ((impl_->stable || q!="bf16") && (cfg_.dim!=3072 || cfg_.num_blocks()!=40 ||
         cfg_.num_experts!=512 || opts.peer_device>=0 || opts.max_chunk<4 || opts.max_chunk>4096)) {
         err="Wave 1 requires official Nano, no asymmetric peer and chunk 4..4096"; return false;
     }
@@ -2808,6 +2838,12 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
                 if (!(gs.k_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_k_dim() * 3, err))) return false;
                 if (!(gs.v_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_v_dim() * 3, err))) return false;
                 if (!(gs.ssm    = g.dev_alloc<float>((size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
+                if (opts.load_mtp) {
+                    if (!(gs.q_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)(rank>=0?6:4) * cfg_.gdp_q_dim() * 3, err))) return false;
+                    if (!(gs.k_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)(rank>=0?6:4) * cfg_.gdp_k_dim() * 3, err))) return false;
+                    if (!(gs.v_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)(rank>=0?6:4) * cfg_.gdp_v_dim() * 3, err))) return false;
+                    if (!(gs.ssm_hist    = g.dev_alloc<float>((size_t)(rank>=0?6:4) * cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
+                }
             } else {
                 if (!impl_->load_dsa(g, bp, cfg_, bw.dsa, err)) return false;
                 auto& dc = impl_->dsa_caches[(size_t)spec.dsa_idx];
@@ -2919,17 +2955,29 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
         if (!(gl.d_argmax_val   = gl.dev_alloc<float>(6*33, err))) return false;
         gl.head_bytes=gl.allocated-gl.block_bytes-gl.scratch;
 
-        if (opts.load_mtp && cfg_.has_mtp && !impl_->is_gguf && impl_->st.find("mtp_linear.weight")) {
+        const bool has_mtp_w = impl_->is_gguf ? impl_->gguf.has_tensor("blk.40.nextn.eh_proj.weight") : (impl_->st.find("mtp_linear.weight") != nullptr);
+        if (opts.load_mtp && cfg_.has_mtp && has_mtp_w) {
             auto& m = impl_->mtp;
             m.gpu_slot = n_gpus - 1;
-            if (!impl_->upload_bf16(gl, "mtp_norm_e.weight", H, m.norm_e, err)) return false;
-            if (!impl_->upload_bf16(gl, "mtp_norm_h.weight", H, m.norm_h, err)) return false;
-            if (!impl_->upload_linear(gl, "mtp_linear.weight", H, 2 * H, m.linear, err)) return false;
-            if (!impl_->upload_bf16(gl, "mtp_norm.weight", H, m.final_norm, err)) return false;
-            if (!impl_->upload_bf16(gl, "mtp_layers.0.attention_norm.weight", H, m.attn_norm, err)) return false;
-            if (!impl_->load_dsa(gl, "mtp_layers.0.attention", cfg_, m.dsa, err)) return false;
-            if (!impl_->upload_bf16(gl, "mtp_layers.0.ffn_norm.weight", H, m.ffn_norm, err)) return false;
-            if (!impl_->load_moe_dense_only(gl, "mtp_layers.0", cfg_, false, m.moe, err)) return false;
+            if (impl_->is_gguf) {
+                if (!impl_->upload_bf16(gl, "blk.40.nextn.enorm.weight", H, m.norm_e, err)) return false;
+                if (!impl_->upload_bf16(gl, "blk.40.nextn.hnorm.weight", H, m.norm_h, err)) return false;
+                if (!impl_->upload_linear(gl, "blk.40.nextn.eh_proj.weight", H, 2 * H, m.linear, err)) return false;
+                if (!impl_->upload_bf16(gl, "blk.40.nextn.shared_head_norm.weight", H, m.final_norm, err)) return false;
+                if (!impl_->upload_bf16(gl, "blk.40.attn_norm.weight", H, m.attn_norm, err)) return false;
+                if (!impl_->load_dsa(gl, "blk.40", cfg_, m.dsa, err)) return false;
+                if (!impl_->upload_bf16(gl, "blk.40.ffn_norm.weight", H, m.ffn_norm, err)) return false;
+                if (!impl_->load_moe_dense_only(gl, "blk.40", cfg_, false, m.moe, err)) return false;
+            } else {
+                if (!impl_->upload_bf16(gl, "mtp_norm_e.weight", H, m.norm_e, err)) return false;
+                if (!impl_->upload_bf16(gl, "mtp_norm_h.weight", H, m.norm_h, err)) return false;
+                if (!impl_->upload_linear(gl, "mtp_linear.weight", H, 2 * H, m.linear, err)) return false;
+                if (!impl_->upload_bf16(gl, "mtp_norm.weight", H, m.final_norm, err)) return false;
+                if (!impl_->upload_bf16(gl, "mtp_layers.0.attention_norm.weight", H, m.attn_norm, err)) return false;
+                if (!impl_->load_dsa(gl, "mtp_layers.0.attention", cfg_, m.dsa, err)) return false;
+                if (!impl_->upload_bf16(gl, "mtp_layers.0.ffn_norm.weight", H, m.ffn_norm, err)) return false;
+                if (!impl_->load_moe_dense_only(gl, "mtp_layers.0", cfg_, false, m.moe, err)) return false;
+            }
             if (!(m.cache.k_cache     = gl.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
             if (!(m.cache.v_cache     = gl.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
             if (!(m.cache.idx_k_cache = gl.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.dsa_head_dim, err))) return false;
@@ -3200,10 +3248,10 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
         }
     }
     int expected_low=impl_->low_bits?224+64*int(impl_->low_trunk)+int(impl_->low_head):0;
-    if(impl_->low_count!=expected_low){
+    if(!impl_->is_gguf && impl_->low_count!=expected_low){
         err="unexpected low-bit matrix count "+std::to_string(impl_->low_count);return false;
     }
-    if (q!="bf16" && (impl_->fp8_linear_count!=(impl_->quant_a?104:0) ||
+    if (!impl_->is_gguf && q!="bf16" && (impl_->fp8_linear_count!=(impl_->quant_a?104:0) ||
         impl_->q8_count+impl_->low_count!=(impl_->q8all?104+(impl_->mtp.loaded?13:0):0)+(impl_->quant_b?280:0)+(impl_->quant_c?1:0))) {
         err="unexpected packed matrix count"; return false;
     }
