@@ -82,6 +82,9 @@ struct NcEngineOpts {
     bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
     int mtp_depth = 3;                  // split 1..3, TP4 1..5 draft steps
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
+    std::string cvec_file;              // NCV1 projection after each wide residual write
+    float cvec_scale = 1.0f;
+    int cvec_first = 0, cvec_last = 1000000; // inclusive block indices
     bool quiet = false;
 
     void resolve_freeze() {
@@ -176,7 +179,8 @@ private:
                     std::vector<float>* first_logits);
     struct Tp;
     std::unique_ptr<Tp> tp_;
-    bool load_local(const NcEngineOpts&,int,std::string&);
+    struct Cvec;
+    bool load_local(const NcEngineOpts&,int,std::string&,const Cvec* shared_cvec=nullptr);
     struct Impl;
     std::unique_ptr<Impl> impl_;
     NcConfig cfg_;

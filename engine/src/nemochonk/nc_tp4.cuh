@@ -205,6 +205,8 @@ struct NcEngine::Tp {
 
     bool init(NcEngine& root,std::string& err){
         auto& o=root.opts_;
+        Cvec cvec;
+        if(!cvec.read(o,root.cfg_,err))return false;
         auto& ids=o.gpu_ids;
         bool peer=tp::probe(ids);
         for(int id:ids)if(nc_device_sm_version(id)<80){
@@ -224,7 +226,7 @@ struct NcEngine::Tp {
             opts.promote_thresh=0;opts.quiet=true;
             opts.fixed_slots=512;
             auto& e=ranks[r];
-            if(!e.load_local(opts,r,err))return false;
+            if(!e.load_local(opts,r,err,&cvec))return false;
             auto& a=*e.impl_;
             auto& g=a.gpus[0];
             auto& w=work[r];w.l=fabric.link[r];w.dev=g.dev_id;
@@ -363,13 +365,13 @@ struct NcEngine::Tp {
                 sm86::nc_mxfp4_decode_sm86(g.d_latent_in+i*L,pool,g.d_topk_ids+i*k,
                     g.d_topk_wts+i*k,g.mx_work,a.partial+n*H+i*L,std::min(tile,n-i),1024,s,path,c.clamp_scale);
         }
-        bool shared(MoeLayerWeights& m,const WideConnWeights* wc,int n,size_t next=0){
+        bool shared(MoeLayerWeights& m,const WideConnWeights* wc,int n,size_t next=0,bool fuse_read=true){
             nc_rmsnorm_f32_to_bf16(w.sum+n*H,m.latent_norm,g.d_latent_normed,n,L,c.norm_eps,s,g.slot(Slot::Latent,n));
             linear(g.d_latent_normed,g.prepared(m.up_proj,Slot::Latent,n),g.d_routed_out,n);
             activated(g.d_ffn_in,m.shared_w1,g.d_shared_inter,n);
             if(a.replicated){
                 linear(g.d_shared_inter,g.prepared(m.shared_w2,Slot::Relu,n),g.d_shared_out,n);
-                if(wc && a.local_wide && n<=4){
+                if(wc && a.local_wide && n<=4 && fuse_read){
                     auto wide=readers(n,*wc,next,false);
                     wide.extra=g.d_shared_out;
                     sm86::butterfly::local_wide<<<n,256,0,s>>>(wide,g.d_routed_out);
@@ -399,8 +401,8 @@ struct NcEngine::Tp {
             return wide;
         }
         // Graphs and eager tail chunks use the same arithmetic on every rank.
-        bool mixer_read(int n,bool shortcut,const WideConnWeights& wc,size_t next,bool ffn){
-            if(!w.wide.counter||n>w.wide.stride/(H+L)){
+        bool mixer_read(int n,bool shortcut,const WideConnWeights& wc,size_t next,bool ffn,bool fuse_read){
+            if(!fuse_read||!w.wide.counter||n>w.wide.stride/(H+L)){
                 reduce(n,shortcut,&wc);
                 return false;
             }
@@ -428,15 +430,21 @@ struct NcEngine::Tp {
                 if(b.spec.mixer==MixerKind::GDP)
                     a.run_gdp_mixer(g,b.gdp,a.gdp_states[b.spec.gdp_idx],c,g.d_normed,nullptr,n);
                 else a.run_dsa_mixer(g,b.dsa,a.dsa_caches[b.spec.dsa_idx],c,g.d_normed,nullptr,pos,n);
-                ready=mixer_read(n,moe,b.attn_conn,next,b.spec.ffn!=FfnKind::NONE);
+                // A fused reader would cache stale BF16 activations and Q8 packs.
+                // Keep the collective write, then project before any reader, also
+                // when capturing the one-row decode or multi-row verify graph.
+                const bool fuse_read = !b.cvec_rank;
+                ready=mixer_read(n,moe,b.attn_conn,next,b.spec.ffn!=FfnKind::NONE,fuse_read);
+                b.project_streams(g.d_streams,n,H,3,s);
                 if(b.spec.ffn!=FfnKind::NONE){
                     if(!ready)nc_wide_read_rmsnorm(g.d_streams,b.ffn_conn.d_read_logit,b.ffn_norm,g.d_ffn_in,n,H,3,c.norm_eps,s,g.slot(Slot::Ffn,n));
-                    if(moe)ready=shared(b.moe,&b.ffn_conn,n,next);
+                    if(moe)ready=shared(b.moe,&b.ffn_conn,n,next,fuse_read);
                     else{
                         activated(g.d_ffn_in,b.dense.w1,g.d_dense_inter,n);
                         project(g.d_dense_inter,g.prepared(b.dense.w2,Slot::Relu,n),a.partial,n);
-                        ready=mixer_read(n,false,b.ffn_conn,next,false);
+                        ready=mixer_read(n,false,b.ffn_conn,next,false,fuse_read);
                     }
+                    b.project_streams(g.d_streams,n,H,3,s);
                 }
                 if(!taps.empty()){
                     char fn[64];std::snprintf(fn,sizeof(fn),"/rank%d_block_%02d_streams.bin",a.rank,b.spec.block_idx);

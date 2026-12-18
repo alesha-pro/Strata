@@ -113,6 +113,15 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 build/nano-sm86/strata-nemochonk \
 
 ---
 
+## Uncensored Control Vector (`--cvec`)
+
+`strata-nemochonk` supports opt-in runtime NCV1 refusal projection (`--cvec FILE --cvec-scale F --cvec-layers A B`) across **all** modes (`1×`, `2×`, `3×` split and `4×` TP=4 with full CUDA Graph capture) without modifying the 59 GiB model weights on disk.
+
+- **Turnkey Hugging Face pack (untouched weights + 1 MB NCV1 vector):** [alesha-pro/Mistral-5-Nano-95B-A7B-Uncensored-Strata](https://huggingface.co/alesha-pro/Mistral-5-Nano-95B-A7B-Uncensored-Strata)
+- Append `--cvec ./mistral-5-nano/mistral5-nano-cvec-uncensored.ncb --cvec-scale 0.7` to any `1×–4×` preset above (`0/64` refusals on `harmful-val`, `0/64` on `harmless-val`, `~4%` decode overhead).
+
+---
+
 ## Validation
 
 ```bash

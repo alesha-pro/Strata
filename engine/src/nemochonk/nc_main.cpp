@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -175,6 +176,9 @@ void print_usage() {
         "  --mtp 0|1              Enable MTP speculative head (default: 0)\n"
         "  --mtp-depth K          Alias for --mtp-drafts, split supports 1..3\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
+        "  --cvec FILE            Project wide residual streams using an NCV1 basis\n"
+        "  --cvec-scale F         Multiply per-direction strengths (default: 1.0)\n"
+        "  --cvec-layers A B      Inclusive block range (default: all blocks)\n"
         "  --bench                Run official pp/tg benchmark sweep\n"
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
         "  --tg N                 Decode tokens for --bench (default: 128)\n"
@@ -424,6 +428,28 @@ int main(int argc, char** argv) {
         else if (a == "--mtp") opts.load_mtp = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mtp-depth" || a == "--mtp-drafts") opts.mtp_depth = std::atoi(nx().c_str());
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
+        else if (a == "--cvec") opts.cvec_file = nx();
+        else if (a == "--cvec-scale") {
+            auto value = nx();
+            char* end = nullptr;
+            opts.cvec_scale = std::strtof(value.c_str(), &end);
+            if (end == value.c_str() || *end || !std::isfinite(opts.cvec_scale)) {
+                std::fprintf(stderr, "--cvec-scale expects a finite number\n");
+                return 2;
+            }
+        }
+        else if (a == "--cvec-layers") {
+            auto index = [](const std::string& v, int& out) {
+                auto end = v.data() + v.size();
+                auto r = std::from_chars(v.data(), end, out);
+                return r.ec == std::errc{} && r.ptr == end && out >= 0;
+            };
+            if (!index(nx(), opts.cvec_first) || !index(nx(), opts.cvec_last) ||
+                opts.cvec_first > opts.cvec_last) {
+                std::fprintf(stderr, "--cvec-layers expects 0 <= A <= B\n");
+                return 2;
+            }
+        }
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
         else if (a == "--repeats") bench_repeats = std::atoi(nx().c_str());

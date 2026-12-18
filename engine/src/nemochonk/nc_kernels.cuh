@@ -54,6 +54,11 @@ void nc_wide_write(float* streams, const __nv_bfloat16* update,
                    const float* d_write_logit, const float* d_ret_logit,
                    float max_forget, int T, int H, int R, cudaStream_t stream);
 
+// Each [T,R,H] stream row: x <- x - sum_k scale[k] * dot(x,b[k]) * b[k].
+constexpr int NC_CVEC_MAX_RANK = 16;
+void nc_cvec_project(float* streams, const float* basis, const float* scales,
+                     int rank, int T, int H, int R, cudaStream_t stream);
+
 // ---- Norms, Activations, Elementwise & Fused Projection Splitters ----
 void nc_rmsnorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,
                      __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream, int8_t* pack = nullptr);
