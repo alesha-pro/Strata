@@ -4,6 +4,7 @@
 #include "../image/vae/safetensors_lite.hpp"
 
 #include <algorithm>
+#include <memory>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -25,6 +26,7 @@ struct TensorLoc {
     std::vector<int64_t> shape;
     uint64_t abs_offset = 0;  // byte offset from start of shard file
     uint64_t nbytes = 0;
+    int col_rank = -1;  // read one quarter of each physical row
 };
 
 struct SafetensorsDir {
@@ -110,7 +112,48 @@ struct SafetensorsDir {
         return it == tensors.end() ? nullptr : &it->second;
     }
 
+    // Apply exactly once, to a private Nano checkpoint index per rank. W1
+    // and head slices are contiguous. W2 columns include the scale columns.
+    bool select_rank(int rank,bool replicated,std::string& err){
+        for(auto& item:tensors){
+            auto& name=item.first;
+            auto& loc=item.second;
+            auto has=[&](const char* s){return name.find(s)!=std::string::npos;};
+            int axis=-1;
+            if(name=="output.weight")axis=0;
+            if(has(".attention.") && !has(".indexer.")){
+                if(has(".wo."))axis=1;
+                else if((has(".wk.")||has(".wv.")) && loc.shape.at(0)==256)continue;
+                else axis=0;
+            }
+            if(has(".experts.") || has(".ffn.ffn.") || (!replicated && has(".shared_experts."))){
+                if(has(".w1."))axis=0;
+                if(has(".w2."))axis=1;
+            }
+            if(axis<0)continue;
+            if(loc.shape.size()<=size_t(axis)||loc.shape[axis]%4||loc.nbytes%4){
+                err="invalid rank slice: "+name;return false;
+            }
+            loc.shape[axis]/=4;
+            loc.nbytes/=4;
+            if(axis==0)loc.abs_offset+=rank*loc.nbytes;
+            else loc.col_rank=rank;
+        }
+        return true;
+    }
+
     bool read_into(const TensorLoc& loc, void* dst, size_t expected_bytes, std::string& err) const {
+        if(loc.col_rank>=0 && loc.nbytes==expected_bytes){
+            TensorLoc all=loc;
+            all.nbytes*=4;
+            all.col_rank=-1;
+            std::unique_ptr<uint8_t[]> tmp(new uint8_t[all.nbytes]);
+            if(!read_into(all,tmp.get(),all.nbytes,err))return false;
+            size_t pitch=loc.nbytes/loc.shape[0];
+            for(size_t row=0;row<size_t(loc.shape[0]);row++)
+                std::memcpy(static_cast<uint8_t*>(dst)+row*pitch,tmp.get()+(4*row+loc.col_rank)*pitch,pitch);
+            return true;
+        }
         if (loc.nbytes != expected_bytes) {
             err = "size mismatch: got " + std::to_string(loc.nbytes) + " expected " + std::to_string(expected_bytes);
             return false;

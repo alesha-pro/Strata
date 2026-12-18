@@ -116,7 +116,46 @@ void print_usage() {
         "  --prompt TEXT          Raw text prompt (BOS + BPE, no chat tags)\n"
         "  --ids CSV              Comma-separated token IDs\n"
         "  --gen N                Max tokens to generate (default: 128)\n"
-        "  --gpus N               Number of GPUs (1 or 2, default: 1)\n"
+        "  --dense-quant MODE     bf16 (default), fp8, q8, head, fp8+q8, fp8+head, q8+head, all, q8all\n"
+        "                         Q6 presets: q6gdp, q6trunk, q6all (+ LM head)\n"
+        "  --split-fast           Official sm86 split kernels and fixed routing (implies stable)\n"
+        "  --split-early-cpu      Publish verified sparse decode batches to the CPU in one pass\n"
+        "  --split-pipe           Pipeline fully resident split prefill with --graphs\n"
+        "  --stage-min N          Stage cold MXFP4 experts on GPU for batches >= N (N >= 5)\n"
+        "  --stage-batch N        Experts per staging slab (1..48, default 48)\n"
+        "  --stage-warm N         Experimental frequency warmup from staging, changes placement\n"
+        "  --cache-warm N         Live D2D swaps/layer/chunk (requires --stage-min; default 0)\n"
+        "  --cache-budget N       Live async swaps per decode step (0..28; default 0)\n"
+        "  --freeze-cache         Disable all promotions, including --stage-warm and --promote\n"
+        "  --cpu-q8               AVX2 Q8 activations for split CPU experts\n"
+        "  --expert-profile FILE  Static counts, one layer prefix and 512 counts per line\n"
+        "  --route-trace FILE     Record nonresident layer top-k IDs\n"
+        "  --fixed-slots N        Require N expert slots per MoE in paired static tests\n"
+        "  --last-slots N         Override last device trunk slots on split-fast\n"
+        "  --draft-slots N        Reserve N slots for the draft MoE on split-fast\n"
+        "  --mtp-floor F          Stop before a draft with top-1 probability below F (0..1)\n"
+        "  --reclaim-prefill      Reuse WY and staging space for decode-only trunk slots\n"
+        "  --route-packet         Single D2H of routes and latent for split decode\n"
+        "  --split-segments       Capture GDP mixer segments on partial split\n"
+        "  --split-profile        Log split allocation details and collect timing counters\n"
+        "  --stable               Fixed ordering for MoE and DSA (freeze placement for exact tests)\n"
+        "  --placement MODE       auto, split, tp4 (official Nano only)\n"
+        "  --tp-replicate-shared  1 or 0 for replicated or sharded shared experts\n"
+        "  --mtp-drafts K         TP4 draft count, 1..5 (default 3)\n"
+        "  --tp-wire TYPE         fp32 or bf16 collective wire precision\n"
+        "  --tp-mx-q8 0|1          Q8 routed decode and verify (auto with q8all and Q6)\n"
+        "  --tp-wy 0|1             Chunked GDP prefill for 64+ tokens\n"
+        "  --tp-pack 0|1           Pack Q8 at normalization epilogues\n"
+        "  --tp-pack-relu 0|1      Also pack Q8 at W1 (experimental)\n"
+        "  --tp-parallel 0|1       Pin four parallel launch threads with --graphs\n"
+        "  --tp-local 0|1         Fuse shared expert update and next readers\n"
+        "  --tp-wide 0|1           Fuse FP32 T=1 butterfly and wide read\n"
+        "  --tp-wide-verify 0|1   Also fuse FP32 verification up to 4 rows\n"
+        "  --tp-rsag 0|1           Reduce-scatter and all-gather at 256+ prefill rows\n"
+        "  --tp-pp-bf16 0|1        BF16 prefill for chunks above 6 rows\n"
+        "  --tp-stripes N          Prefill CTAs, 16, 32 or 64\n"
+        "  --graphs               Full-resident CUDA graph decode and verify, implies --stable\n"
+        "  --gpus N               Number of GPUs (1 to 8, default: 1)\n"
         "  --gpu-ids CSV          Explicit CUDA device IDs (e.g. 0 or 0,1)\n"
         "  --peer-device ID       Asymmetric Peer Experts GPU (keeps all dense/KV on GPU0, MoE tier on ID)\n"
         "  --peer-direct 0|1      Direct PCIe mapped-flag signal for --peer-device (default: env STRATA_PEER_DIRECT_SIGNAL)\n"
@@ -134,7 +173,7 @@ void print_usage() {
         "  --top-k N              Top-k cutoff (default: 0 = off)\n"
         "  --seed N               RNG seed (default: 42)\n"
         "  --mtp 0|1              Enable MTP speculative head (default: 0)\n"
-        "  --mtp-depth K          MTP draft depth 1..3 (default: 3)\n"
+        "  --mtp-depth K          Alias for --mtp-drafts, split supports 1..3\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
         "  --bench                Run official pp/tg benchmark sweep\n"
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
@@ -311,9 +350,51 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { std::fprintf(stderr, "Missing value for %s\n", a.c_str()); std::exit(2); }
             return argv[++i];
         };
+        auto toggle=[&](auto& field){
+            auto v=nx();
+            if(v!="0" && v!="1"){ std::fprintf(stderr,"%s expects 0 or 1\n",a.c_str()); std::exit(1); }
+            field=v=="1";
+        };
         if (a == "--help" || a == "-h") { print_usage(); return 0; }
         else if (a == "--version") { std::printf("strata-nemochonk %s\n", NEMOCHONK_VERSION); return 0; }
         else if (a == "--info") do_info = true;
+        else if (a == "--dense-quant") opts.dense_quant = nx();
+        else if (a == "--split-fast") opts.split_fast = true;
+        else if (a == "--split-early-cpu") opts.split_early_cpu = true;
+        else if (a == "--split-pipe") opts.split_pipe = true;
+        else if (a == "--stage-min") opts.stage_min = std::stoi(nx());
+        else if (a == "--stage-batch") opts.stage_batch = std::stoi(nx());
+        else if (a == "--stage-warm") opts.stage_warm = std::stoi(nx());
+        else if (a == "--cache-warm") opts.cache_warm = std::stoi(nx());
+        else if (a == "--cache-budget") opts.cache_budget = std::stoi(nx());
+        else if (a == "--freeze-cache") opts.freeze_cache = true;
+        else if (a == "--cpu-q8") opts.cpu_q8 = true;
+        else if (a == "--expert-profile") opts.expert_profile = nx();
+        else if (a == "--route-trace") opts.route_trace = nx();
+        else if (a == "--fixed-slots") opts.fixed_slots = std::stoi(nx());
+        else if (a == "--last-slots") opts.last_slots = std::stoi(nx());
+        else if (a == "--draft-slots") opts.draft_slots = std::stoi(nx());
+        else if (a == "--mtp-floor") opts.mtp_floor = std::stof(nx());
+        else if (a == "--reclaim-prefill") opts.reclaim_prefill = true;
+        else if (a == "--route-packet") opts.route_packet = true;
+        else if (a == "--split-segments") opts.split_segments = true;
+        else if (a == "--split-profile") opts.split_profile = true;
+        else if (a == "--stable") opts.stable = true;
+        else if (a == "--placement") opts.placement = nx();
+        else if (a == "--tp-wire") opts.tp_wire = nx();
+        else if (a == "--tp-mx-q8") toggle(opts.tp_mx_q8);
+        else if (a == "--tp-wy") toggle(opts.tp_wy);
+        else if (a == "--tp-pack") toggle(opts.tp_pack);
+        else if (a == "--tp-pack-relu") toggle(opts.tp_pack_relu);
+        else if (a == "--tp-parallel") toggle(opts.tp_parallel);
+        else if (a == "--tp-wide-verify") toggle(opts.tp_wide_verify);
+        else if (a == "--tp-local") toggle(opts.tp_local);
+        else if (a == "--tp-wide") toggle(opts.tp_wide);
+        else if (a == "--tp-rsag") toggle(opts.tp_rsag);
+        else if (a == "--tp-pp-bf16") toggle(opts.tp_pp_bf16);
+        else if (a == "--tp-replicate-shared") toggle(opts.tp_replicate_shared);
+        else if (a == "--tp-stripes") opts.tp_stripes = std::stoi(nx());
+        else if (a == "--graphs") opts.graphs = opts.stable = true;
         else if (a == "--bench") do_bench = true;
         else if (a == "--serve") do_serve = true;
         else if (a == "--model") opts.model_dir = nx();
@@ -341,7 +422,7 @@ int main(int argc, char** argv) {
         else if (a == "--top-k") top_k = std::atoi(nx().c_str());
         else if (a == "--seed") seed = std::stoull(nx().c_str());
         else if (a == "--mtp") opts.load_mtp = (std::atoi(nx().c_str()) != 0);
-        else if (a == "--mtp-depth") opts.mtp_depth = std::atoi(nx().c_str());
+        else if (a == "--mtp-depth" || a == "--mtp-drafts") opts.mtp_depth = std::atoi(nx().c_str());
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());

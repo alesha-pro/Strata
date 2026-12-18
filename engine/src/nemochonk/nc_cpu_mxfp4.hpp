@@ -44,9 +44,18 @@ struct CpuExpertTask {
 const char* active_mxfp4_cpu_isa() noexcept;
 bool nc_cpu_has_avx2() noexcept;
 
+struct CpuQ8 {
+    int8_t q[32];
+    float scale;
+};
+#if defined(NC_HAVE_AVX2_TU)
+void pack_cpu_q8(const float*, CpuQ8*, int) noexcept;
+void dot_cpu_q8(const uint8_t*, const uint8_t*, const CpuQ8* const*, int, int, float*) noexcept;
+#endif
+
 class CpuMxfp4Pool {
 public:
-    explicit CpuMxfp4Pool(int num_threads = 0);
+    explicit CpuMxfp4Pool(int num_threads = 0, bool stable = false, bool q8 = false);
     ~CpuMxfp4Pool();
 
     CpuMxfp4Pool(const CpuMxfp4Pool&) = delete;
@@ -78,6 +87,10 @@ private:
     void run_single_range(int tid);
 
     int num_threads_ = 1;
+    bool stable_ = false;
+    bool q8_ = false, use_q8_ = false;
+    std::vector<CpuQ8> q8_input_, q8_inter_;
+    std::vector<float> partial_;
     bool use_avx2_ = false;
     std::vector<std::thread> workers_;
     std::atomic<bool> stop_{false};
@@ -100,11 +113,11 @@ private:
     std::vector<float> inter_buf_;   // [total_group_toks * inter_dim]
     std::vector<float> tls_out_;     // [num_threads * n_tokens * latent_dim]
     std::atomic<int> phase_{0};
-    std::atomic<int> next_work_{0};
+    alignas(64) std::atomic<int> next_work_{0};
 
     // Persistent async coordinator thread for GPU/CPU overlap
     std::thread async_thread_;
-    std::atomic<uint64_t> async_epoch_{0};
+    alignas(64) std::atomic<uint64_t> async_epoch_{0};
     std::atomic<bool> async_done_{true};
     const CpuExpertGroup* async_groups_ = nullptr;
     int async_n_groups_ = 0;

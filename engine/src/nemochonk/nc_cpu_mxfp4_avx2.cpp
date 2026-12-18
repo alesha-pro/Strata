@@ -149,3 +149,62 @@ void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* 
 }
 
 }  // namespace strata::nemochonk
+
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+namespace strata::nemochonk {
+void pack_cpu_q8(const float* src, CpuQ8* dst, int n) noexcept {
+    for(int b=0;b<n/32;b++,src+=32){
+        __m256 hi=_mm256_setzero_ps(), x[4];
+        for(int j=0;j<4;j++){
+            x[j]=_mm256_loadu_ps(src+8*j);
+            hi=_mm256_max_ps(hi,_mm256_andnot_ps(_mm256_set1_ps(-0.f),x[j]));
+        }
+        hi=_mm256_max_ps(hi,_mm256_permute2f128_ps(hi,hi,1));
+        hi=_mm256_max_ps(hi,_mm256_permute_ps(hi,0x4e));
+        hi=_mm256_max_ps(hi,_mm256_permute_ps(hi,0xb1));
+        float m=_mm_cvtss_f32(_mm256_castps256_ps128(hi));
+        dst[b].scale=m/127.f;
+        auto inv=_mm256_set1_ps(m>1.e-30f?127.f/m:0.f);
+        __m256i q[4];
+        for(int j=0;j<4;j++)q[j]=_mm256_cvtps_epi32(_mm256_mul_ps(x[j],inv));
+        auto v=_mm256_packs_epi16(_mm256_packs_epi32(q[0],q[1]),_mm256_packs_epi32(q[2],q[3]));
+        v=_mm256_permutevar8x32_epi32(v,_mm256_setr_epi32(0,4,1,5,2,6,3,7));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst[b].q),v);
+    }
+}
+
+// Decode a packed row once for up to 8 activations. Each pair is bounded
+// by 2*127*12, so the saturating vpmaddubsw cannot lose information.
+template<int M>
+static void dot_q8(const uint8_t* p,const uint8_t* s,const CpuQ8* const* x,
+                   int count,int blocks,float* out) noexcept {
+    const auto lut=_mm256_broadcastsi128_si256(_mm_setr_epi8(0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12));
+    const auto mask=_mm256_set1_epi8(15);
+    __m256 acc[M]={};
+    for(int b=0;b<blocks;b++){
+        // Each 0x00HL becomes 0x0H0L. Preserve the original dot lane and FMA order.
+        auto raw=_mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p+b*16)));
+        auto pair=_mm256_or_si256(raw,_mm256_slli_epi16(raw,4));
+        auto w=_mm256_shuffle_epi8(lut,_mm256_and_si256(pair,mask));
+        float scale=.5f*e8m0_to_f32_avx2(s[b]);
+        for(int j=0;j<M;j++){
+            if(j>=count)break;
+            const auto& a=x[j][b];
+            auto q=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a.q));
+            auto h=_mm256_maddubs_epi16(_mm256_abs_epi8(w),_mm256_sign_epi8(q,w));
+            auto d=_mm256_madd_epi16(h,_mm256_set1_epi16(1));
+            acc[j]=_mm256_fmadd_ps(_mm256_cvtepi32_ps(d),_mm256_set1_ps(scale*a.scale),acc[j]);
+        }
+    }
+    for(int j=0;j<count;j++)out[j]=hsum256_ps_avx2(acc[j]);
+}
+void dot_cpu_q8(const uint8_t* p,const uint8_t* s,const CpuQ8* const* x,
+                int count,int blocks,float* out) noexcept {
+    if(count==1)dot_q8<1>(p,s,x,1,blocks,out);
+    else if(count==2)dot_q8<2>(p,s,x,2,blocks,out);
+    else if(count==3)dot_q8<3>(p,s,x,3,blocks,out);
+    else if(count==4)dot_q8<4>(p,s,x,4,blocks,out);
+    else dot_q8<8>(p,s,x,count,blocks,out);
+}
+}
+#endif

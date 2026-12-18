@@ -1,9 +1,16 @@
 // engine/src/nemochonk/nc_unit_test.cpp - Mathematical unit tests for all NemoChonk primitives (CPU + CUDA).
 #include "nc_config.hpp"
+#include "nc_engine.hpp"
+#include "nc_live_cache.hpp"
+#include <atomic>
+#include <chrono>
+#include <thread>
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_kernels.cuh"
 #include "nc_tekken.hpp"
+#include "nc_split_policy.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -240,6 +247,177 @@ static bool test_dsa_radix_topk_and_mqa() {
 }
 
 
+// Stable selection packs counts for strict winners and equal-score
+// survivors. Exercise the 8192-key scan boundary and a long tied prefix.
+static bool test_dsa_ordered() {
+    constexpr int rows=4, heads=4, D=128, K=2048, N=16387;
+    std::vector<uint16_t> q(rows*heads*D), w(rows*heads), key(N*D);
+    for(int t=0;t<rows;t++){
+        q[t*heads*D]=f32_to_bf16(1);
+        w[t*heads]=f32_to_bf16(t==2?0.f:1.f);
+    }
+    for(int i=0;i<N;i++)key[i*D]=f32_to_bf16(float(i%13));
+    __nv_bfloat16 *dq=nullptr,*dw=nullptr,*dk=nullptr;
+    float* scores=nullptr;
+    int *live=nullptr,*ids=nullptr;
+    bool ok=cudaMalloc(&dq,2*q.size())==cudaSuccess &&
+            cudaMalloc(&dw,2*w.size())==cudaSuccess &&
+            cudaMalloc(&dk,2*key.size())==cudaSuccess &&
+            cudaMalloc(&scores,4*rows*N)==cudaSuccess &&
+            cudaMalloc(&ids,4*rows*K)==cudaSuccess &&
+            cudaMalloc(&live,4)==cudaSuccess &&
+            cudaMemcpy(dq,q.data(),2*q.size(),cudaMemcpyHostToDevice)==cudaSuccess &&
+            cudaMemcpy(dw,w.data(),2*w.size(),cudaMemcpyHostToDevice)==cudaSuccess &&
+            cudaMemcpy(dk,key.data(),2*key.size(),cudaMemcpyHostToDevice)==cudaSuccess;
+    std::vector<int> result(rows*K);
+    for(int pos:{2046,8190,16383}){
+        if(!ok)break;
+        ok=cudaMemcpy(live,&pos,4,cudaMemcpyHostToDevice)==cudaSuccess &&
+           cudaMemset(ids,0xa5,rows*K*4)==cudaSuccess;
+        if(!ok)break;
+        nc_dsa_indexer_topk(dq,dw,dk,scores,ids,0,rows,heads,D,K,0,live,N,true);
+        ok=cudaGetLastError()==cudaSuccess &&
+           cudaMemcpy(result.data(),ids,4*rows*K,cudaMemcpyDeviceToHost)==cudaSuccess;
+        for(int t=0;t<rows && ok;t++){
+            int n=pos+t+1;
+            std::vector<int> ref,values(n);
+            for(int j=0;j<n;j++)values[j]=t==2?0:j%13;
+            if(n<=K){
+                for(int j=0;j<n;j++)ref.push_back(j);
+                ref.resize(K,-1);
+            }else{
+                auto sorted=values;
+                std::sort(sorted.begin(),sorted.end());
+                int threshold=sorted[n-K];
+                for(int j=0;j<n;j++)if(values[j]>threshold)ref.push_back(j);
+                for(int j=0;j<n && ref.size()<K;j++)if(values[j]==threshold)ref.push_back(j);
+            }
+            ok=ref.size()==K && std::equal(ref.begin(),ref.end(),result.begin()+t*K);
+        }
+    }
+    cudaFree(dq);cudaFree(dw);cudaFree(dk);cudaFree(scores);cudaFree(ids);cudaFree(live);
+    std::printf("[PASS/CHECK] Stable DSA ties and live cutoffs exact=%d\n",int(ok));
+    return ok;
+}
+
+static bool test_q8_block32_linear() {
+    // Small integer products and power-of-two scales make both CPU and GPU sums exact.
+    constexpr int M = 8, N = 64, K = 256;
+    std::mt19937 rng(805);
+    std::vector<int8_t> w(N*K);
+    std::vector<uint16_t> x(M*K);
+    std::vector<__half> sc(N*K/32);
+    for (auto& v : w) v = int(rng()%255)-127;
+    for (auto& v : x) v = f32_to_bf16(float(int(rng()%9)-4));
+    for (size_t b = 0; b < sc.size(); ++b)
+        sc[b] = __float2half((b%7) ? float(1<<(b%4))/128.f : 0.f);
+    std::vector<float> ref(M*N,0.f), got(M*N);
+    for (int m=0; m<M; ++m) for (int r=0; r<N; ++r)
+        for (int j=0; j<K; ++j)
+            ref[m*N+r] += bf16_to_f32(x[m*K+j])*float(w[r*K+j])*__half2float(sc[(r*K+j)/32]);
+    cublasHandle_t h;
+    if (cublasCreate(&h)!=CUBLAS_STATUS_SUCCESS) return false;
+    NcLinearWeight W{};
+    W.K=K;
+    W.N=N;
+    __nv_bfloat16 *a=nullptr, *scratch=nullptr;
+    float *out=nullptr;
+    bool ok = cudaMalloc(&a,x.size()*2)==cudaSuccess &&
+              cudaMalloc(&scratch,N*K*2)==cudaSuccess &&
+              cudaMalloc(&out,M*N*4)==cudaSuccess &&
+              cudaMalloc(&W.q8,w.size())==cudaSuccess &&
+              cudaMalloc(&W.scale,sc.size()*2)==cudaSuccess &&
+              cudaMemcpy(a,x.data(),x.size()*2,cudaMemcpyHostToDevice)==cudaSuccess &&
+              cudaMemcpy(W.q8,w.data(),w.size(),cudaMemcpyHostToDevice)==cudaSuccess &&
+              cudaMemcpy(W.scale,sc.data(),sc.size()*2,cudaMemcpyHostToDevice)==cudaSuccess;
+    for (int rows : {1,2,3,4,M}) {
+        if (!ok) break;
+        nc_linear_f32(h,a,W,out,rows,scratch,0);
+        ok = cudaGetLastError()==cudaSuccess &&
+             cudaMemcpy(got.data(),out,rows*N*4,cudaMemcpyDeviceToHost)==cudaSuccess &&
+             std::equal(ref.begin(),ref.begin()+rows*N,got.begin());
+    }
+    // DP4A must read each 32-value group at the matching scale for every
+    // shape, including all-zero groups and the four-row verify tile tail.
+    if(ok){
+        for(int i=0;i<M*K;i++)
+            x[i]=f32_to_bf16((i/32)%7==0?0.f:i%32?float(int(rng()%255)-127):127.f);
+        std::fill(ref.begin(),ref.end(),0.f);
+        for(int m=0;m<M;m++)for(int r=0;r<N;r++)for(int j=0;j<K;j++)
+            ref[m*N+r]+=bf16_to_f32(x[m*K+j])*float(w[r*K+j])*__half2float(sc[(r*K+j)/32]);
+        W.tp=true;
+        ok=cudaMalloc(&W.act,4*K*9/8)==cudaSuccess &&
+            cudaMemcpy(a,x.data(),x.size()*2,cudaMemcpyHostToDevice)==cudaSuccess;
+        for(int rows=1;ok && rows<=6;rows++){
+            nc_linear_f32(h,a,W,out,rows,scratch,0);
+            ok=cudaGetLastError()==cudaSuccess &&
+                cudaMemcpy(got.data(),out,rows*N*4,cudaMemcpyDeviceToHost)==cudaSuccess &&
+                std::equal(ref.begin(),ref.begin()+rows*N,got.begin());
+        }
+        std::printf("[PASS/CHECK] DP4A symmetric activation, zero group, M=1..6 exact=%d\n",int(ok));
+        // Inspect the complete byte/scale buffer, including zero groups.
+        // The producer must pack the rounded value seen by standalone GEMV.
+        __nv_bfloat16 *y=nullptr;
+        float *streams=nullptr;
+        ok=ok && cudaMalloc(&y,4*K*2)==cudaSuccess &&
+           cudaMalloc(&streams,(4+12*K)*4)==cudaSuccess;
+        if(ok){
+            std::vector<float> residual(4+12*K);
+            for(int i=4;i<4+12*K;i++)residual[i]=bf16_to_f32(x[(i-4)%(M*K)]);
+            ok=cudaMemcpy(streams,residual.data(),residual.size()*4,cudaMemcpyHostToDevice)==cudaSuccess;
+        }
+        for(int rows=1;ok&&rows<=4;rows++){
+            std::vector<int8_t> fused(rows*K*9/8),plain(fused.size());
+            auto compare=[&](){
+                if(cudaGetLastError()!=cudaSuccess ||
+                   cudaMemcpy(fused.data(),W.act,fused.size(),cudaMemcpyDeviceToHost)!=cudaSuccess)
+                    return false;
+                nc_linear_f32(h,y,W,out,rows,scratch,0);
+                return cudaGetLastError()==cudaSuccess &&
+                    cudaMemcpy(plain.data(),W.act,plain.size(),cudaMemcpyDeviceToHost)==cudaSuccess &&
+                    fused==plain;
+            };
+            nc_wide_read_rmsnorm(streams+4,streams,a,y,rows,K,3,1e-5f,0,W.act);
+            ok=ok&&compare();
+            nc_rmsnorm_bf16(a,a+K,y,rows,K,1e-5f,0,W.act);
+            ok=ok&&compare();
+            nc_rmsnorm_f32_to_bf16(streams+4,a+K,y,rows,K,1e-5f,0,W.act);
+            ok=ok&&compare();
+            nc_gdp_o_norm_gated(a,a+K,a+2*K,y,rows,4,64,1e-5f,0,W.act);
+            ok=ok&&compare();
+        }
+        cudaFree(streams);cudaFree(y);
+        std::printf("[PASS/CHECK] Producer Q8 bytes and scales M=1..4 exact=%d\n",int(ok));
+        // Independently encode Q6_B32 low nibbles and high pairs with
+        // offset 32. Test DP4A, a split verify tail and BF16 expansion.
+        std::vector<uint8_t> payload(N*K*3/4);
+        for(int j=0;j<N*K;j++){
+            w[j]=int(rng()%63)-31;
+            unsigned u=w[j]+32;
+            payload[(j/8)*4+j%4]|=(u&15)<<((j/4%2)*4);
+            payload[N*K/2+(j/16)*4+j%4]|=(u>>4)<<((j/4%4)*2);
+        }
+        W.bits=6;
+        ok=ok && cudaMemcpy(W.q8,payload.data(),payload.size(),cudaMemcpyHostToDevice)==cudaSuccess;
+        std::fill(ref.begin(),ref.end(),0.f);
+        for(int m=0;m<M;m++)for(int r=0;r<N;r++)for(int j=0;j<K;j++)
+            ref[m*N+r]+=bf16_to_f32(x[m*K+j])*float(w[r*K+j])*__half2float(sc[(r*K+j)/32]);
+        for(int rows:{1,2,3,4,5,6,8}){
+            if(!ok)break;
+            nc_linear_f32(h,a,W,out,rows,scratch,0);
+            ok=cudaGetLastError()==cudaSuccess &&
+               cudaMemcpy(got.data(),out,rows*N*4,cudaMemcpyDeviceToHost)==cudaSuccess &&
+               std::equal(ref.begin(),ref.begin()+rows*N,got.begin());
+        }
+        std::printf("[PASS/CHECK] Q6_B32 DP4A and expansion M=1..6,8 exact=%d\n",int(ok));
+        cudaFree(W.act);
+    }
+    cudaFree(a); cudaFree(scratch); cudaFree(out); cudaFree(W.q8); cudaFree(W.scale);
+    cublasDestroy(h);
+    std::printf("[PASS/CHECK] Q8 block-32 M=1,2,3,4,8 exact=%d\n", int(ok));
+    return ok;
+}
+
 static bool test_fp8_block32_linear() {
     // Test native FP8-E4M3FN block-32 UE8M0 CUDA GEMV (M=1) and GEMM (M=8) against exact CPU reference!
     const int M = 8, N = 128, K = 256;
@@ -347,6 +525,50 @@ static bool test_grouped_cpu_mxfp4() {
     for (int i = 0; i < T * L; ++i) { max_d = std::max(max_d, (double)std::abs(out_single[i] - out_grp[i])); nrm += out_single[i]*out_single[i]; }
     double rel = max_d / (std::sqrt(nrm) + 1e-12);
     std::printf("[PASS/CHECK] Grouped 5-tok AVX2 MXFP4 vs single-tok: rel=%.2e max_abs=%.6f\n", rel, max_d);
+    if(nc_cpu_has_avx2()){
+        CpuMxfp4Pool q(4,true,true);
+        std::vector<float> row(T*L),bat(T*L);
+        q.run_tasks(tasks.data(),T,row.data(),T,L,I,16.f);
+        double diff=0;
+        for(int m=1;m<=T;m++){
+            grp.count=m;
+            std::fill(bat.begin(),bat.end(),0.f);
+            q.run_groups(&grp,1,lat.data(),bat.data(),m,L,I,16.f);
+            if(!std::equal(bat.begin(),bat.begin()+m*L,row.begin()))return false;
+        }
+        for(int i=0;i<T*L;i++)diff+=std::pow(double(row[i])-out_single[i],2);
+        double err=std::sqrt(diff/(nrm+1e-30));
+        std::printf("[PASS/CHECK] CPU Q8 grouped M=1..5 exact, FP32 relative L2 %.6f\n",err);
+        if(!(err<0.04))return false;
+        // A 4-row verifier can route rows 0,2,3 to A and 1,3 to B.
+        // B has different weights. Preserve expert order on the shared row.
+        auto w2b=w2p;
+        for(auto& b:w2b)b^=0x88;
+        CpuExpertGroup grouped[2]={grp,grp};
+        grouped[0].count=3;
+        grouped[1].count=2;
+        grouped[1].w2_packed=w2b.data();
+        int tokens[2][3]={{0,2,3},{1,3,0}};
+        CpuExpertTask hits[5];
+        int next=0;
+        for(int e=0;e<2;e++){
+            auto& g=grouped[e];
+            for(int j=0;j<g.count;j++){
+                int t=tokens[e][j];
+                g.token_idx[j]=t;
+                g.weight[j]=0.125f*(1+t+e);
+                hits[next++]={g.w1_packed,g.w1_scale,g.w2_packed,g.w2_scale,
+                              lat.data()+t*L,g.weight[j],t};
+            }
+        }
+        std::fill(row.begin(),row.end(),0.f);
+        std::fill(bat.begin(),bat.end(),0.f);
+        q.run_tasks(hits,5,row.data(),4,L,I,16.f);
+        q.run_groups(grouped,2,lat.data(),bat.data(),4,L,I,16.f);
+        if(row!=bat)return false;
+        std::printf("[PASS/CHECK] Split Q8 dedup 5 hits to 2 groups, sparse rows and shared token exact\n");
+
+    }
     return rel < 1e-5;
 }
 
@@ -669,14 +891,274 @@ static bool test_peer_direct_signal_mxfp4() {
     return cos_sim > 0.99999 && final_flag == 1u;
 }
 
-int main() {
+// Full-width GDP output and dense FFN dimensions, no TP tail dispatch.
+static bool test_split_q6() {
+    constexpr int M=5, N=32;
+    cublasHandle_t h;
+    if(cublasCreate(&h)!=CUBLAS_STATUS_SUCCESS)return false;
+    bool ok=true;
+    for(int K:{1536,3072,4096,12288}){
+        std::vector<uint8_t> payload(size_t(N)*K*3/4);
+        std::vector<__half> scales(size_t(N)*K/32,__float2half(1.f/128));
+        std::vector<uint16_t> x(M*K);
+        std::vector<float> ref(M*N),got(M*N);
+        for(int i=0;i<M*K;i++)x[i]=f32_to_bf16(i%32 ? float(i%13-6) : 127.f);
+        for(int i=0;i<N*K;i++){
+            int q=i%63-31;
+            unsigned u=q+32;
+            payload[(i/8)*4+i%4]|=(u&15)<<((i/4%2)*4);
+            payload[N*K/2+(i/16)*4+i%4]|=(u>>4)<<((i/4%4)*2);
+            for(int m=0;m<M;m++)ref[m*N+i/K]+=bf16_to_f32(x[m*K+i%K])*q/128.f;
+        }
+        NcLinearWeight w{};
+        w.K=K; w.N=N; w.bits=6; w.tp=false;
+        __nv_bfloat16 *in=nullptr,*scratch=nullptr;
+        float* out=nullptr;
+        ok=ok && cudaMalloc(&w.q8,payload.size())==cudaSuccess &&
+            cudaMalloc(&w.act,4*K*9/8)==cudaSuccess &&
+            cudaMalloc(&w.scale,scales.size()*2)==cudaSuccess &&
+            cudaMalloc(&in,x.size()*2)==cudaSuccess &&
+            cudaMalloc(&out,M*N*4)==cudaSuccess &&
+            cudaMalloc(&scratch,N*K*2)==cudaSuccess &&
+            cudaMemcpy(w.q8,payload.data(),payload.size(),cudaMemcpyHostToDevice)==cudaSuccess &&
+            cudaMemcpy(w.scale,scales.data(),scales.size()*2,cudaMemcpyHostToDevice)==cudaSuccess &&
+            cudaMemcpy(in,x.data(),x.size()*2,cudaMemcpyHostToDevice)==cudaSuccess;
+        for(int m=1;ok && m<=M;m++){
+            nc_linear_f32(h,in,w,out,m,scratch,0);
+            ok=cudaGetLastError()==cudaSuccess &&
+               cudaMemcpy(got.data(),out,m*N*4,cudaMemcpyDeviceToHost)==cudaSuccess &&
+               std::equal(ref.begin(),ref.begin()+m*N,got.begin());
+        }
+        cudaFree(in);cudaFree(out);cudaFree(scratch);
+        cudaFree(w.act);cudaFree(w.q8);cudaFree(w.scale);
+        std::printf("[PASS/CHECK] Split Q6 K=%d M=1..5 exact=%d\n",K,int(ok));
+    }
+    cublasDestroy(h);
+    return ok;
+}
+
+static bool test_split_policy() {
+    SplitArena a;
+    if(SplitArena::extra(91,10,3,100)!=3 || SplitArena::extra(91,10,3,511)!=1 ||
+       SplitArena::extra(91,10,0,100)!=0)return false;
+    // Only the transition into small windows should request a refill.
+    for(int i=0;i<2;i++){
+        if(a.enter(1024) || a.decoding || a.enter(5) || !a.enter(4) ||
+           !a.decoding || a.enter(1) || !a.decoding)return false;
+    }
+    float p[]={.8f,.5f,.3f};
+    for(int k=0;k<4;k++){
+        float floor[]={.9f,.65f,.5f,0.f};
+        int n=0;
+        for(float x:p){if(!draft_allowed(x,floor[k]))break;++n;}
+        if(n!=k)return false;
+    }
+    std::printf("[PASS/CHECK] split arena two cycles, adaptive K=0..3 and threshold equality\n");
+    return true;
+}
+
+// Optional checkpoint test on one 24 GiB card. Staging guarantees the same
+// prefill arithmetic when four slots move between the fixed and borrowed sets.
+// Each cycle appends to the existing state rather than resetting the engine.
+static bool test_split_refill(const char* model, const char* profile) {
+    NcEngineOpts o;
+    o.model_dir=model; o.expert_profile=profile;
+    o.max_ctx=8704; o.max_chunk=256; o.stage_min=64;
+    o.placement="split"; o.dense_quant="q6all"; o.split_fast=true;
+    o.stable=true; o.cpu_q8=true; o.cpu_threads=24; o.route_packet=true;
+    o.split_early_cpu=true;
+    o.load_mtp=true; o.draft_slots=183; o.tp_mx_q8=0;
+    std::string err;
+    std::vector<float> reference;
+    std::vector<int> ids;
+    for(int dynamic=0;dynamic<2;dynamic++){
+        NcEngine eng;
+        o.reclaim_prefill=dynamic; o.fixed_slots=dynamic?183:187;
+        if(!eng.load(o,err)){std::fprintf(stderr,"%s\n",err.c_str());return false;}
+        std::vector<float> logits;
+        std::vector<int> pred;
+        for(int cycle=0;cycle<2;cycle++){
+            std::vector<int> p(97);
+            for(int i=0;i<int(p.size());i++)p[i]=1000+cycle*311+i;
+            int id;
+            std::vector<float> v;
+            if(!eng.forward_tokens(p.data(),int(p.size()),true,&v,&id,err))return false;
+            logits.insert(logits.end(),v.begin(),v.end());
+            eng.reset_stats();
+            for(int k=1;k<=3;k++){
+                if(!eng.set_mtp_floor(k==2?1.f:0.f))return false;
+                if(!eng.score_mtp(id,k,v,id,err))return false;
+                pred.push_back(id);
+                logits.insert(logits.end(),v.begin(),v.end());
+            }
+            if(eng.stats().reload_bytes!=uint64_t(dynamic)*28*4*3342336)return false;
+            if(eng.cur_pos()!=100*(cycle+1))return false;
+        }
+        if(!dynamic){
+            reference=std::move(logits);ids=std::move(pred);
+        }else if(logits.size()!=8*262144 || reference.size()!=logits.size() || pred!=ids ||
+                 std::memcmp(logits.data(),reference.data(),logits.size()*sizeof(float)))return false;
+    }
+    std::printf("[PASS/CHECK] static vs borrowed WY+slab, 2 cached cycles, 2097152 bit-identical logits\n");
+    return true;
+}
+
+// Same staged prompt and storage for both producers. Fixed D2D ranking
+// must give identical answers. Async publication is timing dependent, so
+// check its invariants and actual progress separately across two handoffs.
+static bool test_split_live(const char* model,const char* profile) {
+    NcEngineOpts o;
+    o.model_dir=model; o.expert_profile=profile;
+    o.max_ctx=8704; o.max_chunk=256; o.stage_min=128; o.stage_batch=4;
+    o.placement="split"; o.dense_quant="q6all"; o.split_fast=true;
+    o.stable=true; o.cpu_q8=true; o.cpu_threads=24; o.tp_mx_q8=0;
+    o.load_mtp=true; o.mtp_floor=.65f; o.fixed_slots=203;
+    o.vram_reserve_gib=.50; o.cache_warm=64;
+    struct Hints { int calls=0; bool valid=true; } hints;
+    std::vector<float> reference;
+    for(int mode=0;mode<3;mode++){
+        o.route_packet=o.split_early_cpu=mode!=0;
+        o.cache_budget=mode==2?4:0;
+        if(mode==1){
+            o.hint_context=&hints;
+            o.hint_sink=[](void* ptr,const NcExpertHint& h){
+                auto& check=*static_cast<Hints*>(ptr);
+                ++check.calls;
+                check.valid &= h.target>=1 && h.target<28 && h.ahead==1 && h.row>=0 && h.row<4;
+                for(int i=0;i<10;++i)
+                    check.valid &= h.ids[i]>=0 && h.ids[i]<512 && std::isfinite(h.confidence[i]);
+            };
+        }else o.hint_sink=nullptr;
+        NcEngine eng;
+        std::string err;
+        if(!eng.load(o,err)){std::fprintf(stderr,"%s\n",err.c_str());return false;}
+        std::vector<float> values;
+        for(int turn=0;turn<2;++turn){
+            std::vector<int> p(259);
+            for(int i=0;i<int(p.size());++i)p[i]=1300+turn*500+i%49;
+            int id;
+            if(!eng.forward_tokens(p.data(),int(p.size()),false,nullptr,&id,err))return false;
+            for(int k=0;k<16;++k){
+                std::vector<float> v;
+                if(!eng.score_mtp(id,1+k%3,v,id,err) || v.size()!=262144 ||
+                   !std::all_of(v.begin(),v.end(),[](float x){return std::isfinite(x);}))return false;
+                values.insert(values.end(),v.begin(),v.end());
+            }
+            if(eng.cur_pos()!=(turn+1)*275)return false;
+        }
+        const auto& s=eng.stats();
+        if(!s.cache_d2d || s.cache_commits>s.cache_submits || s.cache_submits>32*4 ||
+           (mode==2)!=bool(s.cache_commits) || s.total_expert_lookups<s.vram_expert_hits)return false;
+        if(!mode)reference=std::move(values);
+        if(mode==1 && (values.size()!=reference.size() ||
+           std::memcmp(reference.data(),values.data(),values.size()*sizeof(float))))return false;
+        std::printf("[PASS/CHECK] live packet mode=%d D2D=%llu submitted=%llu published=%llu\n",
+            mode,(unsigned long long)s.cache_d2d,(unsigned long long)s.cache_submits,
+            (unsigned long long)s.cache_commits);
+    }
+    return hints.valid && hints.calls>0;
+}
+
+static bool test_live_cache() {
+    NcEngineOpts opts;
+    opts.stage_min=512; opts.stage_warm=8; opts.cache_warm=64;
+    opts.cache_budget=4; opts.freeze_cache=true;
+    opts.resolve_freeze();
+    bool ok=opts.stage_min==512 && !opts.stage_warm && !opts.cache_warm &&
+            !opts.cache_budget && !opts.promote_thresh;
+    // The reclaimed arena has a second map, never expose it to mutable
+    // admission. Rejection must happen before opening a model.
+    for(int warm : {0,64}){
+        NcEngineOpts bad;
+        bad.placement="split"; bad.split_fast=true; bad.reclaim_prefill=true;
+        bad.cache_warm=warm; bad.stage_min=64; bad.cache_budget=warm?0:4;
+        NcEngine engine;
+        std::string why;
+        ok &= !engine.load(bad,why) && why.find("reclaim needs")!=std::string::npos;
+    }
+    live::Round round;
+    for (int limit : {0,1,4,28}) for (int step=0;step<40;step++) {
+        round.begin(limit);
+        int issued=0;
+        for (int i=0;i<32;i++) if(round.eligible()){ --round.left; ++issued; }
+        ok &= issued==limit;
+    }
+    live::Policy p;
+    std::vector<int> slots{0,1,-1},map(512,-1);
+    map[0]=0; map[1]=1; p.spare=2;
+    const int chunk[]={0,0,0,2,2,3};
+    p.observe(chunk,6,6,true);
+    p.observe(chunk,6,6,true);
+    std::vector<int> cold{3,2}, victims=slots;
+    p.rank(cold,victims);
+    ok &= p.prompt[2]==4 && cold[0]==2 && victims.size()==2 && victims[0]==1;
+
+    // Use full expert payloads, distinct byte patterns and a real delayed
+    // nonblocking stream. Polling a busy event must leave both maps intact.
+    constexpr size_t bytes=3342336;
+    uint8_t *pool=nullptr,*slab=nullptr,*host=nullptr;
+    cudaStream_t stream=nullptr,copy=nullptr;
+    cudaEvent_t ready=nullptr;
+    live::check(cudaMalloc(&pool,3*bytes));
+    live::check(cudaMalloc(&slab,bytes));
+    live::check(cudaMallocHost(&host,bytes));
+    live::check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+    live::check(cudaStreamCreateWithFlags(&copy,cudaStreamNonBlocking));
+    live::check(cudaEventCreateWithFlags(&ready,cudaEventDisableTiming));
+    live::check(cudaMemsetAsync(slab,0x32,bytes,stream));
+    live::warm(pool+bytes,slab,bytes,stream,1,2,map,slots);
+    live::check(cudaMemsetAsync(slab,0x91,bytes,stream));
+    live::check(cudaMemcpyAsync(host,pool+bytes,bytes,cudaMemcpyDeviceToHost,stream));
+    live::check(cudaStreamSynchronize(stream));
+    ok &= map[1]<0 && map[2]==1 && slots[1]==2 &&
+          std::all_of(host,host+bytes,[](uint8_t x){return x==0x32;});
+    const int ids[]={2,3};
+    p.observe(ids,2,1,false);
+    ok &= p.choose(ids+1,1)<0 && p.choose(nullptr,0)<0;
+    p.observe(ids,2,1,false);
+    ok &= p.choose(ids+1,1)==3 && p.victim(slots,3)==0;
+    std::memset(host,0x67,bytes);
+    std::atomic<bool> go{false};
+    live::check(cudaLaunchHostFunc(copy,[](void* ptr) {
+        auto* flag=static_cast<std::atomic<bool>*>(ptr);
+        auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+        while(!flag->load() && std::chrono::steady_clock::now()<deadline)
+            std::this_thread::yield();
+    },&go));
+    p.submit(3,pool+2*bytes,host,bytes,copy,ready);
+    bool early=p.poll(ready,map,slots);
+    go.store(true);
+    ok &= !early && p.pending==3 && map[3]<0 && map[0]==0 && slots[2]<0;
+    live::check(cudaEventSynchronize(ready));
+    ok &= p.poll(ready,map,slots) && map[0]<0 && map[3]==2 && slots[2]==3 && p.spare==0;
+    live::check(cudaMemcpy(host,pool+2*bytes,bytes,cudaMemcpyDeviceToHost));
+    ok &= std::all_of(host,host+bytes,[](uint8_t x){return x==0x67;});
+    p.rows=127;
+    p.observe(ids,1,1,false);
+    ok &= p.heat[3]==1 && p.heat[2]==2;
+    cudaStreamDestroy(copy); cudaStreamDestroy(stream); cudaEventDestroy(ready);
+    cudaFree(pool); cudaFree(slab); cudaFreeHost(host);
+    std::printf("[PASS/CHECK] Live freeze, budget, eviction, D2D slab, delayed H2D, decay exact=%d\n",int(ok));
+    return ok;
+}
+
+int main(int argc,char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if(argc==4 && !std::strcmp(argv[1],"--split-live"))
+        return test_split_live(argv[2],argv[3]) ? 0 : 1;
+    if(argc==4 && !std::strcmp(argv[1],"--split-refill"))
+        return test_split_refill(argv[2],argv[3]) ? 0 : 1;
     bool ok = true;
+    ok &= test_live_cache();
     ok &= test_mxfp4_cpu_gpu_parity();
     ok &= test_grouped_gpu_vs_cpu_mxfp4();
     ok &= test_gdp_recurrence_parity();
     ok &= test_dsa_radix_topk_and_mqa();
+    ok &= test_dsa_ordered();
     ok &= test_fp8_block32_linear();
+    ok &= test_q8_block32_linear();
+    ok &= test_split_q6();
+    ok &= test_split_policy();
     ok &= test_grouped_cpu_mxfp4();
     ok &= test_sk_gpu_vs_cpu_parity();
     ok &= test_parallel_moe_router();
