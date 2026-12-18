@@ -362,7 +362,7 @@ public:
         cfg.num_gdp_layers = cfg.num_dsa_layers = cfg.num_moe_layers = cfg.num_dense_layers = 0;
         for (int b = 0; b < 256; ++b) {
             std::string bp = "blk." + std::to_string(b) + ".";
-            if (tensors.find(bp + "attn_norm.weight") == tensors.end()) break;
+            if (tensors.find(bp + "attn_norm.weight") == tensors.end() || tensors.find(bp + "hc_attn_read.weight") == tensors.end()) break;
             BlockSpec spec;
             spec.block_idx = b;
             if (tensors.find(bp + "ssm_a.weight") != tensors.end()) {
@@ -384,7 +384,7 @@ public:
             }
             cfg.blocks.push_back(spec);
         }
-        cfg.has_mtp = (tensors.find("mtp.blk.0.attn_norm.weight") != tensors.end());
+        cfg.has_mtp = (tensors.find("mtp.blk.0.attn_norm.weight") != tensors.end() || tensors.find("blk.40.nextn.eh_proj.weight") != tensors.end());
         return !cfg.blocks.empty();
     }
 
