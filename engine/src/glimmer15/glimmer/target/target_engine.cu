@@ -39,7 +39,10 @@ Engine::Engine(Config cfg,Workspace buffers,Linear &l):c(cfg),w(buffers),linear(
 // SUM and the residual update are complete on every rank. Replace the
 // following RMSNorm and its quantized input locally, before copying taps.
 __global__ void project_row(B* res,const float* direction,float scale,
+                            const float* scale_dev,
                             const B* gain,B* out,Quant z,bool final) {
+    float sc=scale_dev?*scale_dev:scale;
+    if(sc==0.f) return;
     constexpr int n=hidden/512;
     B x[n];
     float v[n],dot=0;
@@ -52,7 +55,7 @@ __global__ void project_row(B* res,const float* direction,float scale,
         v[j]=direction[k];
         dot=fmaf(float(x[j]),v[j],dot);
     }
-    float factor=scale*reduce<false>(dot);
+    float factor=sc*reduce<false>(dot);
     float sum=0;
     #pragma unroll
     for(int j=0;j<n;j++){
@@ -124,9 +127,9 @@ void Engine::shadow(int m,cudaStream_t s) {
         const float* dir=(c.directions && i>=c.first && i<=c.last) ? c.directions+(i-1)*hidden : nullptr;
         auto q=c.no_quant?none:w.z;
         if(linear.sum_norm(Op::down,m,w,a.post_ffn,gain,q,last,s)) {
-            if(dir) project_row<<<m,512,0,s>>>(w.res,dir,c.scale,gain,w.x,q,last);
+            if(dir) project_row<<<m,512,0,s>>>(w.res,dir,c.scale,c.scale_dev,gain,w.x,q,last);
         } else {
-            norm(m,w.res,w.branch,a.post_ffn,gain,w.x,q,last,s,dir,c.scale);
+            norm(m,w.res,w.branch,a.post_ffn,gain,w.x,q,last,s,dir,c.scale,c.scale_dev);
         }
         if(i%12==1) {
             auto e=cudaMemcpyAsync(w.taps+(i/12)*(m>16?m:16)*hidden,w.res,m*hidden*sizeof(B),

@@ -266,7 +266,7 @@ struct Rank: t::Linear {
     d::Cache *cache=nullptr;
     d::RoundOutput *out=nullptr,*host=nullptr;
     B *concat;
-    float *sum,*tmp,*logits,*ffn_peaks=nullptr;
+    float *sum,*tmp,*logits,*ffn_peaks=nullptr,*scale_dev=nullptr;
     l::A8 ffn_a8{};
     d::Candidate *hits;
     int *prompt,*halves;
@@ -330,6 +330,8 @@ struct Rank: t::Linear {
         if(dp==2)draft_group=n==2?full:mesh.pairs[id/2][id%2];
         if(!control.directions.empty()){
             cfg.directions=mem.alloc<float>(control.directions.size(),control.directions.data());
+            scale_dev=mem.alloc<float>(1,&control.scale);
+            cfg.scale_dev=scale_dev;
             cfg.first=control.first;
             cfg.last=control.last;
             cfg.scale=control.scale;
@@ -734,6 +736,7 @@ struct Case {
     vector<int> ids;
     int width=0,pp_tile=0;
     string pp_method;
+    std::optional<float> cvec_scale;
     void load(){
         require(tokens>=2&&tokens<=16384,"invalid output limit");
         require(topology=="1"||topology=="2"||topology=="4"||topology=="hybrid","invalid topology");
@@ -831,12 +834,18 @@ struct Session {
     }
     vector<int> previous;
     vector<uint16_t> previous_image;
+    std::optional<float> previous_cvec_scale;
     void run(const Case& test,Options* options=nullptr){
         bool resident=options!=nullptr;
         bool sampling=resident&&options->temperature>0;
         const char* audit=resident?getenv("GLIMMER_STDIO_LOGITS"):nullptr;
+        std::optional<float> effective_cvec;
+        if(!control.directions.empty()){
+            if(resident&&options->cvec_scale.has_value())effective_cvec=*options->cvec_scale;
+            else effective_cvec=test.cvec_scale.value_or(control.scale);
+        }
         int cached=0;
-        if(resident&&options->reuse){
+        if(resident&&options->reuse&&previous_cvec_scale==effective_cvec){
             int limit=std::min(previous.size(),test.ids.size()-1);
             while(cached<limit&&previous[cached]==test.ids[cached]){
                 int token=test.ids[cached];
@@ -878,6 +887,10 @@ struct Session {
         each([&](Rank& r){
             r.collect_logits=sampling||audit;
             r.reset(input,test.tokens,test.precision,test.wire,cached);
+            if(r.scale_dev){
+                float sc=effective_cvec.value_or(control.scale);
+                CU(cudaMemcpyAsync(r.scale_dev,&sc,sizeof(float),cudaMemcpyHostToDevice,r.stream));
+            }
             r.image_mem.reset();
             r.image=nullptr;
             if(resident&&options->image_rows){
@@ -957,6 +970,7 @@ struct Session {
             snapshot(p);
             previous=test.ids;
             previous_image=std::move(options->image);
+            previous_cvec_scale=effective_cvec;
         }
         int first=ranks[0]->anchor();
         each([&](Rank& r){require(r.anchor()==first,"TP anchor disagreement");});
@@ -1132,7 +1146,7 @@ int main(int argc,char** argv){
                              devices==1?"fp32":"bf16","stdio",0};
                 Options options;
                 if(!parse_request(line,capacity,V,request.ids,request.tokens,&options)){
-                    cout<<"{\"error\":\"invalid ids, output budget, capacity or sampling options\"}"<<std::endl;
+                    cout<<"{\"error\":\"invalid ids, output budget, capacity, cvec_scale or sampling options\"}"<<std::endl;
                     continue;
                 }
                 if(options.image_rows){

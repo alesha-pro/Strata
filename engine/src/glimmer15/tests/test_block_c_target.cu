@@ -492,6 +492,34 @@ void fused_cvec_test() {
         }
         require(max_res<=0.03125f && max_out<=0.03125f && max_qa<=1,"fused cvec tolerance");
         require(fabsf(float(got_sc[0])-float(exp_scale[0]))<=0.01f,"fused cvec scale");
+
+        // Live device-pointer toggle inside a single captured CUDA Graph:
+        // scale_dev=0.0f must be bit-exact with stock (no cvec); scale_dev=scale must be bit-exact with fused cvec.
+        auto res_g=b.alloc<B>(m*hidden),out_g=b.alloc<B>(m*hidden);
+        Quant z_g{b.alloc<signed char>(m*hidden),b.alloc<half>(m),b.alloc<int>(m*26),b.alloc<float>(m)};
+        float *scale_dev=b.alloc<float>(1);
+        cudaStream_t gs;
+        ck(cudaStreamCreate(&gs));
+        glimmer::Graph graph;
+        ck(graph.capture(gs,[&](cudaStream_t st){
+            norm(m,res_g,br,post,pre,out_g,z_g,fin,st,dir,0.f,scale_dev);
+            return cudaGetLastError();
+        }));
+        auto stock_res=readback(res_ref,m*hidden),stock_out=readback(out_ref,m*hidden);
+        auto stock_a=readback(z_ref.a,m*hidden);
+        auto fused_sum=readback(z_fused.sum,m*26),stock_sum=readback(z_ref.sum,m*26);
+        for(float live_sc:{0.f,scale,0.f}){
+            ck(cudaMemcpyAsync(res_g,res_h.data(),m*hidden*sizeof(B),cudaMemcpyHostToDevice,gs));
+            ck(cudaMemcpyAsync(scale_dev,&live_sc,sizeof(float),cudaMemcpyHostToDevice,gs));
+            ck(graph.replay(gs));
+            ck(cudaStreamSynchronize(gs));
+            bool on=(live_sc!=0.f);
+            exact(on?"live graph ON res":"live graph OFF res",readback(res_g,m*hidden),on?got_res:stock_res,hidden);
+            exact(on?"live graph ON out":"live graph OFF out",readback(out_g,m*hidden),on?got_out:stock_out,hidden);
+            exact(on?"live graph ON a8":"live graph OFF a8",readback(z_g.a,m*hidden),on?got_a:stock_a,hidden);
+            exact(on?"live graph ON sum":"live graph OFF sum",readback(z_g.sum,m*26),on?fused_sum:stock_sum,26);
+        }
+        ck(cudaStreamDestroy(gs));
     }
     cout<<"GPU fused cvec norm PASS"<<endl;
 }

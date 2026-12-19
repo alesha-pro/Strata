@@ -1,25 +1,45 @@
 #include "runner/request.hpp"
 #include "runner/control.hpp"
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 
 int main() try {
     std::vector<int> ids;
     int tokens=0;
-    auto parse=[&](const char* s){return glimmer::parse_request(s,32,202048,ids,tokens);};
+    glimmer::Options options;
+    auto parse=[&](const char* s){
+        return glimmer::parse_request(s,32,202048,ids,tokens,&options);
+    };
     if(!parse(R"({"ids":[0,202047],"max_tokens":14})") ||
-       tokens!=14 || ids!=std::vector<int>{0,202047})
+       tokens!=14 || ids!=std::vector<int>{0,202047} || options.cvec_scale.has_value())
         throw std::runtime_error("valid request");
+    if(!parse(R"({"ids":[0,1],"max_tokens":4,"cvec_scale":0})") ||
+       !options.cvec_scale.has_value() || *options.cvec_scale!=0.f)
+        throw std::runtime_error("valid cvec_scale=0");
+    if(!parse(R"({"ids":[0,1],"max_tokens":4,"cvec_scale":0.75})") ||
+       !options.cvec_scale.has_value() || *options.cvec_scale!=0.75f)
+        throw std::runtime_error("valid cvec_scale=0.75");
+    if(!parse(R"({"ids":[0,1],"max_tokens":4,"cvec_scale":false})") ||
+       !options.cvec_scale.has_value() || *options.cvec_scale!=0.f)
+        throw std::runtime_error("valid cvec_scale=false");
+    if(!parse(R"({"ids":[0,1],"max_tokens":4,"cvec_scale":true})") ||
+       options.cvec_scale.has_value())
+        throw std::runtime_error("valid cvec_scale=true");
+    if(!parse(R"({"ids":[0,1],"max_tokens":4,"stream":true,"reuse":true,"cvec_scale":0.5})") ||
+       !options.stream || !options.reuse || !options.cvec_scale.has_value() || *options.cvec_scale!=0.5f)
+        throw std::runtime_error("cvec_scale combined with stream/reuse");
     for(auto s:{"", "[]", "null", R"({"ids":[0]})",
                 R"({"ids":[0,1],"max_tokens":15})", R"({"ids":[],"max_tokens":1})",
                 R"({"ids":[202048],"max_tokens":1})", R"({"ids":[-1],"max_tokens":1})",
                 R"({"ids":[0],"max_tokens":0})", R"({"ids":[0],"max_tokens":1.25})",
-                R"({"ids":[0],"max_tokens":18446744073709551615})"})
+                R"({"ids":[0],"max_tokens":18446744073709551615})",
+                R"({"ids":[0],"max_tokens":1,"cvec_scale":"on"})",
+                R"({"ids":[0],"max_tokens":1,"unknown":1})"})
         if(parse(s)) throw std::runtime_error("invalid request accepted");
-    if(!parse(R"({"ids":[0],"max_tokens":1})") || tokens!=1 || ids.size()!=1)
+    if(!parse(R"({"ids":[0],"max_tokens":1})") || tokens!=1 || ids.size()!=1 || options.cvec_scale.has_value())
         throw std::runtime_error("state after invalid input");
 
-    glimmer::Options options;
     if(!glimmer::parse_request(R"({"ids":[3,200092,200092],"image_rows":2,"max_tokens":1})",
                                32,202048,ids,tokens,&options) || ids!=std::vector<int>{3,-1,-2})
         throw std::runtime_error("image row indexing");

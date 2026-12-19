@@ -10,6 +10,7 @@ struct Config {
     Gains layers[52];
     const B *final;
     const float* directions=nullptr;
+    const float* scale_dev=nullptr;
     float scale=1;
     int first=1,last=51;
     bool no_row_quant=false,no_quant=false,fused=false,wide_a8=false,swiglu_a8=false;
