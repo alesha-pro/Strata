@@ -18,11 +18,11 @@ struct SlotRank {
         swap(pre,r.pre); swap(early,r.early); swap(tail,r.tail); swap(decode,r.decode);
     }
 
-    void allocate(Rank& r) {
+    void allocate(Rank& r,int kv_limit) {
         cfg=r.cfg;
         w=r.w;
         for(int j=0;j<52;++j){
-            size_t bytes=j%4==3?size_t(r.allocation)*80:t::ring*256;
+            size_t bytes=j%4==3?size_t(kv_limit)*80:t::ring*256;
             w.keys[j]=r.mem.alloc<char>(bytes);
             w.values[j]=r.mem.alloc<char>(bytes);
         }
@@ -84,6 +84,7 @@ struct ActiveSlot {
         int fresh=length-reused;
         batch=session.ranks[0]->batch;
         while(batch>128&&fresh<batch)batch/=2;
+        if(session.ranks[0]->allocation>262144 && length+limit+16>524288 && batch==128)batch=64;
         chunks=std::max(0,fresh-33)/batch;
         last=fresh-chunks*batch;
         tail=(last-1)/16;
@@ -155,7 +156,7 @@ struct ActiveSlot {
 // Each lane retains its own draft history and causal address space. The
 // verifier consumes one packed matrix of 16 rows per participating lane.
 struct VerifyBatch {
-    std::unique_ptr<Graph> graphs[2][16];
+    std::unique_ptr<Graph> graphs[2][64];
     d::RoundOutput* outputs[2]{};
     unsigned long long rounds[5]{};
     void init(Session& s){
@@ -166,18 +167,24 @@ struct VerifyBatch {
     }
     void invalidate(Session& s,int id){
         s.each([&](Rank& r){
-            for(int mask=0;mask<16;mask++)if(mask&(1<<id))graphs[r.id][mask].reset();
+            for(int mask=0;mask<64;mask++)if(mask&(1<<id))graphs[r.id][mask].reset();
         });
     }
     void run(Session& s,ActiveSlot* slots,int mask,int first){
-        int ids[4],count=0;
-        for(int i=0;i<4;i++)if(mask&(1<<i)){
+        int ids[6],count=0;
+        for(int i=0;i<6;i++)if(mask&(1<<i)){
             require(slots[i].started&&!slots[i].done,"batch lane inactive");
             ids[count++]=i;
         }
         require((count==2||count==4)&&ids[0]==first,"invalid batch");
         s.each([&](Rank& r){
             auto& g=graphs[r.id][mask];
+            // Bound the number of resident graph executables per GPU.
+            if(!g){
+                int count_live=0;
+                for(auto& cached:graphs[r.id])if(cached)++count_live;
+                if(count_live>=8)for(auto& cached:graphs[r.id])if(cached){cached.reset();break;}
+            }
             auto select=[&](int j){
                 if(j==0)return;
                 auto& a=slots[first].device[r.id];
@@ -340,19 +347,20 @@ struct HostTier {
 int serve_slots(Session& session,int capacity) {
     HostTier ram;
     require(session.mesh.nr==2&&session.mesh.na==2,"four slots require TP2");
-    ActiveSlot slots[4];
+    int lanes=env("GLIMMER_SLOTS",4);
+    ActiveSlot slots[6];
     session.each([&](Rank& r){
-        for(int i=1;i<4;++i)slots[i].device[r.id].allocate(r);
+        for(int i=1;i<lanes;++i)slots[i].device[r.id].allocate(r, i<4?capacity:std::min(capacity,262144));
     });
     VerifyBatch batch;batch.init(session);
     int current=0;
-    cout<<"READY 4 "<<capacity<<std::endl;
+    cout<<"READY "<<lanes<<" "<<capacity<<std::endl;
     string line;
     while(std::getline(std::cin,line)){
         if(line=="QUIT")break;
         std::istringstream in(line);
         int id;string op;
-        require(bool(in>>op>>id)&&id>=0&&id<4,"invalid slot");
+        require(bool(in>>op>>id)&&id>=0&&id<lanes,"invalid slot");
         if(id!=current){
             session.each([&](Rank& r){
                 slots[current].device[r.id].exchange(r);
@@ -362,13 +370,13 @@ int serve_slots(Session& session,int capacity) {
         }
         auto& slot=slots[id];
         if(op=="BATCH"){
-            int mask=0;require(bool(in>>mask)&&mask>0&&mask<16,"invalid mask");
+            int mask=0;require(bool(in>>mask)&&mask>0&&mask<(1<<lanes),"invalid mask");
             batch.run(session,slots,mask,id);
         }else if(op=="OPEN"){
             batch.invalidate(session,id);
             string body;std::getline(in,body);
             vector<int> ids;int limit;
-            if(!parse_request(body,capacity,V,ids,limit)){
+            if(!parse_request(body,id<4?capacity:std::min(capacity,262144),V,ids,limit)){
                 cout<<"ERR invalid token budget"<<std::endl;
                 continue;
             }

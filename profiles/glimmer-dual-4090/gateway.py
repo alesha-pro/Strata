@@ -17,7 +17,7 @@ import glimmer_serve as api
 key = os.environ["STRATA_API_KEY"]
 if not key.strip():
     raise ValueError("Set STRATA_API_KEY")
-capacity = 262144
+capacity = 1000000
 model = Path(os.environ["GLIMMER_MODEL_DIR"]).resolve()
 args = SimpleNamespace(
     model_dir=model,
@@ -34,6 +34,7 @@ lock = threading.Lock()
 stats = {
     "model": api.MODEL,
     "capacity": capacity,
+    "slot_limits": [capacity] * 4 + [262144] * 2,
     "tp": 2,
     "state": "idle",
     "completed": 0,
@@ -129,7 +130,7 @@ class Handler(api.Handler):
             return self.error(400, str(exc))
         with lock:
             runner.waiting += 1
-        slot = runner.acquire(ids)
+        slot = runner.acquire(ids, req["max_tokens"])
         with lock:
             runner.waiting -= 1
             runner.live[slot] = dict(prompt=n, read=0, generated=0)

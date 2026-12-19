@@ -125,24 +125,24 @@ class Backend:
                 "--cvec-layers",
                 "1:51",
             ],
-            env={**os.environ, "GLIMMER_SLOTS": "4"},
+            env={**os.environ, "GLIMMER_SLOTS": "6"},
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
             bufsize=1,
         )
-        if self.proc.stdout.readline().strip() != "READY 4 262144":
+        if self.proc.stdout.readline().strip() != "READY 6 1000000":
             raise RuntimeError("startup failed")
-        self.free = set(range(4))
-        self.prefixes = [[] for _ in range(4)]
-        self.recent = [0] * 4
+        self.free = set(range(6))
+        self.prefixes = [[] for _ in range(6)]
+        self.recent = [0] * 6
         self.clock = self.requests = self.hits = self.evictions = 0
         self.reused_tokens = self.prompt_tokens = self.last_cached = (
             self.last_prompt
         ) = 0
         self.cv = threading.Condition()
         self.turns = collections.deque()
-        self.live = [None] * 4
+        self.live = [None] * 6
         self.waiting = 0
         self.ram = dict(
             used=0,
@@ -159,9 +159,11 @@ class Backend:
         threading.Thread(target=self.dispatch, daemon=True).start()
         threading.Thread(target=self.watch, daemon=True).start()
 
-    def acquire(self, ids):
+    def acquire(self, ids, output_limit):
         with self.cv:
-            self.cv.wait_for(lambda: self.free)
+            small = len(ids) + output_limit + 16 <= 262144
+            allowed = range(6 if small else 4)
+            self.cv.wait_for(lambda: any(i in self.free for i in allowed))
 
             def score(i):
                 prefix = self.prefixes[i]
@@ -172,9 +174,9 @@ class Backend:
                     and ids[: len(prefix)] == prefix
                     else 0
                 )
-                return (matched, not prefix, -self.recent[i], -i)
+                return (matched, not prefix, -self.recent[i], i >= 4, -i)
 
-            i = max(self.free, key=score)
+            i = max(self.free.intersection(allowed), key=score)
             if self.prefixes[i] and not score(i)[0]:
                 self.evictions += 1
             self.free.remove(i)

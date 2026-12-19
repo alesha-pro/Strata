@@ -235,6 +235,19 @@ void prefill_attention(Cache c,int m,int chunk,Workspace& w,Quant z,cudaStream_t
                 expand<<<(c.bucket*c.kv()*16+255)/256,256,0,st>>>(c,stride,(uint4*)w.decoded_k,(uint4*)w.decoded_v);
                 auto view=c;
                 view.k=w.decoded_k;view.v=w.decoded_v;
+                if(n*stride>65536){
+                    // Expand the current KV prefix just once. Reuse the
+                    // partial workspace for independent groups of query rows.
+                    int tile=n>512?64:n>256?128:256;
+                    for(int row=0;row<stride;row+=tile){
+                        offset<<<1,1,0,st>>>(w.cursor,pos,row);
+                        view.pos=w.cursor;
+                        int delta=row*c.heads*128;
+                        flash<true,4><<<dim3(n,c.heads/4,tile/16),128,0,st>>>(view,tile,chunk,q+delta,w.partial);
+                        combine<<<tile*c.heads,128,0,st>>>(n,w.partial,w.gate+off+delta,w.x+off+delta);
+                    }
+                    continue;
+                }
                 flash<true,4><<<grid,128,0,st>>>(view,stride,chunk,q,w.partial);
             }else flash<false,4><<<grid,128,0,st>>>(c,stride,chunk,q,w.partial);
             combine<<<stride*c.heads,128,0,st>>>(n,w.partial,w.gate+off,w.x+off);

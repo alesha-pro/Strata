@@ -4,11 +4,11 @@ model_list:
       model: openai/muse-glimmer
       api_base: os.environ/GLIMMER_API_BASE
       api_key: os.environ/STRATA_API_KEY
-      timeout: 1800
+      timeout: 3600
     model_info:
       mode: chat
-      max_input_tokens: 262128
-      max_tokens: 262144
+      max_input_tokens: 999984
+      max_tokens: 1000000
       max_output_tokens: 16384
       supports_vision: false
       supports_function_calling: true

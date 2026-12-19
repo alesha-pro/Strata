@@ -4,11 +4,12 @@
 <small>Strata · TP2 · DFlash2 · INT4</small><h1>Muse Glimmer 1.5 30B</h1>
 <p id="status">Загрузка…</p><main id="cards"></main><h2>Кэш диалогов</h2><main id="cache"></main><h2>Слоты</h2><main id="slots"></main>
 <script>
+const fmtCapacity=n=>n===1000000?"1M":n/1024+"K";
 async function update(){
  try {
  const r=await fetch('/strata/metrics',{cache:'no-store'});if(!r.ok)throw Error();
  const d=await r.json();
- document.querySelector('#status').textContent=(d.state==='idle'?'Готова':'Генерация')+' · '+d.completed+' запросов завершено · '+d.capacity/1024+'K · в очереди '+(d.waiting||0);
+ document.querySelector('#status').textContent=(d.state==='idle'?'Готова':'Генерация')+' · '+d.completed+' запросов завершено · '+fmtCapacity(d.capacity)+' · в очереди '+(d.waiting||0);
  const cache=document.querySelector('#cache');
  cache.replaceChildren();
  const c=d.cache;
@@ -40,7 +41,7 @@ async function update(){
  for(const [index,slot] of (d.slots||[]).entries()){
    const card=document.createElement('section');
    const stage=document.createElement('b');
-   card.append('Слот '+(index+1),stage);
+   card.append('Слот '+(index+1)+' · '+fmtCapacity(d.slot_limits?.[index]||d.capacity),stage);
    stage.textContent=!slot?'Свободен':slot.generated?'Генерация':'Чтение';
    if(slot){
      const bar=document.createElement('progress');

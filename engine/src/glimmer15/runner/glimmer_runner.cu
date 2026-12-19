@@ -291,7 +291,7 @@ struct Rank: t::Linear {
         require(!sim||(n==1&&(sim==2||sim==4)&&(sim_attn==2||sim_attn==sim)),"invalid simulated topology");
         if(sim)partial_rows=mem.alloc<float>(sim*16*H);
         int ar=id%na,q=4096/na,kv=na==1?256:128,ff=I/n;
-        if(batch>128&&capacity<=262144){
+        if(batch>128&&capacity<=1000000){
             w.decoded_k=mem.alloc<B>(size_t(capacity)*kv);
             w.decoded_v=mem.alloc<B>(size_t(capacity)*kv);
         }
@@ -329,7 +329,14 @@ struct Rank: t::Linear {
         w.state=mem.alloc<t::State>(1);w.res=b(H);w.branch=b(H);w.x=b(std::max(ff,H));
         w.q=b(q);w.k=b(kv);w.v=b(kv);w.gate=b(q);w.g=b(ff);w.up=b(ff);w.taps=b(5*H);
         w.z={mem.alloc<signed char>(batch*I),mem.alloc<half>(batch),mem.alloc<int>(batch*80),mem.alloc<float>(batch),0};
-        w.partial=mem.alloc<t::Partial>(size_t(batch)*cfg.heads*((std::max(capacity,t::ring+cfg.chunk)+cfg.chunk-1)/cfg.chunk));
+        // Wide attention tiles global rows into the same scratch arena.
+        size_t scratch_rows=size_t(batch)*((std::max(capacity,t::ring+cfg.chunk)+cfg.chunk-1)/cfg.chunk);
+        if(capacity>262144 && env("GLIMMER_SLOTS",0)==6){
+            require(batch==512&&cfg.chunk==256&&!getenv("GLIMMER_STRICT_FP32")&&
+                    env("GLIMMER_BUCKETS",1),"six-slot geometry");
+            scratch_rows=65536;
+        }
+        w.partial=mem.alloc<t::Partial>(scratch_rows*cfg.heads);
         concat=b(std::max({ff*2,q*2+kv*2,5*H}));
         sum=mem.alloc<float>(batch*H);tmp=mem.alloc<float>(batch*H);
         logits=mem.alloc<float>(((teacher||save)?16:2)*V/n);hits=mem.alloc<d::Candidate>(16);
@@ -626,6 +633,9 @@ struct Rank: t::Linear {
         cfg.bucket=allocation;
         if(!teacher&&env("GLIMMER_BUCKETS",1))
             cfg.bucket=std::min(allocation,int(ids.size())+tokens+16);
+        if(allocation>262144&&env("GLIMMER_SLOTS",0)==6){
+            cfg.chunk=cfg.bucket<=131072?256:cfg.bucket<=262144?512:1024;
+        }
         cfg.wide_a8=mode==mixed&&pp_rows=="a8";
         cfg.no_quant=mode==bf16;cfg.no_row_quant=mode==mixed||mode==bf16;
         engine=std::make_unique<t::Engine>(cfg,w,*this);
@@ -951,7 +961,7 @@ int main(int argc,char** argv){
         vector<Case> tests;int cap=32;
         if(serve){
             require(devices==1||devices==2||devices==4,"invalid device count");
-            require(capacity>=32&&capacity<=262144,"capacity must be in [32,262144]");
+            require(capacity>=32&&capacity<=1000000,"capacity must be in [32,1000000]");
             require(!getenv("GLIMMER_TEACHER")&&!getenv("GLIMMER_AUDIT")&&!getenv("GLIMMER_PP_SAVE")
                     &&!env("GLIMMER_REPLAY_ACCEPTANCE",0),"disable diagnostics for stdio");
             if(devices>1)setenv("GLIMMER_DRAFT_TP","2",0);
@@ -973,7 +983,7 @@ int main(int argc,char** argv){
         cerr<<"verified weights in "<<now()-started<<" s\n";
         if(serve){
             Session session(devices,false,wt,dr,capacity);
-            if(env("GLIMMER_SLOTS",0)==4)return serve_slots(session,capacity);
+            if(env("GLIMMER_SLOTS",0)==4||env("GLIMMER_SLOTS",0)==6)return serve_slots(session,capacity);
             cout<<"{\"ready\":true,\"capacity\":"<<capacity<<"}"<<std::endl;
             string line;
             while(std::getline(std::cin,line)){
