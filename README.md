@@ -1,3 +1,5 @@
+> **[Dual RTX 4090 deployment and LiteLLM measurements](profiles/glimmer-dual-4090/README.md)** · TP2 · batched decode · six slots (4 × 1M + 2 × 256K) · VRAM and RAM prompt cache · tools · SSE. The original upstream notes below describe a different setup.
+
 # Strata · Muse Glimmer 1.5 30B on RTX 3090
 
 ![CUDA 13](https://img.shields.io/badge/CUDA-13-76b900)

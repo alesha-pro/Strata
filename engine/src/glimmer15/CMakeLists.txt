@@ -105,7 +105,7 @@ if(GLIMMER_CUDA)
   add_custom_command(OUTPUT glimmer_runner
     COMMAND ${NVCC} ${flags} -O3 -Xcompiler=-fopenmp -L${bin}/../lib ${CMAKE_CURRENT_SOURCE_DIR}/runner/glimmer_runner.cu
       linear.o ${c_objects} ${inference_objects} $<TARGET_FILE:glimmer_weights> $<TARGET_FILE:glimmer_host> -lgomp -lcrypto ${lt_link} -o glimmer_runner
-    DEPENDS glimmer_host runner/control.hpp runner/request.hpp runner/glimmer_runner.cu runner/prefill_bench.cuh ${pp_headers} glimmer/kernels/linear.cuh glimmer/weights/weights.hpp
+    DEPENDS glimmer_host runner/control.hpp runner/request.hpp runner/glimmer_runner.cu runner/slots.inc runner/prefill_bench.cuh ${pp_headers} glimmer/kernels/linear.cuh glimmer/weights/weights.hpp
       ${de_headers} glimmer/target/target_engine.hpp linear.o ${c_objects} ${inference_objects} glimmer_weights)
   add_custom_target(runner ALL DEPENDS glimmer_runner tp_probe)
   add_dependencies(runner block_b block_c block_de)

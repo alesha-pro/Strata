@@ -30,6 +30,7 @@ public:
     bool healthy()const; // after synchronizing all streams
 };
 bool probe(const std::vector<int>& devices,int timeout_ms=20000);
+cudaError_t pair_branch(Rank,const float*,__nv_bfloat16*,int,int,cudaStream_t);
 cudaError_t sum(Rank,const float*,float*,int n,Wire,bool rsag,int blocks,int threads,cudaStream_t);
 // Pair exchange of contiguous column shards into a [rows,2*width] tensor.
 cudaError_t gather_pair(Rank,const __nv_bfloat16*,__nv_bfloat16*,int rows,int width,cudaStream_t);
