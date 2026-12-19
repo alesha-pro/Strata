@@ -1,0 +1,8 @@
+profile,test,input_tokens,cached_tokens,completion_tokens,TTFT_s,identifier,status
+4x256K,chat_A,40182,0,45,17.089,READY,stop
+4x256K,chat_B,36182,0,46,15.240,READY,stop
+4x256K,return_A,40209,40144,47,0.286,BIRCH-9183,stop
+4x256K,return_B,36209,36144,47,0.268,OCEAN-6754,stop
+4x1M+2x256K,lookup,270191,144,52,177.030,PINE-8742,stop
+4x1M+2x256K,repeat,270214,270144,55,1.263,PINE-8742,stop
+4x1M+2x256K,admission,999181,144,,,,cancelled_during_prefill

@@ -32,7 +32,7 @@ def call(msg, limit=256, stream=True, gate=None, **kwargs):
         gate.wait()
     start = time.monotonic()
     try:
-        r = u.urlopen(req, timeout=1200)
+        r = u.urlopen(req, timeout=3600)
     except u.HTTPError as e:
         print(e.code, e.read()[:220])
         raise
@@ -66,6 +66,7 @@ def call(msg, limit=256, stream=True, gate=None, **kwargs):
         ttft=round(first - start, 3),
         tps=round((n - 1) / max(0.0001, last - first), 1),
         n=n,
+        cached=(usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
         prompt=usage.get("prompt_tokens"),
         text=answer[:110],
         end=finish,
@@ -84,9 +85,85 @@ if len(sys.argv) != 2 or sys.argv[1] not in (
     "long",
     "bench",
     "mixed",
+    "ram8",
+    "lookup270",
+    "six",
+    "single4",
 ):
-    sys.exit("usage: verify.py tools|load|context|long|bench|mixed")
+    sys.exit(
+        "usage: verify.py tools|load|context|long|bench|mixed|ram8|lookup270|six|single4"
+    )
 mode = sys.argv[1]
+
+
+def register(tag, marker, count):
+    return (
+        f"{tag} register. The opening identifier for this register is {marker}. Keep it for later.\n"
+        + "".join(
+            f"Log {i:06d}: daily inventory check complete.\n" for i in range(count)
+        )
+    )
+
+
+def lookup(label, messages, expected):
+    result = call(messages, 512)
+    if os.getenv("GLIMMER_METRICS_URL"):
+        with u.urlopen(os.environ["GLIMMER_METRICS_URL"], timeout=10) as resp:
+            cache = json.load(resp)["cache"]
+        result["source"] = cache["last_source"]
+        result["ram"] = cache["ram"]
+    print(label, result, flush=True)
+    if result["text"].strip() != expected or result["end"] != "stop":
+        sys.exit(f"Unexpected result for {label}")
+    return result["text"]
+
+
+if mode == "ram8":
+    keys = [
+        "WILLOW-9312",
+        "ORANGE-0415",
+        "SKY-3944",
+        "APPLE-5910",
+        "BRAVO-6749",
+        "GREEN-9928",
+        "SILVER-3751",
+        "VIOLET-1083",
+    ]
+    dialogs = []
+    for i, key in enumerate(keys):
+        label = chr(65 + i)
+        msgs = user(
+            register("Register " + label, key, 3200 + 10 * i)
+            + "Reply only with the word READY."
+        )
+        answer = lookup(label, msgs, "READY")
+        msgs.extend(
+            [
+                dict(role="assistant", content=answer),
+                dict(
+                    role="user",
+                    content="Return the opening identifier of this register. Only the exact identifier.",
+                ),
+            ]
+        )
+        dialogs.append(msgs)
+    for i in [0, 0, 1, 2, 3, 4, 5, 6, 7]:
+        lookup(chr(65 + i) + "2", dialogs[i], keys[i])
+
+if mode == "lookup270":
+    msgs = user(
+        register("September", "PINE-8742", 27000)
+        + "What was the opening identifier at the start of the register? Reply only with the identifier."
+    )
+    answer = lookup("lookup", msgs, "PINE-8742")
+    msgs.extend(
+        [
+            dict(role="assistant", content=answer),
+            dict(role="user", content="Repeat the exact identifier one more time."),
+        ]
+    )
+    lookup("repeat", msgs, "PINE-8742")
+
 if mode == "context":
     start = "This is a lookup task. The archive identification code is CITRUS-7284. Keep this exact code for the final answer.\n"
     end = "\nRead the archive identification code given in the opening line. Reply with the exact code only."
@@ -169,8 +246,8 @@ if mode == "mixed":
     with cf.ThreadPoolExecutor(max_workers=3) as pool:
         for result in pool.map(probe, ["ORANGE931", "DELTA503", "PEAR206"]):
             print(result, flush=True)
-if mode in ("load", "bench"):
-    runs = {1: 0, 2: 0, 4: 0}
+if mode in ("load", "bench", "six", "single4"):
+    runs = {1: 0, 2: 0, 4: 0, 6: 0}
     if mode == "bench":
         label = os.environ["VARIANT"]
         if label not in ("orig", "batch"):
@@ -189,7 +266,12 @@ if mode in ("load", "bench"):
                 "finish",
             ]
         )
-    for n in (1, 2, 4, 4, 2, 1, 2, 1, 4) if mode == "bench" else (2, 4):
+    for n in {
+        "bench": (1, 2, 4, 4, 2, 1, 2, 1, 4),
+        "six": (6,),
+        "single4": (1, 1, 1, 1),
+        "load": (2, 4),
+    }[mode]:
         runs[n] += 1
         gate = threading.Barrier(n)
         with cf.ThreadPoolExecutor(max_workers=n) as ex:
@@ -207,6 +289,10 @@ if mode in ("load", "bench"):
             ]
             for i, f in enumerate(fs):
                 row = f.result()
+                if mode in ("six", "single4") and (
+                    row["n"] != 384 or row["end"] != "length"
+                ):
+                    raise RuntimeError("Incomplete stream or missing usage")
                 if mode == "bench":
                     writer.writerow(
                         [
