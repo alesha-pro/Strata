@@ -1,0 +1,19 @@
+[Unit]
+Description=Muse Glimmer TP2 gateway
+After=network.target
+
+[Service]
+User=glimmer
+WorkingDirectory=/opt/Strata
+Environment=GLIMMER_PAIR_BRANCH=1
+EnvironmentFile=/etc/glimmer.env
+Environment=CUDA_VISIBLE_DEVICES=0,1 OMP_NUM_THREADS=8
+ExecStart=/opt/Strata/.venv/bin/python -u /opt/Strata/profiles/glimmer-dual-4090/gateway.py
+Restart=on-failure
+RestartSec=4
+KillMode=control-group
+TimeoutStopSec=15
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

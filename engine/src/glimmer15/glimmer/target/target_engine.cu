@@ -68,7 +68,12 @@ __global__ void project_row(B* res,const float* direction,float scale,
     }
     emit(x,hidden,out,z);
 }
-void Engine::shadow(int m,cudaStream_t s) {
+void Engine::shadow(int m,cudaStream_t s,Engine** group) {
+    if(group){
+        if((m!=32&&m!=64)||!c.no_row_quant||c.heads!=16)
+            throw std::invalid_argument("invalid TP2 verify group");
+        for(int j=0;j<m/16;j++)begin(group[j]->w.state,16,group[j]->c.bucket,s);
+    }else
     begin(w.state,m,c.bucket,s);
     w.z.phase=0;
     Quant none{};
@@ -88,7 +93,16 @@ void Engine::shadow(int m,cudaStream_t s) {
         Quant local{};
         local.amax=w.z.amax;
         Quant z=no_row?none:(tp?local:w.z);
-        if(m>128)prefill_attention(kv,m,c.chunk,w,z,s);
+        if(group){
+            // Separate causal ranges. Only the dense projections span all rows.
+            for(int j=0;j<m/16;j++){
+                auto& a=*group[j];
+                Cache part{a.w.keys[i],a.w.values[i],&a.w.state->pos,a.c.bucket,c.heads,i%4==3,&a.w.state->error};
+                int q=j*16*c.heads*128,k=j*16*128;
+                prepare(part,16,w.q+q,w.k+k,w.v+k,s);
+                attention(part,16,c.chunk,w.q+q,w.gate+q,w.x+q,w.partial,none,s);
+            }
+        }else if(m>128)prefill_attention(kv,m,c.chunk,w,z,s);
         else{
             prepare(kv,m,w.q,w.k,w.v,s);
             attention(kv,m,c.chunk,w.q,w.gate,w.x,w.partial,z,s);
@@ -123,12 +137,20 @@ void Engine::shadow(int m,cudaStream_t s) {
             project_row<<<m,512,0,s>>>(w.res,c.directions+(i-1)*hidden,c.scale,
                                        gain,w.x,c.no_quant?none:w.z,last);
         if(i%12==1) {
+            if(group){
+                for(int j=0;j<m/16;j++){
+                    auto e=cudaMemcpyAsync(group[j]->w.taps+(i/12)*16*hidden,
+                         w.res+j*16*hidden,16*hidden*sizeof(B),cudaMemcpyDeviceToDevice,s);
+                    if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));
+                }
+                continue;
+            }
             auto e=cudaMemcpyAsync(w.taps+(i/12)*(m>16?m:16)*hidden,w.res,m*hidden*sizeof(B),
                                    cudaMemcpyDeviceToDevice,s);
             if(e!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
         }
     }
-    linear.project(Op::head,52,m,hidden,w,s);
+    if(!group)linear.project(Op::head,52,m,hidden,w,s);
 }
 void Engine::commit(const int *k,cudaStream_t s) {finish(w.state,0,k,false,s);}
 void Engine::commit(int k,cudaStream_t s) {finish(w.state,k,nullptr,false,s);}

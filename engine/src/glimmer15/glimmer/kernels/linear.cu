@@ -786,7 +786,7 @@ size_t workspace(const Job& j){
 cudaError_t launch(const Job& request,void *scratch,size_t bytes,cudaStream_t s){
     Job j=request;
     j.tile=select_tile(request);
-    if(j.m<1||(j.m>16&&j.m!=64&&j.m!=128)||j.count<=0||j.count>4||j.split<1||j.split>16||
+    if(j.m<1||(j.m>16&&!(j.m==32&&j.tile==32)&&j.m!=64&&j.m!=128)||j.count<=0||j.count>4||j.split<1||j.split>16||
        (j.subgroup!=8&&j.subgroup!=16&&j.subgroup!=32)||(j.tile!=64&&j.tile!=32&&j.tile!=8&&j.tile!=16)||
        (j.head!=Head::none&&j.head!=Head::greedy&&j.head!=Head::draft16)||
        (!j.out&&!j.rounded&&!j.direct[0]&&j.head==Head::none)||

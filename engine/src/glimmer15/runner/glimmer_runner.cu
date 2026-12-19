@@ -291,7 +291,7 @@ struct Rank: t::Linear {
         require(!sim||(n==1&&(sim==2||sim==4)&&(sim_attn==2||sim_attn==sim)),"invalid simulated topology");
         if(sim)partial_rows=mem.alloc<float>(sim*16*H);
         int ar=id%na,q=4096/na,kv=na==1?256:128,ff=I/n;
-        if(batch>128&&capacity<=32768){
+        if(batch>128&&capacity<=262144){
             w.decoded_k=mem.alloc<B>(size_t(capacity)*kv);
             w.decoded_v=mem.alloc<B>(size_t(capacity)*kv);
         }
@@ -380,7 +380,7 @@ struct Rank: t::Linear {
     void run(l::Job& j,cudaStream_t st,bool draft=false){
         j.subgroup=subgroup;
         if(j.head==l::Head::none){
-            j.tile=tile;
+            j.tile=j.m==32?32:tile;
             if(j.w[0].l.n<=6656)j.split=std::min(split,j.w[0].l.groups());
             if(tune){
                 int width=0;for(int i=0;i<j.count;i++)width+=j.w[i].l.n;
@@ -481,6 +481,10 @@ struct Rank: t::Linear {
                 // The down branch must restore the x/g swap before sum_norm.
                 if(fused(m))return;
                 mark("comm");
+                if(n==2&&m<=64&&wire==c::Wire::BF16&&env("GLIMMER_PAIR_BRANCH",1)){
+                    CU(c::pair_branch(full,tmp,z.branch,m*H,blocks,st));
+                    mark("verify");return;
+                }
                 if(m>128&&link.size&&(op!=t::Op::o||n==na)){
                     CU(prefill::sum(link,tmp,sum,z.branch,m,wire==c::Wire::BF16,env("GLIMMER_PP_CTAS",12),st));
                     mark("verify");
@@ -576,6 +580,16 @@ struct Rank: t::Linear {
         if(pad)trim_prefix<<<dim3(pad,5),256,0,stream>>>(state,cache,w.state,pad,with_draft);
         CU(cudaGetLastError());
     }
+    void propose_slot(){
+        if(proposal<0){
+            CU(d::append(model,ops,state,w.taps,cache,buf,stream));
+            CU(d::draft16(model,ops,state,cache,buf,stream));
+        }else{
+            d::Proposal plan{static_cast<float*>(scratch),dp==2?&draft_group:nullptr,
+                             bool(proposal&1),bool(proposal&2),bool(proposal&4),bool(proposal&8)};
+            CU(d::propose(model,ops,state,w.taps,cache,buf,plan,stream));
+        }
+    }
     void round(bool serial){
         mark(serial?"verify":"draft");
         if(serial){
@@ -583,14 +597,7 @@ struct Rank: t::Linear {
             engine->shadow(1,stream);engine->commit(0,stream);
             advance_serial<<<1,1,0,stream>>>(state,buf->target,out);
         }else{
-            if(proposal<0){
-                CU(d::append(model,ops,state,w.taps,cache,buf,stream));
-                CU(d::draft16(model,ops,state,cache,buf,stream));
-            }else{
-                d::Proposal plan{static_cast<float*>(scratch),dp==2?&draft_group:nullptr,
-                                 bool(proposal&1),bool(proposal&2),bool(proposal&4),bool(proposal&8)};
-                CU(d::propose(model,ops,state,w.taps,cache,buf,plan,stream));
-            }
+            propose_slot();
             mark("verify");
             if(directed){
                 // Acceptance on a fixed trajectory. Every row that can be
@@ -847,6 +854,8 @@ struct Session {
             f.close();require(f.good(),"prefill output");
         }
         vector<int> ids{first};int rounds=0;
+        const bool stream = test.path=="stdio" && env("GLIMMER_STREAM",0);
+        if(stream) cout << "T " << first << std::endl;
         while(int(ids.size())<test.tokens&&ids.back()!=200001&&ids.back()!=200008){
             int need=p+int(ids.size())-1+(serial?1:16);
             if(need>live){
@@ -877,6 +886,12 @@ struct Session {
                 require(a.count>0&&a.count<=16&&a.count==b.count&&a.pos==b.pos&&
                        std::equal(a.emitted_ids,a.emitted_ids+a.count,b.emitted_ids),"TP result mismatch");
             }
+            if(stream){
+                cout << "T";
+                for(int i=0;i<a.count && int(ids.size())+i<test.tokens;++i)
+                    cout << " " << a.emitted_ids[i];
+                cout << std::endl;
+            }
             ids.insert(ids.end(),a.emitted_ids,a.emitted_ids+a.count);
             ++rounds;if(a.stop_flag)break;
         }
@@ -899,6 +914,7 @@ struct Session {
         cout<<"]}"<<std::endl;
     }
 };
+#include "slots.inc"
 }
 int main(int argc,char** argv){
     try{
@@ -935,7 +951,7 @@ int main(int argc,char** argv){
         vector<Case> tests;int cap=32;
         if(serve){
             require(devices==1||devices==2||devices==4,"invalid device count");
-            require(capacity>=32&&capacity<=32768,"capacity must be in [32,32768]");
+            require(capacity>=32&&capacity<=262144,"capacity must be in [32,262144]");
             require(!getenv("GLIMMER_TEACHER")&&!getenv("GLIMMER_AUDIT")&&!getenv("GLIMMER_PP_SAVE")
                     &&!env("GLIMMER_REPLAY_ACCEPTANCE",0),"disable diagnostics for stdio");
             if(devices>1)setenv("GLIMMER_DRAFT_TP","2",0);
@@ -957,6 +973,7 @@ int main(int argc,char** argv){
         cerr<<"verified weights in "<<now()-started<<" s\n";
         if(serve){
             Session session(devices,false,wt,dr,capacity);
+            if(env("GLIMMER_SLOTS",0)==4)return serve_slots(session,capacity);
             cout<<"{\"ready\":true,\"capacity\":"<<capacity<<"}"<<std::endl;
             string line;
             while(std::getline(std::cin,line)){

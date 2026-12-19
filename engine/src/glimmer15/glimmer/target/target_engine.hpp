@@ -54,7 +54,7 @@ class Engine {
 public:
     Engine(Config,Workspace,Linear&); // initialize outside capture
     // Caller supplies normalized embeddings in res. One shadow at a time.
-    void shadow(int rows,cudaStream_t);
+    void shadow(int rows,cudaStream_t,Engine** group=nullptr);
     // k = accepted guesses, plus one implicit anchor. Device k for graph replay.
     void commit(const int *k,cudaStream_t);
     void commit(int k,cudaStream_t);

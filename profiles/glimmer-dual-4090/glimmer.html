@@ -1,0 +1,32 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Strata · Muse Glimmer</title>
+<style>body{background:#111518;color:#e3e9ed;font:17px system-ui;margin:6vw auto;padding:0 5vw;max-width:1150px}small{color:#95a5b2}h1{letter-spacing:-.04em}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:16px}section{padding:24px;border:1px solid #30373f;background:#181d21;border-radius:20px}b{display:block;font-size:32px;margin:.6em 0}progress{width:100%;accent-color:#49daac}p{color:#49daac}</style>
+<small>Strata · TP2 · DFlash2 · INT4</small><h1>Muse Glimmer 1.5 30B</h1>
+<p id="status">Загрузка…</p><main id="cards"></main><h2>Слоты</h2><main id="slots"></main>
+<script>
+async function update(){
+ try {
+ const r=await fetch('/strata/metrics',{cache:'no-store'});if(!r.ok)throw Error();
+ const d=await r.json();
+ document.querySelector('#status').textContent=(d.state==='idle'?'Готова':'Генерация')+' · '+d.completed+' запросов завершено · '+d.capacity/1024+'K · в очереди '+(d.waiting||0);
+ const slots=document.querySelector('#slots');
+ slots.replaceChildren();
+ for(const [index,slot] of (d.slots||[]).entries()){
+   const card=document.createElement('section');
+   const stage=document.createElement('b');
+   card.append('Слот '+(index+1),stage);
+   stage.textContent=!slot?'Свободен':slot.generated?'Генерация':'Чтение';
+   if(slot){
+     const bar=document.createElement('progress');
+     bar.max=slot.prompt;
+     bar.value=slot.read;
+     card.append(bar,slot.read+' / '+slot.prompt+' · ответ '+slot.generated);
+   }
+   slots.append(card);
+ }
+ document.querySelector('#cards').innerHTML='<section>Последний ответ<b>'+(d.tps??'—')+' TPS</b>'+(d.tokens??0)+' токенов · '+(d.duration??'—')+' s</section>'+d.gpu.map(([load,mem,temp,power],i)=>'<section>RTX 4090 · GPU '+i+'<b>'+Number(load)+'%</b><progress max="100" value="'+Number(load)+'"></progress><div>'+(mem/1024).toFixed(1)+' GiB · '+Number(temp)+' °C · '+Math.round(power)+' W</div></section>').join('');
+ }catch{document.querySelector('#status').textContent='Нет связи с движком';document.querySelector('#cards').replaceChildren()}
+ setTimeout(update,2500)
+}
+update();
+</script></html>

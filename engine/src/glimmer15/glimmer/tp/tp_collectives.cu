@@ -131,7 +131,7 @@ __device__ __forceinline__ void quant_block(const float* x,float* local,uint4* s
     ((unsigned*)send)[i]=code;
     ((float4*)local)[i]=v;
 }
-template<bool Int8>
+template<bool Int8,bool Narrow=false>
 __global__ void butterfly(const __grid_constant__ Rank l,const float* src,float* dst,int n){
     int r=l.id,b=blockIdx.x,t=threadIdx.x;
     __shared__ unsigned epoch,bad;
@@ -180,12 +180,21 @@ __global__ void butterfly(const __grid_constant__ Rank l,const float* src,float*
                         float2 b2=__bfloat1622float2(((const __nv_bfloat162*)&other)[2*j+k]);
                         ((float2*)&v)[k]=make_float2(a.x+b2.x,a.y+b2.y);
                     }
-                    ((float4*)out)[2*i+j]=v;
+                    if constexpr(Narrow){
+                        __nv_bfloat162* b=reinterpret_cast<__nv_bfloat162*>(dst)+base/2+i*4+j*2;
+                        b[0]=__floats2bfloat162_rn(v.x,v.y);
+                        b[1]=__floats2bfloat162_rn(v.z,v.w);
+                    }else ((float4*)out)[2*i+j]=v;
                 }
             }
         }
         __syncthreads();
     }
+}
+cudaError_t pair_branch(Rank l,const float* x,__nv_bfloat16* y,int n,int blocks,cudaStream_t st){
+    if(l.size!=2||n>capacity||n%8||blocks<1||blocks>32)return cudaErrorInvalidValue;
+    butterfly<false,true><<<blocks,256,0,st>>>(l,x,reinterpret_cast<float*>(y),n);
+    return cudaGetLastError();
 }
 // Keep the BF16 wire image of each partial in registers. The second
 // hop consumes the rounded pair sum directly, without a DRAM round trip.
