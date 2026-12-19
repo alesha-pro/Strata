@@ -2,6 +2,7 @@
 """Text chat for the packed INT4 target and DFlash-2 assistant."""
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -272,7 +273,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("chat", "serve"))
     parser.add_argument("--model-dir", required=True, type=Path)
-    parser.add_argument("--runner", type=Path, default=Path("build/glimmer_runner"))
+    parser.add_argument("--runner", type=Path, default=Path("build/glimmer_runner.exe" if os.name == "nt" else "build/glimmer_runner"))
     parser.add_argument("--gpus", type=int, choices=(1, 2, 4), default=1)
     parser.add_argument("--capacity", "--max-context", type=int, default=12288)
     parser.add_argument("--max-tokens", type=int, default=2048)

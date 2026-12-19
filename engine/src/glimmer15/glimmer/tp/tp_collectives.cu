@@ -5,10 +5,12 @@
 #include <cstdlib>
 #include <thread>
 #include <filesystem>
+#ifdef __linux__
 #include <spawn.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 namespace glimmer::comm {
 constexpr int capacity=128*6656, vecs=capacity/4, small=120;
 constexpr int bank_size=4*vecs+4*small;
@@ -22,6 +24,7 @@ bool valid(const std::vector<int>& ids){
     return true;
 }
 bool probe(const std::vector<int>& ids,int timeout_ms){
+#ifdef __linux__
     if(!valid(ids)||getenv("GLIMMER_FORCE_HOST"))return false;
     std::error_code ec;
     auto exe=std::filesystem::read_symlink("/proc/self/exe",ec);
@@ -41,6 +44,9 @@ bool probe(const std::vector<int>& ids,int timeout_ms){
     }
     kill(p,SIGKILL);
     for(int i=0;i<50&&waitpid(p,nullptr,WNOHANG)==0;i++)usleep(2000);
+#else
+    (void)ids; (void)timeout_ms;
+#endif
     return false;
 }
 bool Group::init(const std::vector<int>& ids,bool ok){
