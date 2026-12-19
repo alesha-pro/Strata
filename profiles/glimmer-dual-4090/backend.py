@@ -144,6 +144,17 @@ class Backend:
         self.turns = collections.deque()
         self.live = [None] * 4
         self.waiting = 0
+        self.ram = dict(
+            used=0,
+            limit=128 << 30,
+            entries=0,
+            hits=0,
+            spills=0,
+            dropped=0,
+            skipped=0,
+            transfer_ms=0,
+        )
+        self.last_source = "—"
         self.decoding = set()
         threading.Thread(target=self.dispatch, daemon=True).start()
         threading.Thread(target=self.watch, daemon=True).start()
@@ -182,6 +193,8 @@ class Backend:
             return dict(
                 reused_tokens=self.reused_tokens,
                 prompt_tokens=self.prompt_tokens,
+                ram=self.ram.copy(),
+                last_source=self.last_source,
                 requests=self.requests,
                 hits=self.hits,
                 evictions=self.evictions,
@@ -245,11 +258,29 @@ class Backend:
 
     def steps(self, slot, ids, limit):
         body = json.dumps(dict(ids=ids, max_tokens=limit), separators=(",", ":"))
-        _, reused, cut = self.call(f"OPEN {slot} {body}")
+        _, reused, cut, restored, *counts = self.call(f"OPEN {slot} {body}")
+        with self.cv:
+            self.ram = dict(
+                zip(
+                    (
+                        "used",
+                        "limit",
+                        "entries",
+                        "hits",
+                        "spills",
+                        "dropped",
+                        "skipped",
+                        "transfer_ms",
+                    ),
+                    map(int, counts),
+                    strict=True,
+                )
+            )
+        source = "RAM" if int(restored) else ("VRAM" if int(reused) else "cold")
         reused, cut = int(reused), int(cut)
         if not 0 <= reused <= cut < len(ids):
             raise RuntimeError("inconsistent prefix cache counters")
-        self.live[slot].update(cached=reused, read=reused)
+        self.live[slot].update(cached=reused, read=reused, source=source)
         lane = None
         try:
             while True:
@@ -263,6 +294,7 @@ class Backend:
                     break
             with self.cv:
                 self.prefixes[slot] = ids[:cut]
+                self.last_source = source
                 self.last_cached = reused
                 self.last_prompt = len(ids)
                 self.prompt_tokens += len(ids)

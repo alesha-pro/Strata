@@ -41,12 +41,16 @@ struct PrefixImage {
     char* rolling=nullptr;
     d::Cache* draft=nullptr;
     static constexpr size_t bytes=t::ring*256;
-    void transfer(Rank& r,bool restore){
+    void ensure(Rank& r){
         if(!rolling){
-            require(!restore,"missing cache image");
+
             rolling=r.mem.alloc<char>(78*bytes);
             draft=r.mem.alloc<d::Cache>(5);
         }
+    }
+    void transfer(Rank& r,bool restore){
+        require(!restore||rolling,"missing cache image");
+        ensure(r);
         auto copy=[&](void* snapshot,void* live,size_t n){
             CU(cudaMemcpyAsync(restore?live:snapshot,restore?snapshot:live,n,
                                cudaMemcpyDeviceToDevice,r.stream));
@@ -243,7 +247,98 @@ struct VerifyBatch {
     }
 };
 
+// Host tier owns only completed checkpoints. Both ranks are transferred
+// together while the stdio dispatcher owns the inactive destination slot.
+struct HostCheckpoint {
+    vector<int> ids;
+    std::unique_ptr<unsigned char[]> data;
+    size_t stride() const {
+        return 26*ids.size()*80 + 78*PrefixImage::bytes + 5*sizeof(d::Cache);
+    }
+    size_t bytes() const {return 2*stride()+ids.capacity()*sizeof(int)+sizeof(*this);}
+    void transfer(Session& session,ActiveSlot& slot,bool restore){
+        session.each([&](Rank& r){
+            auto& img=slot.image[r.id];
+            img.ensure(r);
+            auto ptr=data.get()+r.id*stride();
+            auto copy=[&](void* dev,size_t n){
+                if(restore){CU(cudaMemcpy(dev,ptr,n,cudaMemcpyHostToDevice));}
+                else {CU(cudaMemcpy(ptr,dev,n,cudaMemcpyDeviceToHost));}
+                ptr+=n;
+            };
+            for(int i=3;i<52;i+=4){
+                copy(r.w.keys[i],ids.size()*80);
+                copy(r.w.values[i],ids.size()*80);
+            }
+            copy(img.rolling,78*PrefixImage::bytes);
+            copy(img.draft,5*sizeof(d::Cache));
+        });
+    }
+};
+struct HostTier {
+    static constexpr size_t GiB=1ULL<<30;
+    size_t limit=size_t(std::clamp(env("GLIMMER_RAM_GIB",128),0,128))*GiB;
+    size_t used=0,hits=0,spills=0,dropped=0,skipped=0;
+    vector<HostCheckpoint> entries;
+    static size_t available(){
+        std::ifstream in("/proc/meminfo");
+        string key,unit;size_t kb;
+        while(in>>key>>kb>>unit)if(key=="MemAvailable:")return kb*1024;
+        return 0;
+    }
+    static bool matches(const vector<int>& prefix,const vector<int>& input){
+        return !prefix.empty() && input.size()>=prefix.size()+33 &&
+               std::equal(prefix.begin(),prefix.end(),input.begin());
+    }
+    void store(Session& s,ActiveSlot& slot){
+        if(!limit||!slot.valid||!slot.done||slot.saved.empty())return;
+        HostCheckpoint item;
+        try {
+            item.ids=slot.saved;
+            const size_t need=item.bytes();
+            if(need>limit){++skipped;return;}
+            for(size_t i=0;i<entries.size();i++)if(entries[i].ids==item.ids){
+                used-=entries[i].bytes();
+                entries.erase(entries.begin()+i);
+                break;
+            }
+            while(!entries.empty()&&used+need>limit){
+                used-=entries.front().bytes();
+                entries.erase(entries.begin());++dropped;
+            }
+            if(used+need>limit||available()<16*GiB+need){++skipped;return;}
+            item.data.reset(new unsigned char[2*item.stride()]);
+            item.transfer(s,slot,false);
+            entries.push_back(std::move(item));
+            used+=need;++spills;
+        }catch(const std::bad_alloc&){++skipped;}
+    }
+    bool select(Session& s,ActiveSlot& slot,const vector<int>& input){
+        size_t best=slot.valid&&matches(slot.saved,input)?slot.saved.size():0;
+        size_t index=entries.size();
+        for(size_t i=0;i<entries.size();i++){
+            const auto& p=entries[i].ids;
+            if(p.size()>best&&matches(p,input)){best=p.size();index=i;}
+        }
+        if(index==entries.size()){
+            if(!best)store(s,slot);
+            return false;
+        }
+        // Reserve the hit's bytes until both transfers finish. Neither the
+        // displaced checkpoint nor the restored one can exceed the budget.
+        HostCheckpoint found=std::move(entries[index]);
+        entries.erase(entries.begin()+index);
+        if(slot.saved!=found.ids)store(s,slot);
+        found.transfer(s,slot,true);
+        used-=found.bytes();
+        slot.saved=std::move(found.ids);
+        slot.valid=true;
+        ++hits;return true;
+    }
+};
+
 int serve_slots(Session& session,int capacity) {
+    HostTier ram;
     require(session.mesh.nr==2&&session.mesh.na==2,"four slots require TP2");
     ActiveSlot slots[4];
     session.each([&](Rank& r){
@@ -277,8 +372,13 @@ int serve_slots(Session& session,int capacity) {
                 cout<<"ERR invalid token budget"<<std::endl;
                 continue;
             }
+            double start=now();
+            bool restored=ram.select(session,slot,ids);
+            int transfer_ms=int(1000*(now()-start));
             slot.open(session,ids,limit);
-            cout<<"OK "<<slot.reused<<" "<<slot.cut<<std::endl;
+            cout<<"OK "<<slot.reused<<" "<<slot.cut<<" "<<restored<<" "<<ram.used<<" "<<ram.limit
+                <<" "<<ram.entries.size()<<" "<<ram.hits<<" "<<ram.spills<<" "<<ram.dropped
+                <<" "<<ram.skipped<<" "<<transfer_ms<<std::endl;
         }else if(op=="STEP"){
             require(slot.length&&!slot.done,"inactive slot");
             auto tokens=slot.advance(session);

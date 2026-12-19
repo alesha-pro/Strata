@@ -57,7 +57,7 @@ class Handler(api.Handler):
             gpu = subprocess.check_output(
                 [
                     "nvidia-smi",
-                    "--query-gpu=utilization.gpu,memory.used,temperature.gpu,power.draw",
+                    "--query-gpu=utilization.gpu,memory.used,temperature.gpu,power.draw,memory.free",
                     "--format=csv,noheader,nounits",
                 ],
                 text=True,

@@ -17,11 +17,22 @@ async function update(){
  if(c){
    for(const [label,value,caption] of [
       ['Повторно за запуск',pct(c.reused_tokens,c.prompt_tokens),fmt(c.reused_tokens)+' из '+fmt(c.prompt_tokens)+' токенов'],
-      ['Последний запрос',pct(c.last_cached,c.last_prompt),fmt(c.last_cached)+' из '+fmt(c.last_prompt)+' токенов'],
-      ['Попадания',fmt(c.hits)+' / '+fmt(c.requests),'Вытеснено по LRU: '+fmt(c.evictions)]
+      ['Последний запрос',pct(c.last_cached,c.last_prompt),fmt(c.last_cached)+' из '+fmt(c.last_prompt)+' · '+(c.last_source||'—')],
+      ['Попадания',fmt(c.hits)+' / '+fmt(c.requests),'Вытеснено из VRAM: '+fmt(c.evictions)]
    ]){
       const box=document.createElement('section'),v=document.createElement('b');
       v.textContent=value;box.append(label,v,caption);cache.append(box);
+   }
+   if(c.ram){
+     const m=c.ram,gb=b=>(b/1073741824).toFixed(2);
+     const box=document.createElement('section'),v=document.createElement('b'),bar=document.createElement('progress');
+     v.textContent=gb(m.used)+' / '+Math.round(m.limit/1073741824)+' GiB';
+     bar.max=m.limit||1;bar.value=m.used;
+     box.append('Кэш в RAM',v,bar,'В памяти: '+fmt(m.entries)+' · выгрузок: '+fmt(m.spills));
+     const hit=document.createElement('section'),n=document.createElement('b');
+     n.textContent=fmt(m.hits);
+     hit.append('Возвраты из RAM',n,'Вытеснено: '+fmt(m.dropped)+' · пропущено: '+fmt(m.skipped));
+     cache.append(box,hit);
    }
  }else cache.textContent='Нет данных';
  const slots=document.querySelector('#slots');
@@ -38,10 +49,10 @@ async function update(){
      card.append(bar,slot.read+' / '+slot.prompt+' · ответ '+slot.generated);
    }
    const line=document.createElement('div');
-   line.textContent=slot?'Из кэша: '+fmt(slot.cached):'Сохранено: '+fmt(c?.retained[index]);
+   line.textContent=slot?'Из кэша: '+fmt(slot.cached)+' · '+(slot.source||'—'):'Сохранено: '+fmt(c?.retained[index]);
    card.append(line);slots.append(card);
  }
- document.querySelector('#cards').innerHTML='<section>Последний ответ<b>'+(d.tps??'—')+' TPS</b>'+(d.tokens??0)+' токенов · '+(d.duration??'—')+' s</section>'+d.gpu.map(([load,mem,temp,power],i)=>'<section>RTX 4090 · GPU '+i+'<b>'+Number(load)+'%</b><progress max="100" value="'+Number(load)+'"></progress><div>'+(mem/1024).toFixed(1)+' GiB · '+Number(temp)+' °C · '+Math.round(power)+' W</div></section>').join('');
+ document.querySelector('#cards').innerHTML='<section>Последний ответ<b>'+(d.tps??'—')+' TPS</b>'+(d.tokens??0)+' токенов · '+(d.duration??'—')+' s</section>'+d.gpu.map(([load,mem,temp,power,free],i)=>'<section>RTX 4090 · GPU '+i+'<b>'+Number(load)+'%</b><progress max="100" value="'+Number(load)+'"></progress><div>'+(mem/1024).toFixed(1)+' GiB занято · '+(free/1024).toFixed(2)+' GiB свободно<br>'+Number(temp)+' °C · '+Math.round(power)+' W</div></section>').join('');
  }catch{document.querySelector('#status').textContent='Нет связи с движком';document.querySelector('#cards').replaceChildren()}
  setTimeout(update,2500)
 }
