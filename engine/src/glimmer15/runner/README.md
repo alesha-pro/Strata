@@ -46,10 +46,49 @@ returns an error object. An inference failure exits the process. Diagnostics
 go to stderr. Close stdin to release all ranks.
 
 Use 1 to 16384 output tokens. Input length plus the output budget plus
-16 speculative slots must fit the configured capacity (32 to 32768).
-Supply the full history for each request. The model stays in memory and
-the sequence starts from position zero each time. The Python server
-serializes requests and does not implement batching or prefix reuse.
+16 speculative slots must fit the configured capacity. Use `--capacity`
+or `--max-context` (32 to 65536, default 12288). Above 32768 the runner uses
+the tiled global attention fallback and checks free VRAM on each device
+before allocating the split workspace. If startup fails, choose a smaller
+capacity. A single RTX 3090 ran a 36864-token input at capacity 65536.
+This checks allocation and execution, not long-context answer quality.
+
+Supply the full history for each request. The runner compares token IDs
+with the previous prompt and restores the longest common prefix. At least
+one input token always runs to recover next-token logits. Global target KV
+stays in device memory. Local target and draft KV use different rings.
+The runner copies completed prompt windows to host RAM before they wrap,
+then restores the last 2048 rows ending at the match. It excludes speculative
+and generated rows. Host storage grows in 2048-token pages up to the largest
+prompt seen (about 59 KiB per token on one rank, 39.5 KiB per token per rank
+with split attention). Use `"reuse":false` for a cold pass. The resulting
+prompt still becomes the next cache entry. `cached_tokens` reports the actual
+match used. `setup_s` includes restoration, `pp_s` includes new snapshots.
+
+The following JSON fields are optional.
+
+- `temperature` defaults to 0 (greedy DFlash-2). Positive values through
+  2 switch to serial target decoding. The host samples from the complete
+  soft-capped vocabulary across ranks. Filters are `top_k` (0 to vocabulary
+  size), `min_p` (0 to 1), `top_p` (greater than 0 through 1), in that order.
+  `seed` sets a per-request integer RNG seed.
+- `stream:true` sends a `{"delta":[...]}` line after the first token and
+  each decode round, followed by the normal final record with all IDs.
+  With `feedback:true` the runner waits for a line containing `next` or
+  `stop` after **every** delta. The HTTP frontend uses this only for stop
+  strings. A client must drain the final record before the next request.
+- For local parity tests, setting `GLIMMER_STDIO_LOGITS` to a writable file
+  appends 202048 FP32 first-token scores per greedy request. Use a fresh
+  file and disable this diagnostic for normal serving.
+
+The [Python frontend](../glimmer_serve.py) renders tool definitions and
+assistant/tool history with the installed chat template. The template
+supports `low`, `medium`, `high` and `xhigh`. Recipient priming implements
+`enable_thinking`. Self messages become `reasoning_content`, commentary and
+user messages become `content`, and ATEM invocations become `tool_calls`.
+The frontend accepts auto, none, required and named tool choices. It
+serializes requests and can stream SSE deltas while the model runs. See
+the [HTTP examples](../../../../README.md#local-openai-compatible-api).
 
 ## Optional projection
 

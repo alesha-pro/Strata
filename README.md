@@ -70,7 +70,29 @@ curl -sS http://127.0.0.1:18000/v1/chat/completions \
   -d '{"model":"muse-glimmer","messages":[{"role":"user","content":"What is 37 times 19? Answer in digits only."}],"max_tokens":1024,"temperature":0,"reasoning_effort":"low"}'
 ```
 
-This is a single-request, greedy text server. Use `temperature=0` and `stream=false`. There is no authentication, TLS, tool calling, sampling, batching or vision. Keep the server on loopback. The default capacity is 12288 tokens including the prompt, output budget and 16 reserved slots. If a response ends during reasoning, `finish_reason` is `length` and the final content may be empty. The response separates `reasoning_content` from `content`.
+Send the full text history on every request. The server handles one request at a time.
+Keep it on loopback. It has no authentication, TLS, batching or vision support.
+
+- Set `stream: true` for server-sent events. Set `stream_options.include_usage: true` to receive usage and timings before `[DONE]`.
+- The native self channel becomes `reasoning_content`. Visible text goes to `content`. Effort levels are `low` (default), `medium`, `high` and `xhigh`. Use `enable_thinking` at the top level or inside `chat_template_kwargs`. Omit it for the model's normal recipient choice. True starts a self message. False starts the answer directly, or primes a tool recipient or an empty plan when tools are available. Any further self messages stay hidden in this mode. The template has no native zero-effort setting.
+- Pass OpenAI function `tools` with `tool_choice` set to `auto`, `none`, `required` or a named function. Parallel calls arrive in one assistant turn. The server emits each complete, parsed call as an indexed streaming delta. The client validates the arguments, executes the functions and sends back the assistant message followed by a `tool` message for each `tool_call_id`. Arguments in responses are JSON strings. Tool choice uses instructions, schema selection and output checks. There is no constrained decoding or full JSON Schema validator. Invalid calls can return an error. A token limit reached mid-call can leave no callable result.
+- `temperature=0` (default) retains greedy DFlash-2. Positive temperatures up to 2 use slower serial target decoding and host sampling. Optional filters are `top_k` (0 disables), `min_p` (0 disables), then `top_p` (default 1). Use an integer `seed` for repeat runs. `stop` accepts a string or up to four strings and applies to visible text. Usage counts all generated tokens, including the final speculative round.
+- The resident runner reuses the common token prefix of the last prompt, including tool history. Check `usage.prompt_tokens_details.cached_tokens`, `timings.prefill_ms` and `timings.setup_s` (includes restore and graph setup). Pass `prefix_cache: false` to force a cold prefill. Use separate processes for clients that should not share prefix timing information.
+- `--max-context` (alias `--capacity`) defaults to 12288 and accepts up to 65536. Reserve 16 slots beyond the prompt and output budget. Output is limited to 16384 tokens including reasoning. If generation ends during reasoning, `finish_reason` is `length` and visible content can be empty. Larger capacities need more VRAM and host RAM. See the [memory notes](engine/src/glimmer15/runner/README.md#resident-mode).
+
+This request streams an inventory call.
+
+```sh
+curl -N http://127.0.0.1:18000/v1/chat/completions \
+  -H 'Content-Type: application/json' -d '{
+    "model":"muse-glimmer", "stream":true, "stream_options":{"include_usage":true},
+    "messages":[{"role":"user","content":"Look up inventory for Paris."}],
+    "tools":[{"type":"function","function":{"name":"inventory",
+      "description":"Get current inventory by city.",
+      "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],
+    "tool_choice":{"type":"function","function":{"name":"inventory"}}
+  }'
+```
 
 For raw token IDs and benchmark plans see the [native protocol](engine/src/glimmer15/runner/README.md). The `--serve-stdio` mode accepts one JSON request per line.
 
@@ -120,6 +142,14 @@ ctest --test-dir build --output-on-failure
 python tests/test_frontend.py "$MODEL"
 CUDA_VISIBLE_DEVICES=0 build/test_block_c_target --synthetic
 ```
+
+With the local server running on port 18000, run the live suite from the same source directory.
+
+```sh
+python tests/test_serve_e2e.py --url http://127.0.0.1:18000
+```
+
+Use a dedicated instance. The suite exercises real calls, streaming, reasoning, cache rollback, sampling, stop sequences and the P2 recurrence. It prints decode rates and accepts an optional minimum P2 rate via `--min-decode`.
 
 The synthetic graph checks block routing, both ends of the projection range, draft taps, quantized head inputs and serial and speculative shapes. To include weight checks in CTest, configure with `-DMODELS="$MODEL"`.
 

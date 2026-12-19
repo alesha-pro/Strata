@@ -13,13 +13,12 @@ from pathlib import Path
 
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
+from tokenizers.decoders import DecodeStream
+
+from glimmer_protocol import Channels, Policy, fail, history
 
 MODEL = "muse-glimmer"
 EFFORTS = ("low", "medium", "high", "xhigh")
-
-
-def fail(message):
-    raise ValueError(message)
 
 
 class ChatFormat:
@@ -34,36 +33,29 @@ class ChatFormat:
         env.globals["raise_exception"] = fail
         self.template = env.from_string(source)
 
-    def encode(self, messages, effort, date=None):
+    def encode(self, messages, effort, date=None, policy=None):
         if effort not in EFFORTS:
             fail("unsupported reasoning_effort")
-        if not isinstance(messages, list) or not messages:
-            fail("expected nonempty messages")
-        for message in messages:
-            if (not isinstance(message, dict) or message.get("role") not in
-                    ("system", "developer", "user", "assistant") or
-                    not isinstance(message.get("content"), str)):
-                fail("expected text messages")
+        policy = policy or Policy({})
+        messages = history(messages)
+        # The native template has no tool_choice or thinking switch.
+        # Restrict available schemas and prime the corresponding recipient.
+        if policy.required:
+            messages.append(dict(role="developer", content=(
+                "You must call the appropriate provided function(s) now. "
+                "Use a separate message for each call. Do not answer directly.")))
+        if policy.tools and not policy.parallel:
+            messages.append(dict(role="developer", content="Use at most one function call in this turn."))
         text = self.template.render(
-            messages=[dict(role=m["role"], content=m["content"]) for m in messages],
+            messages=messages, tools=policy.tools,
             reasoning_effort=effort, add_generation_prompt=True, bos_token=self.bos,
             current_date=date or datetime.now(timezone.utc).date().isoformat())
-        return self.tok.encode(text, add_special_tokens=False).ids
+        return self.tok.encode(text + policy.prefix, add_special_tokens=False).ids
 
-    def decode(self, ids):
-        text = self.tok.decode(ids, skip_special_tokens=False)
-        out = {"role": "assistant", "content": ""}
-        for part in text.split("<|start|>"):
-            header, sep, value = part.partition("<|message|>")
-            if not sep:
-                continue
-            body = re.split(r"<\|(?:eot|eom|end_of_text)\|>", value, maxsplit=1)[0].strip()
-            recipient = header.removeprefix("assistant").strip()
-            if recipient == "to=self":
-                out["reasoning_content"] = body
-            elif recipient in ("to=user", ""):
-                out["content"] = body
-        return out
+    def decode(self, ids, policy=None):
+        channels = Channels(policy or Policy({}), lambda delta: None)
+        channels.feed(self.tok.decode(ids, skip_special_tokens=False))
+        return channels.finish()[0]
 
 
 class Runner:
@@ -100,36 +92,93 @@ class Runner:
             self.proc.wait()
         self.proc.stdout.close()
 
-    def complete(self, request):
+    def complete(self, request, send=None):
         if not isinstance(request, dict):
             fail("expected a JSON object")
         if request.get("model", MODEL) != MODEL:
             fail("unknown model")
-        if (request.get("temperature", 0) != 0 or request.get("top_p", 1) != 1 or
-                request.get("stream") or request.get("n", 1) != 1 or request.get("tools")
-                or request.get("stop") or request.get("response_format")):
-            fail("only greedy, non-streaming, single text completions are supported")
+        if request.get("n", 1) != 1 or request.get("response_format"):
+            fail("expected one completion without response_format")
+        stream = request.get("stream", False)
+        opts = request.get("stream_options")
+        if opts is None:
+            opts = {}
+        if type(stream) is not bool or not isinstance(opts, dict):
+            fail("invalid stream options")
+        if type(opts.get("include_usage", False)) is not bool:
+            fail("include_usage must be boolean")
+        if stream and send is None:
+            fail("stream requires an event sink")
         limit = request.get("max_completion_tokens", request.get("max_tokens", self.args.max_tokens))
         if type(limit) is not int or not 1 <= limit <= 16384:
             fail("max_tokens must be an integer in [1,16384]")
-        ids = self.format.encode(request.get("messages"), request.get("reasoning_effort", self.args.reasoning_effort))
+        policy = Policy(request)
+        effort = request.get("reasoning_effort", self.args.reasoning_effort)
+        ids = self.format.encode(request.get("messages"), effort, policy=policy)
         if len(ids) + limit + 16 > self.args.capacity:
             fail("prompt and output exceed capacity minus 16 reserved tokens")
-        self.proc.stdin.write(json.dumps(dict(ids=ids, max_tokens=limit)) + "\n")
+        params = {k: request[k] for k in ("temperature", "top_k", "top_p", "min_p", "seed")
+                  if request.get(k) is not None}
+        if "seed" in params and (type(params["seed"]) is not int or
+                                 not -(2**63) <= params["seed"] < 2**64):
+            fail("seed must be a 64-bit integer")
+        feedback = bool(policy.stops)
+        params.update(ids=ids, max_tokens=limit, stream=stream or feedback,
+                      feedback=feedback, reuse=request.get("prefix_cache", True))
+        meta = dict(id="chatcmpl-" + uuid.uuid4().hex, created=int(time.time()), model=MODEL)
+
+        def chunk(delta, finish=None):
+            if stream:
+                send(dict(**meta, object="chat.completion.chunk",
+                          choices=[dict(index=0, delta=delta, finish_reason=finish)]))
+
+        channels = Channels(policy, chunk)
+        decoder = DecodeStream(skip_special_tokens=False)
+        self.proc.stdin.write(json.dumps(params, allow_nan=False) + "\n")
         row = self.read()
         if "error" in row:
             fail(row["error"])
+        # Always drain the current response on disconnect or malformed output.
+        # A subsequent client must never consume the previous turn's IDs.
+        try:
+            chunk({"role": "assistant"})
+            while "delta" in row:
+                text = "".join(decoder.step(self.format.tok, i) or "" for i in row["delta"])
+                channels.feed(text)
+                if feedback:
+                    self.proc.stdin.write("stop\n" if channels.stopped else "next\n")
+                row = self.read()
+        finally:
+            while "delta" in row and self.proc.poll() is None:
+                if feedback:
+                    self.proc.stdin.write("stop\n")
+                row = self.read()
         output = row.pop("ids")
-        message = self.format.decode(output)
-        finish = "stop" if output[-1] in (200001, 200008) else "length"
-        return dict(id="chatcmpl-" + uuid.uuid4().hex, object="chat.completion",
-                    created=int(time.time()), model=MODEL,
+        if not params["stream"]:
+            channels.feed(self.format.tok.decode(output, skip_special_tokens=False))
+        message, finish = channels.finish()
+        usage = dict(prompt_tokens=len(ids), completion_tokens=len(output),
+                     total_tokens=len(ids) + len(output),
+                     prompt_tokens_details=dict(cached_tokens=row["cached_tokens"]))
+        row["prefill_ms"] = row["pp_s"] * 1000
+        if stream:
+            chunk({}, finish)
+            if opts.get("include_usage"):
+                send(dict(**meta, object="chat.completion.chunk", choices=[], usage=usage, timings=row))
+            return
+        return dict(**meta, object="chat.completion",
                     choices=[dict(index=0, message=message, finish_reason=finish)],
-                    usage=dict(prompt_tokens=len(ids), completion_tokens=len(output),
-                               total_tokens=len(ids) + len(output)), timings=row)
+                    usage=usage, timings=row)
 
 
 class Handler(BaseHTTPRequestHandler):
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError):
+            # A client can leave while queued behind another completion.
+            self.close_connection = True
+
     def setup(self):
         super().setup()
         self.connection.settimeout(30)
@@ -158,14 +207,36 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path != "/v1/chat/completions":
             return self.error(404, "unknown endpoint")
+        started = False
+
+        def event(value):
+            nonlocal started
+            if not started:
+                started = True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+            data = json.dumps(value) if value is not None else "[DONE]"
+            self.wfile.write(("data: " + data + "\n\n").encode())
+            self.wfile.flush()
+
         try:
             size = int(self.headers.get("Content-Length", 0))
             if not 0 < size <= 1048576:
                 fail("expected 1 to 1048576 bytes")
-            result = self.server.runner.complete(json.loads(self.rfile.read(size)))
+            result = self.server.runner.complete(json.loads(self.rfile.read(size)), event)
+            if started:
+                return event(None)
         except (ValueError, RecursionError) as exc:
+            if started:
+                event(dict(error=dict(message=str(exc), code=400)))
+                return event(None)
             return self.error(400, str(exc))
-        except (RuntimeError, BrokenPipeError) as exc:
+        except (RuntimeError, OSError) as exc:
+            if started:
+                return
             return self.error(503, str(exc))
         self.reply(200, result)
 
@@ -203,7 +274,7 @@ def main():
     parser.add_argument("--model-dir", required=True, type=Path)
     parser.add_argument("--runner", type=Path, default=Path("build/glimmer_runner"))
     parser.add_argument("--gpus", type=int, choices=(1, 2, 4), default=1)
-    parser.add_argument("--capacity", type=int, default=12288)
+    parser.add_argument("--capacity", "--max-context", type=int, default=12288)
     parser.add_argument("--max-tokens", type=int, default=2048)
     parser.add_argument("--reasoning-effort", choices=EFFORTS, default="low")
     parser.add_argument("--cvec", type=Path)

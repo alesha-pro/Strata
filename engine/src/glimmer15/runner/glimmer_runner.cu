@@ -114,6 +114,10 @@ __global__ void advance_serial(d::State *s,const int *target,d::RoundOutput *out
 __device__ d::Candidate win(d::Candidate x,d::Candidate y){
     return (x.score>y.score||(x.score==y.score&&x.id<y.id))?x:y;
 }
+__global__ void softcap(float* x,int n){
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<n)x[i]=20.f*tanhf((float(B(x[i]))*0.19611613513818404f)/20.f);
+}
 __global__ void greedy(const float *x,d::Candidate *hits,int n,int offset){
     int t=threadIdx.x;
     d::Candidate a{-INFINITY,INT_MAX};
@@ -188,6 +192,40 @@ struct Layer {l::Weight q,k,v,gate,o,g,u,down;};
 struct Rank: t::Linear {
     int id,n,na,split=1,subgroup=8,tile=64,blocks=8;
     int head_rows=0;
+    bool collect_logits=false;
+    // Absolute prompt rows, layer-major inside each host page. Global
+    // attention already has linear storage on the device. The two local
+    // rings wrap independently and decode can overwrite both completely.
+    vector<std::unique_ptr<char[]>> history;
+    void transfer(int from,int to,bool restore){
+        int row_bytes=cfg.heads==32?512:256;
+        constexpr int draft_bytes=d::K*sizeof(B);
+        while(from<to){
+            int page=from/d::W,off=from%d::W;
+            int count=std::min({to-from,d::W-off,t::ring-from%t::ring});
+            if(int(history.size())<=page){
+                require(!restore&&page==int(history.size()),"missing prompt page");
+                history.emplace_back(new char[d::W*(78*row_bytes+10*draft_bytes)]);
+            }
+            char* base=history[page].get();
+            auto copy=[&](void* device,int ring,int bytes){
+                auto gpu=static_cast<char*>(device)+(from%ring)*bytes;
+                auto cpu=base+off*bytes;
+                if(restore)CU(cudaMemcpy(gpu,cpu,count*bytes,cudaMemcpyHostToDevice));
+                else CU(cudaMemcpy(cpu,gpu,count*bytes,cudaMemcpyDeviceToHost));
+                base+=d::W*bytes;
+            };
+            for(int i=0;i<52;i++)if(i%4!=3){
+                copy(w.keys[i],t::ring,row_bytes);
+                copy(w.values[i],t::ring,row_bytes);
+            }
+            for(int i=0;i<5;i++){
+                copy(cache[i].key,d::W,draft_bytes);
+                copy(cache[i].value,d::W,draft_bytes);
+            }
+            from+=count;
+        }
+    }
     bool skip_head=false,rsag=false,tune=false,canonical=true;
     int batch=16,dp=1,allocation=0;
     bool fast_draft=env("GLIMMER_FAST_DRAFT",1);
@@ -329,10 +367,10 @@ struct Rank: t::Linear {
         w.state=mem.alloc<t::State>(1);w.res=b(H);w.branch=b(H);w.x=b(std::max(ff,H));
         w.q=b(q);w.k=b(kv);w.v=b(kv);w.gate=b(q);w.g=b(ff);w.up=b(ff);w.taps=b(5*H);
         w.z={mem.alloc<signed char>(batch*I),mem.alloc<half>(batch),mem.alloc<int>(batch*80),mem.alloc<float>(batch),0};
-        w.partial=mem.alloc<t::Partial>(size_t(batch)*cfg.heads*((std::max(capacity,t::ring+cfg.chunk)+cfg.chunk-1)/cfg.chunk));
+
         concat=b(std::max({ff*2,q*2+kv*2,5*H}));
         sum=mem.alloc<float>(batch*H);tmp=mem.alloc<float>(batch*H);
-        logits=mem.alloc<float>(((teacher||save)?16:2)*V/n);hits=mem.alloc<d::Candidate>(16);
+        logits=mem.alloc<float>(16*V/n);hits=mem.alloc<d::Candidate>(16);
         prompt=mem.alloc<int>(capacity);halves=mem.alloc<int>(batch*4);
         buf=mem.alloc<d::Scratch>(1);state=mem.alloc<d::State>(1);
         cache=mem.alloc<d::Cache>(5);out=mem.alloc<d::RoundOutput>(1);
@@ -340,6 +378,18 @@ struct Rank: t::Linear {
         scratch=mem.alloc<char>(size);
         CU(cudaMemset(hits,0,sizeof(*hits)*16));CU(cudaMemset(w.z.amax,0,64));
         init_draft(dr);
+        require(cfg.chunk==128||cfg.chunk==256||cfg.chunk==512||cfg.chunk==1024,"attention chunk");
+        int splits=(std::max(capacity,t::ring+cfg.chunk)+cfg.chunk-1)/cfg.chunk;
+        size_t partials=size_t(batch)*cfg.heads*splits;
+        if(capacity>32768){
+            // Check each rank after packing, before allocating the large
+            // split workspace. Leave room for graph instantiation.
+            size_t available,total;
+            CU(cudaMemGetInfo(&available,&total));
+            require(available>=partials*sizeof(t::Partial)+(256ULL<<20),
+                    "insufficient free VRAM on rank "+std::to_string(id)+", lower --max-context");
+        }
+        w.partial=mem.alloc<t::Partial>(partials);
         cerr<<"rank "<<id<<" device bytes "<<mem.bytes<<"\n";
     }
     void select_method(string method,int width){
@@ -445,12 +495,13 @@ struct Rank: t::Linear {
             }
             mark("head");j.w[0]=head;j.base_id=id*head.l.n;
             if(m>=3){
-                if(teacher||save)j.out=logits;
+                if(teacher||save||(collect_logits&&head_rows))j.out=logits;
                 j.head=l::Head::greedy;j.top=reinterpret_cast<l::Hit*>(hits);
                 run(j,st);
             }else{
                 j.out=logits;run(j,st);
                 greedy<<<m,1024,0,st>>>(logits,hits,head.l.n,j.base_id);
+                if(collect_logits)softcap<<<(m*head.l.n+255)/256,256,0,st>>>(logits,m*head.l.n);
             }
             if(n>1){mark("comm");c::merge(full,hits,hits,false,st);}
             mark("commit");
@@ -606,7 +657,7 @@ struct Rank: t::Linear {
         CU(cudaMemcpyAsync(host,out,sizeof(*out),cudaMemcpyDeviceToHost,stream));
         mark("end");
     }
-    void reset(const vector<int>& ids,int tokens,string precision,string wire_name){
+    void reset(const vector<int>& ids,int tokens,string precision,string wire_name,int cached=0){
         use();
         if(precision=="a8")mode=int8;
         else if(precision=="mix")mode=mixed;
@@ -622,11 +673,13 @@ struct Rank: t::Linear {
         cfg.wide_a8=mode==mixed&&pp_rows=="a8";
         cfg.no_quant=mode==bf16;cfg.no_row_quant=mode==mixed||mode==bf16;
         engine=std::make_unique<t::Engine>(cfg,w,*this);
-        d::State init{0,0,0,tokens-1,0,0};
+        d::State init{0,cached,0,tokens-1,0,0};
         CU(cudaMemcpy(state,&init,sizeof(init),cudaMemcpyHostToDevice));
-        CU(cudaMemset(w.state,0,sizeof(t::State)));
+        t::State target{cached,0,0,0};
+        CU(cudaMemcpy(w.state,&target,sizeof(target),cudaMemcpyHostToDevice));
+        if(cached)transfer(std::max(0,cached-d::W),cached,true);
         if(save)CU(cudaMemset(cache,0,5*sizeof(d::Cache)));
-        CU(cudaMemcpy(prompt,ids.data(),ids.size()*4,cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(prompt+cached,ids.data()+cached,(ids.size()-cached)*4,cudaMemcpyHostToDevice));
         CU(cudaDeviceSynchronize());
         pre.reset();early.reset();tail.reset();decode.reset();clear_trace();
     }
@@ -748,7 +801,16 @@ struct Session {
         require(dst.good()&&written==test.tokens,"teacher output size");
         cout<<name<<" "<<tag<<" rows="<<written<<std::endl;
     }
-    void run(const Case& test){
+    vector<int> previous;
+    void run(const Case& test,Options* options=nullptr){
+        bool resident=options!=nullptr;
+        bool sampling=resident&&options->temperature>0;
+        const char* audit=resident?getenv("GLIMMER_STDIO_LOGITS"):nullptr;
+        int cached=0;
+        if(resident&&options->reuse){
+            int limit=std::min(previous.size(),test.ids.size()-1);
+            while(cached<limit&&previous[cached]==test.ids[cached])++cached;
+        }
         bool directed=ranks.front()->directed;
         require(!directed||(mesh.nr==1&&test.mode=="graph"&&!getenv("GLIMMER_TEACHER")&&
                 int(test.ids.size())>test.tokens),"invalid acceptance replay");
@@ -762,21 +824,25 @@ struct Session {
             r.select_method(test.pp_method,test.pp_tile);
         });
         require(batch==16||batch==64||batch==128||batch==256||batch==512,"prefill limit");
-        while(batch>128&&p<batch)batch/=2;
-        int chunks=(p-1)/batch,last=p-chunks*batch;
+        int suffix=p-cached;
+        while(batch>128&&suffix<batch)batch/=2;
+        int chunks=(suffix-1)/batch,last=suffix-chunks*batch;
         // Pack a short ragged tail into one causal 128-row block. Never
         // overwrite a live draft-ring slot by speculatively padding it.
         int pad=batch>128&&last>64&&last<128&&p+128-last<=std::min(d::W,ranks[0]->allocation)
                 &&env("GLIMMER_PP_PAD",1)?128-last:0;
         int tail=last==batch||pad?0:(last-1)/16;
         last-=16*tail;
-        int early=(!serial&&!getenv("GLIMMER_AUDIT")&&!env("GLIMMER_NO_DRAFT_SKIP",0))?std::max(0,(p-d::W)/batch):0;
+        int early=(!resident&&!serial&&!getenv("GLIMMER_AUDIT")&&!env("GLIMMER_NO_DRAFT_SKIP",0))?std::max(0,(p-d::W)/batch):0;
         auto input=test.ids;
         if(pad)input.resize(input.size()+pad,200018);
         if(directed)input.resize(input.size()+16,200018);
         cerr<<"case "<<test.topology<<" "<<test.mode<<" "<<test.precision<<" "<<test.wire<<" "<<test.path<<" p="<<p<<"\n";
         double origin=now();
-        each([&](Rank& r){r.reset(input,test.tokens,test.precision,test.wire);});
+        each([&](Rank& r){
+            r.collect_logits=sampling||audit;
+            r.reset(input,test.tokens,test.precision,test.wire,cached);
+        });
         // Compile only the partitions reachable in the current interval.
         // Shrinking the grid does not change split boundaries or cache indices.
         int limit=ranks[0]->cfg.bucket;
@@ -795,8 +861,8 @@ struct Session {
         };
         each([&](Rank& r){
             if(early)r.capture(r.early,[&]{r.prefill(batch,false,false);});
-            if(chunks>early)r.capture(r.pre,[&]{r.prefill(batch,false,!serial);});
-            if(tail)r.capture(r.tail,[&]{r.prefill(16,false,!serial);});
+            if(chunks>early)r.capture(r.pre,[&]{r.prefill(batch,false,resident||!serial);});
+            if(tail)r.capture(r.tail,[&]{r.prefill(16,false,resident||!serial);});
             if(graph)capture_decode(r);
         });
         std::ofstream trace;
@@ -813,21 +879,41 @@ struct Session {
         };
         double begin=now();
         if(mesh.nr>1)cerr<<"captured; prefill "<<chunks<<" full chunks + "<<last<<" rows\n";
+        // All supported widths divide the draft window. Copy each
+        // complete window before the next chunk can wrap over it.
+        int saved=cached;
+        auto snapshot=[&](int end){
+            // Synchronize all ranks before any blocking host copy.
+            sync();
+            each([&](Rank& r){r.transfer(saved,end,false);});
+            saved=end;
+        };
         for(int i=0;i<chunks+tail;i++){
             each([&](Rank& r){CU((i<early?r.early:i<chunks?r.pre:r.tail)->replay(r.stream));});
             capture_taps();
+            int end=cached+std::min(i+1,chunks)*batch+std::max(0,i+1-chunks)*16;
+            if(resident&&end-saved==d::W)snapshot(end);
             if(i==0||i%8==7){sync();if(!i)mesh.verify();}
         }
         sync();
         each([&](Rank& r){
             r.profiling=!r.id&&env("GLIMMER_PP_PROFILE",0);
-            r.mark("verify");r.prefill(last+pad,true,!serial,pad);r.mark("end");
+            r.mark("verify");r.prefill(last+pad,true,resident||!serial,pad);
+            // Short tails normally enter the draft ring only in the next
+            // proposal. Materialize them even for a one-token response.
+            if(resident&&last+pad<=16)
+                CU(d::append(r.model,r.ops,r.state,r.w.taps,r.cache,r.buf,r.stream));
+            r.mark("end");
             if(r.profiling){r.sync();r.stages();r.clear_trace();}
             r.profiling=false;
         });
         sync();
         capture_taps();
         if(mesh.nr>1)cerr<<"prefill complete\n";
+        if(resident){
+            snapshot(p);
+            previous=test.ids;
+        }
         int first=ranks[0]->anchor();
         each([&](Rank& r){require(r.anchor()==first,"TP anchor disagreement");});
         mesh.verify();
@@ -846,8 +932,41 @@ struct Session {
             }
             f.close();require(f.good(),"prefill output");
         }
+        vector<float> scores;
+        auto select=[&](int row,int greedy_id){
+            if(!sampling&&!(audit&&scores.empty()))return greedy_id;
+            scores.resize(V);
+            each([&](Rank& r){
+                int width=V/r.n;
+                CU(cudaMemcpy(scores.data()+r.id*width,r.logits+row*width,
+                              width*sizeof(float),cudaMemcpyDeviceToHost));
+            });
+            if(audit&&!sampling){
+                std::ofstream f(audit,std::ios::binary|std::ios::app);
+                f.write(reinterpret_cast<char*>(scores.data()),V*sizeof(float));
+                require(f.good(),"logit output");
+            }
+            if(!sampling)return greedy_id;
+            int selected=options->sample(scores);
+            each([&](Rank& r){
+                CU(cudaMemcpyAsync(&r.state->anchor,&selected,sizeof(int),cudaMemcpyHostToDevice,r.stream));
+                r.sync();
+            });
+            return selected;
+        };
+        auto emit=[&](const int* data,int count){
+            if(!resident||!options->stream)return true;
+            cout<<"{\"delta\":[";
+            for(int i=0;i<count;i++)cout<<(i?",":"")<<data[i];
+            cout<<"]}"<<std::endl;
+            if(!options->feedback)return true;
+            string reply;
+            return std::getline(std::cin,reply)&&reply=="next";
+        };
+        first=select(std::min(16,last)-1,first);
         vector<int> ids{first};int rounds=0;
-        while(int(ids.size())<test.tokens&&ids.back()!=200001&&ids.back()!=200008){
+        bool proceed=emit(&first,1);
+        while(proceed&&int(ids.size())<test.tokens&&ids.back()!=200001&&ids.back()!=200008){
             int need=p+int(ids.size())-1+(serial?1:16);
             if(need>live){
                 live=bucket(need);
@@ -877,8 +996,10 @@ struct Session {
                 require(a.count>0&&a.count<=16&&a.count==b.count&&a.pos==b.pos&&
                        std::equal(a.emitted_ids,a.emitted_ids+a.count,b.emitted_ids),"TP result mismatch");
             }
+            if(sampling)a.emitted_ids[0]=select(0,a.emitted_ids[0]);
             ids.insert(ids.end(),a.emitted_ids,a.emitted_ids+a.count);
-            ++rounds;if(a.stop_flag)break;
+            proceed=emit(a.emitted_ids,a.count);
+            ++rounds;if(!sampling&&a.stop_flag)break;
         }
         double end=now();
         each([&](Rank& r){r.validate(p+ids.size()-1);});mesh.verify();
@@ -892,8 +1013,8 @@ struct Session {
         double sec=end-started;
         cout<<"{\"tp\":\""<<test.topology<<"\",\"mode\":\""<<test.mode<<"\",\"precision\":\""<<test.precision
             <<"\",\"wire\":\""<<test.wire<<"\",\"prompt\":\""<<std::filesystem::path(test.path).filename().string()
-            <<"\",\"n\":"<<p<<",\"draft_tp\":"<<ranks[0]->dp<<",\"prefill\":"<<batch<<",\"pp_s\":"<<(started-begin)<<",\"setup_s\":"<<(begin-origin)<<",\"wall_s\":"<<(end-origin)<<",\"seconds\":"<<sec
-            <<",\"tok_s\":"<<(ids.size()-1)/sec<<",\"rounds\":"<<rounds<<",\"tau\":"<<double(ids.size()-1)/std::max(rounds,1)
+            <<"\",\"n\":"<<p<<",\"cached_tokens\":"<<cached<<",\"draft_tp\":"<<ranks[0]->dp<<",\"prefill\":"<<batch<<",\"pp_s\":"<<(started-begin)<<",\"setup_s\":"<<(begin-origin)<<",\"wall_s\":"<<(end-origin)<<",\"seconds\":"<<sec
+            <<",\"tok_s\":"<<(sec>0?(ids.size()-1)/sec:0)<<",\"rounds\":"<<rounds<<",\"tau\":"<<double(ids.size()-1)/std::max(rounds,1)
             <<",\"ms\":"<<sec*1000/std::max(rounds,1)<<",\"ids\":[";
         for(size_t i=0;i<ids.size();++i)cout<<(i?",":"")<<ids[i];
         cout<<"]}"<<std::endl;
@@ -913,7 +1034,7 @@ int main(int argc,char** argv){
         for(int i=1;i<argc;i++){
             string key=argv[i];
             if(key=="--serve-stdio")serve=true;
-            else if(key=="--gpus"||key=="--capacity"){
+            else if(key=="--gpus"||key=="--capacity"||key=="--max-context"){
                 require(++i<argc,"missing "+key+" value");
                 size_t used=0;
                 int value=std::stoi(argv[i],&used);
@@ -935,7 +1056,7 @@ int main(int argc,char** argv){
         vector<Case> tests;int cap=32;
         if(serve){
             require(devices==1||devices==2||devices==4,"invalid device count");
-            require(capacity>=32&&capacity<=32768,"capacity must be in [32,32768]");
+            require(capacity>=32&&capacity<=65536,"capacity must be in [32,65536]");
             require(!getenv("GLIMMER_TEACHER")&&!getenv("GLIMMER_AUDIT")&&!getenv("GLIMMER_PP_SAVE")
                     &&!env("GLIMMER_REPLAY_ACCEPTANCE",0),"disable diagnostics for stdio");
             if(devices>1)setenv("GLIMMER_DRAFT_TP","2",0);
@@ -962,11 +1083,13 @@ int main(int argc,char** argv){
             while(std::getline(std::cin,line)){
                 Case request{std::to_string(devices),"graph",devices==1?"a8":"mix",
                              devices==1?"fp32":"bf16","stdio",0};
-                if(!parse_request(line,capacity,V,request.ids,request.tokens)){
-                    cout<<"{\"error\":\"invalid ids, max_tokens or capacity\"}"<<std::endl;
+                Options options;
+                if(!parse_request(line,capacity,V,request.ids,request.tokens,&options)){
+                    cout<<"{\"error\":\"invalid ids, output budget, capacity or sampling options\"}"<<std::endl;
                     continue;
                 }
-                session.run(request);
+                if(options.temperature>0)request.mode="serial";
+                session.run(request,&options);
             }
             return 0;
         }

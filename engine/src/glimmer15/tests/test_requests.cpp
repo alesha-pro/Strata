@@ -19,6 +19,25 @@ int main() try {
     if(!parse(R"({"ids":[0],"max_tokens":1})") || tokens!=1 || ids.size()!=1)
         throw std::runtime_error("state after invalid input");
 
+    glimmer::Options options;
+    auto opts=[&](std::string fields){
+        return glimmer::parse_request(R"({"ids":[1],"max_tokens":1,)"+fields+"}",32,4,ids,tokens,&options);
+    };
+    for(auto s:{R"("stream":1)", R"("feedback":true)", R"("temperature":-1)",
+                R"("top_k":5)", R"("top_k":-1)", R"("seed":2.5)", R"("min_p":1.1)",
+                R"("reuse":0)", R"("top_p":0)", R"("unknown":false)"}){
+        if(opts(s))throw std::runtime_error("invalid option accepted");
+    }
+    if(!opts(R"("stream":true,"feedback":true,"reuse":false,"temperature":1,"seed":-1,"top_k":1)")
+       || !options.feedback || options.reuse || options.sample({1,2,5,4})!=2)
+        throw std::runtime_error("stream or top-k");
+    for(auto s:{R"("temperature":1,"min_p":0.9)",R"("temperature":1,"top_p":0.1)"}) {
+        if(!opts(s)||options.top_k||options.stream||!options.reuse)
+            throw std::runtime_error("options reset");
+        for(int i=0;i<32;i++)
+            if(options.sample({1,2,5,4})!=2)throw std::runtime_error("sample filter");
+    }
+
     glimmer::Control v;
     v.load("","0.25","51:51");
     if(v.first!=51 || v.last!=51 || v.scale!=0.25f || !v.directions.empty())
