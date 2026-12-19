@@ -19,8 +19,8 @@ inline unsigned w2_3090_mask() {
     if (dev != last) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return 0;
-        match = prop.major == 8 && prop.minor == 6 &&
-                prop.multiProcessorCount == 82;
+        match = (prop.major == 8 && prop.minor == 6 && prop.multiProcessorCount == 82) ||
+                (prop.major == 8 && prop.minor == 9 && prop.multiProcessorCount >= 120);
         last = dev;
     }
     return match ? requested : 0u;

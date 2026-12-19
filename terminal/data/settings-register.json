@@ -43685,6 +43685,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MMVQ_IL_891",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 4602,
+     "backend": "cuda-hip",
+     "fn": "il_env_on"
+    }
+   ],
+   "parse": "bool",
+   "default_state": "on",
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/SETTINGS.md:315"
+   ],
+   "first_commit": "ab72e5fc6",
+   "first_date": "2026-12-19",
+   "since": "",
+   "last_commit": "ab72e5fc6",
+   "last_date": "2026-12-19",
+   "status": "default",
+   "owner": "kernels/cuda",
+   "note": "RTX 4090 (sm_89, 120+ SMs) interleaved MMVQ row table; =0 falls back to kIlRows_89",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MMVQ_IL_PF",
    "backends": [
     "cuda-hip"

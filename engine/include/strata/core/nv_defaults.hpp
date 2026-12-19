@@ -36,6 +36,12 @@ constexpr uint64_t kAdaptFetchLowVramBytes = 13ull << 30;
 /// (cudaDeviceProp::totalGlobalMem; 0 = unknown, which is no).  Not about the environment: the off switches are in nv_default_env.
 bool adapt_fetch_default_card(int major, int minor, uint64_t vram_bytes);
 
+/// Whether a CUDA card is in the Ampere sm_86 / Ada sm_89 class for bit-exact Qwen4 (q4_lite) grouped batching and
+/// prefill KV-lending defaults (RTX 30xx Ampere + RTX 40xx Ada).
+inline bool q4_ampere_ada_cc(int major, int minor) {
+    return major == 8 && (minor == 6 || minor == 9);
+}
+
 /// The environment settings that are the defaults of a card with compute capability major.minor (raw, as the driver reports it);
 /// empty for every other card and when its off switch is 0.
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor);

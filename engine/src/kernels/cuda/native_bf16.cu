@@ -1,4 +1,5 @@
 #include "strata/core/bw_dense_defaults.hpp"
+#include "strata/core/nv_defaults.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -420,7 +421,7 @@ static bool mmvf_rows16_on() {
             (void) cudaGetLastError();
             return false;
         }
-        return ma == 8 && mi == 6;
+        return strata::core::q4_ampere_ada_cc(ma, mi);
     });
 }
 #endif

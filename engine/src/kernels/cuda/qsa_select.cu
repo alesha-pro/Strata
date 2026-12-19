@@ -2,6 +2,7 @@
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/core/nv_defaults.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/kernels/window_limits.hpp"
@@ -1697,7 +1698,7 @@ bool scores_wide_on() {   // dec2: CUDA sm_86 (STRATA_QSA_SCORES_WIDE=0: off)
             (void) cudaGetLastError();
             return false;
         }
-        return ma == 8 && mi == 6;
+        return strata::core::q4_ampere_ada_cc(ma, mi);
     });
 }
 #endif

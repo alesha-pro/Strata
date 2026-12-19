@@ -8230,7 +8230,7 @@ int main(int argc, char** argv) {
             if (!on && (!kl_set || kl[0] == '1')) {
                 int dev = -1, major = 0, minor = 0;
                 const bool sm86 = cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                                  cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && major == 8 && minor == 6;
+                                  cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && strata::core::q4_ampere_ada_cc(major, minor);
                 (void) cudaGetLastError();
                 // serve too (STRATA_SERVE_KV_LEND=0 keeps serve on its slot loans): a request's prompt buffers go in the K/V cells
                 // past its prompt and answer, as a generate run's do (the serve read's `lend` below)
@@ -8484,7 +8484,7 @@ int main(int argc, char** argv) {
         if (o.batch <= 0 || (batch_mtp && batch_mtp_slots <= 0) || batch_df2_wanted || !stages.empty() || o.batch_groups > 1 || multi_gpu) return false;
         int dev = -1, major = 0, minor = 0;
         const bool sm86 = cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                          cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && major == 8 && minor == 6;
+                          cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && strata::core::q4_ampere_ada_cc(major, minor);
         (void) cudaGetLastError();
         return sm86 && strata::core::q4_opt_enabled() && kBatchWindowMaxT >= 1 + kBlkK + 1;
 #endif
@@ -25613,7 +25613,7 @@ int main(int argc, char** argv) {
                 if (lend_free_mib < 0) return false;
                 int dev = -1, major = 0, minor = 0;
                 const bool sm86 = cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                                  cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && major == 8 && minor == 6;
+                                  cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && strata::core::q4_ampere_ada_cc(major, minor);
                 (void) cudaGetLastError();
                 const bool ok = sm86 && strata::core::q4_opt_enabled();
                 if (!ok)

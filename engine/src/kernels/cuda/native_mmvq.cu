@@ -1708,7 +1708,7 @@ __global__ void q8_v70_kernel(const typename F::Block* __restrict__ w_, const Q8
                               int n_in, int n_out, const typename F::Block* __restrict__ w2 = nullptr, float* __restrict__ y2 = nullptr) {
     static_assert(F::BPI == 32 && F::T == 4, "the Q8_0 traits' thread layout");
     static_assert(NCOLS >= 2 && NCOLS <= 4 && NIT >= 2 && NIT <= 8, "q8_v70_launch's instantiations");
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 700 && __CUDA_ARCH__ != 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 700 && __CUDA_ARCH__ != 860 && __CUDA_ARCH__ != 890
     (void) w_; (void) x; (void) y_; (void) n_in; (void) n_out; (void) w2; (void) y2;
 #else
     constexpr int ROWS = 2;
@@ -1780,7 +1780,7 @@ bool q8_v70_on() {
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        cap[dev] = !ok ? 1 : (maj == 7 && mnr == 0) ? 2 : (maj == 8 && mnr == 6) ? 3 : 1;
+        cap[dev] = !ok ? 1 : (maj == 7 && mnr == 0) ? 2 : (maj == 8 && mnr == 6) ? 3 : (maj == 8 && mnr == 9) ? 4 : 1;
         if (cap[dev] != 1) {   // the body is compiled for sm_70 / sm_86 only: the code this card runs must come from that
             // architecture (an sm_80 cubin or compute_80 PTX on a 3090 holds the empty body); ptxVersion is the virtual
             // architecture the card's code was compiled from (binaryVersion would read 86 after a compute_80 JIT)
@@ -1796,7 +1796,7 @@ bool q8_v70_on() {
                                                             "(bitwise the default kernel)\n", dev);
     }
     if (cap[dev] == 1) return false;
-    if (g_q8v_force == 1 || (env == 1 && cap[dev] == 2)) return true;   // tests; Volta's opt-in
+    if (g_q8v_force == 1 || (env == 1 && (cap[dev] == 2 || cap[dev] == 4))) return true;   // tests; Volta / Ada opt-in
     return cap[dev] == 3 && strata::core::q4_opt_enabled();   // sm_86 (unset or =1): the measured rule, the Qwen4 path only
 }
 template<typename F, int NCOLS>
@@ -4348,6 +4348,15 @@ constexpr IlRows kIlRows_89[] = {
     {14, {{0, 0, 0, 0, 0}, {0, 0, 1, 0, 0}, {0, 0, 0, 1, 1}}},   // Q6_K
     {11, {{0, 0, 1, 0, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}}},   // Q3_K
 };
+// RTX 4090 / RTX 6000 Ada class (sm_89 with 120+ SMs, il_cc key 891): read off mmvq_il_parity --bench --emit-table --rounds 3
+// on an RTX 4090 (128 SMs); bitwise equal to native_mmvq. STRATA_MMVQ_IL_891=0 falls back to kIlRows_89.
+constexpr IlRows kIlRows_891[] = {
+    {23, {{0, 0, 0, 0, 0}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}}},   // IQ4_XS
+    {12, {{0, 0, 4, 2, 2}, {0, 1, 0, 1, 1}, {0, 2, 1, 1, 1}}},   // Q4_K
+    {13, {{0, 0, 1, 1, 0}, {0, 0, 1, 1, 0}, {0, 1, 2, 1, 2}}},   // Q5_K
+    {14, {{0, 0, 0, 0, 0}, {0, 0, 2, 0, 0}, {0, 0, 4, 2, 0}}},   // Q6_K
+    {11, {{0, 1, 2, 1, 2}, {0, 1, 2, 1, 1}, {0, 1, 2, 1, 2}}},   // Q3_K
+};
 // sm_80: read off mmvq_il_parity --bench --emit-table on a CMP 170HX (GA100, 70 SMs, HBM2e 1.5 TB/s), the same 3% rule;
 // bitwise equal to native_mmvq (the tool checks every case).
 constexpr IlRows kIlRows_80[] = {
@@ -4424,10 +4433,18 @@ constexpr IlRows58 kIlRows58_861[] = {   // RTX 3090 (sm_86, 82 SMs); rows 4 run
     {14, {{0, 4, 4, 2, 2}, {0, 2, 2, 4, 4}, {0, 2, 2, 2, 2}, {0, 2, 4, 2, 2}}},   // Q6_K
     {11, {{0, 2, 2, 2, 2}, {0, 4, 4, 2, 4}, {0, 4, 4, 4, 1}, {1, 2, 2, 2, 2}}},   // Q3_K
 };
+constexpr IlRows58 kIlRows58_891[] = {   // RTX 4090 (sm_89, 128 SMs); rows 4 runs as 2 at 5+ cols
+    {23, {{0, 4, 2, 2, 4}, {0, 4, 4, 4, 2}, {0, 2, 4, 1, 1}, {0, 4, 1, 1, 1}}},   // IQ4_XS
+    {12, {{0, 1, 1, 1, 1}, {0, 2, 4, 1, 1}, {0, 2, 4, 2, 2}, {0, 2, 4, 1, 1}}},   // Q4_K
+    {13, {{0, 1, 4, 1, 2}, {0, 2, 2, 1, 4}, {0, 4, 2, 2, 2}, {0, 2, 1, 1, 1}}},   // Q5_K
+    {14, {{0, 0, 1, 4, 1}, {0, 1, 2, 4, 4}, {0, 4, 4, 4, 2}, {0, 1, 1, 2, 4}}},   // Q6_K
+    {11, {{0, 2, 2, 4, 2}, {0, 0, 1, 1, 1}, {0, 0, 1, 1, 4}, {0, 1, 4, 4, 4}}},   // Q3_K
+};
 constexpr Il58Arch kIl58Arch[] = {
     {70, kIlRows58_70, sizeof(kIlRows58_70) / sizeof(IlRows58)},
     {80, kIlRows58_80, sizeof(kIlRows58_80) / sizeof(IlRows58)},
     {861, kIlRows58_861, sizeof(kIlRows58_861) / sizeof(IlRows58)},     // an 8.6 card with 80+ SMs (il_cc)
+    {891, kIlRows58_891, sizeof(kIlRows58_891) / sizeof(IlRows58)},     // an 8.9 card with 120+ SMs (il_cc)
     {120, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},
     {1201, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},   // a 12.0 card with 80+ SMs (il_cc)
 };
@@ -4466,6 +4483,7 @@ constexpr Il1Arch kIl1Arch[] = {
     {86, kIl1Rows_86, sizeof(kIl1Rows_86) / sizeof(Il1Rows)},
     {861, kIl1Rows_86, sizeof(kIl1Rows_86) / sizeof(Il1Rows)},
     {89, kIl1Rows_89, sizeof(kIl1Rows_89) / sizeof(Il1Rows)},   // Ada: the RTX 4070 and 4080 agree
+    {891, kIl1Rows_89, sizeof(kIl1Rows_89) / sizeof(Il1Rows)},  // RTX 4090 (sm_89, 120+ SMs)
 };
 bool il_env_on(const char* name) {
     const char* v = std::getenv(name);
@@ -4491,6 +4509,7 @@ constexpr IlArch kIlArch[] = {
     {86, kIlRows_86, sizeof(kIlRows_86) / sizeof(IlRows)},   // 143-dense: RTX A4000 with the real shapes (Q3_K added)
     {861, kIlRows_861, sizeof(kIlRows_861) / sizeof(IlRows)},   // RTX 3090 / A6000 class (sm_86, 80+ SMs)
     {89, kIlRows_89, sizeof(kIlRows_89) / sizeof(IlRows)},   // Ada: the cells where an RTX 4070 and an RTX 4080 agree
+    {891, kIlRows_891, sizeof(kIlRows_891) / sizeof(IlRows)},   // RTX 4090 / RTX 6000 Ada class (sm_89, 120+ SMs)
     // 147-verify: RTX PRO 5000 Blackwell (110 SMs).  Only 12.0 cards with 80+ SMs (il_cc's 1201) take it: the shared table
     // was measured on an RTX 5070 (48 SMs) and stays that card's
     {1201, kIlRows_120, sizeof(kIlRows_120) / sizeof(IlRows)},
@@ -4580,6 +4599,9 @@ int il_cc() {
         if (cc[dev] == 86 && il_env_on("STRATA_MMVQ_IL_861") &&
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms >= 80)
             cc[dev] = 861;
+        if (cc[dev] == 89 && il_env_on("STRATA_MMVQ_IL_891") && il_89_opt_in() &&
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms >= 120)
+            cc[dev] = 891;
         // STRATA_MMVQ_IL_SM80=0: an sm_80 card takes the shared table as before kIlRows_80 (A/B)
         if (cc[dev] == 80 && !strata::sm80_default_on(std::getenv("STRATA_MMVQ_IL_SM80"), strata::qwen_defaults_026())) cc[dev] = 81;   // =0 or STRATA_DEFAULTS=026
         if (cc[dev] == 72) cc[dev] = 70;   // Jetson Xavier (sm_72) uses the Volta (sm_70) interleaved tables

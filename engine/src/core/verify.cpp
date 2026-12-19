@@ -5,6 +5,7 @@
 #define STRATA_VERIFY_HGL 1
 #endif
 #include "strata/core/batch_rows.hpp"
+#include "strata/core/nv_defaults.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -468,7 +469,7 @@ static bool batch_dev_sm86(int dev) {
             (void) cudaGetLastError();
             return false;
         }
-        return major == 8 && minor == 6;
+        return strata::core::q4_ampere_ada_cc(major, minor);
     });
 }
 static int batch_gdn_groups_max(int dev) {

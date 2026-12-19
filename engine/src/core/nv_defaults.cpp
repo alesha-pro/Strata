@@ -114,6 +114,17 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
             {"STRATA_PREFILL_CPU_SHARE_MAX", "6144"},
         };
+#ifdef STRATA_Q4_OPT
+        // Qwen4-35B-A3B (q4_lite build only, RTX 4090 / sm_89): bit-exact unroll + continuous-batching
+        // mixer/QSA/slot-run switches (matching sm_86 and sm_120). STRATA_Q4_OPT=0, STRATA_SM89_PERF=0,
+        // STRATA_DEFAULTS=026, or explicit env vars override these.
+        if (strata::core::q4_opt_enabled()) {
+            t.push_back({"STRATA_SMALL_UNR", "3"});
+            t.push_back({"STRATA_BATCH_SIDE_MIXER", "1"});
+            t.push_back({"STRATA_BATCH_QSA_STREAM_OPT", "1"});
+            t.push_back({"STRATA_BATCH_SLOT_RUNS", "1"});
+        }
+#endif
         if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
     } else if (mj == 12 && mn == 0) {
