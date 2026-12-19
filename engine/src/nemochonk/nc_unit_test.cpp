@@ -1178,6 +1178,20 @@ static bool test_live_cache() {
     p.rows=127;
     p.observe(ids,1,1,false);
     ok &= p.heat[3]==1 && p.heat[2]==2;
+    {
+        live::Policy sp;
+        sp.rows = 1;
+        std::vector<int> smap(512, -1), sslots = {0, 1};
+        smap[0] = 0; smap[1] = 1;
+        std::vector<int> pids;
+        std::vector<float> pscores;
+        for (int e = 2; e < 62; ++e) { pids.push_back(e); pscores.push_back(0.1f); }
+        pids.push_back(55); pscores.push_back(0.9f);
+        pids.push_back(55); pscores.push_back(0.95f);
+        int vic = -1;
+        int chosen = sp.sp_choose_prefetch(pids.data(), pscores.data(), (int)pids.size(), smap, sslots, vic);
+        ok &= (chosen == 55 && vic >= 0 && vic < 2);
+    }
     cudaStreamDestroy(copy); cudaStreamDestroy(stream); cudaEventDestroy(ready);
     cudaFree(pool); cudaFree(slab); cudaFreeHost(host);
     std::printf("[PASS/CHECK] Live freeze, budget, eviction, D2D slab, delayed H2D, decay exact=%d\n",int(ok));
