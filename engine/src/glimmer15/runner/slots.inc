@@ -35,7 +35,37 @@ struct SlotRank {
     }
 };
 
+// Global KV is append-only below a checkpoint. Windowed target layers
+// and the draft cache wrap during generation, so save those separately.
+struct PrefixImage {
+    char* rolling=nullptr;
+    d::Cache* draft=nullptr;
+    static constexpr size_t bytes=t::ring*256;
+    void transfer(Rank& r,bool restore){
+        if(!rolling){
+            require(!restore,"missing cache image");
+            rolling=r.mem.alloc<char>(78*bytes);
+            draft=r.mem.alloc<d::Cache>(5);
+        }
+        auto copy=[&](void* snapshot,void* live,size_t n){
+            CU(cudaMemcpyAsync(restore?live:snapshot,restore?snapshot:live,n,
+                               cudaMemcpyDeviceToDevice,r.stream));
+        };
+        int k=0;
+        for(int j=0;j<52;++j)if(j%4!=3){
+            copy(rolling+(k++)*bytes,r.w.keys[j],bytes);
+            copy(rolling+(k++)*bytes,r.w.values[j],bytes);
+        }
+        copy(draft,r.cache,5*sizeof(d::Cache));
+    }
+};
+
 struct ActiveSlot {
+    PrefixImage image[2];
+    vector<int> saved;
+    int reused=0,cut=0,save_step=0;
+    bool valid=false;
+
     SlotRank device[2];
     int length=0,limit=0,batch=0,chunks=0,early=0,last=0,tail=0,step=0,generated=0;
     bool started=false,done=false;
@@ -43,15 +73,33 @@ struct ActiveSlot {
         length=int(input.size());limit=max_new;
         started=done=false;
         step=generated=0;
+        // Leave at least 32 tokens for chat-template changes. One extra
+        // input token is always evaluated to produce the next anchor.
+        reused=valid&&length>=int(saved.size())+33&&
+               std::equal(saved.begin(),saved.end(),input.begin())?int(saved.size()):0;
+        int fresh=length-reused;
         batch=session.ranks[0]->batch;
-        while(batch>128&&length<batch)batch/=2;
-        chunks=(length-1)/batch;
-        last=length-chunks*batch;
-        tail=last==batch?0:(last-1)/16;
+        while(batch>128&&fresh<batch)batch/=2;
+        chunks=std::max(0,fresh-33)/batch;
+        last=fresh-chunks*batch;
+        tail=(last-1)/16;
         last-=16*tail;
-        early=std::max(0,(length-d::W)/batch);
+        save_step=chunks+std::max(0,tail-2);
+        cut=reused+chunks*batch+std::max(0,tail-2)*16;
+        if(cut<128)cut=0;
+        early=std::max(0,(cut-reused-d::W)/batch);
+        valid=reused>0&&cut==reused;
+        saved.assign(input.begin(),input.begin()+cut);
         session.each([&](Rank& r){
             r.reset(input,limit,"mix","bf16");
+            if(reused){
+                image[r.id].transfer(r,true);
+                t::State target{reused,0,0,0};
+                d::State draft{0,reused,0,limit-1,0,0};
+                CU(cudaMemcpyAsync(r.w.state,&target,sizeof(target),cudaMemcpyHostToDevice,r.stream));
+                CU(cudaMemcpyAsync(r.state,&draft,sizeof(draft),cudaMemcpyHostToDevice,r.stream));
+                r.sync();
+            }
             if(early)r.capture(r.early,[&]{r.prefill(batch,false,false);});
             if(chunks>early)r.capture(r.pre,[&]{r.prefill(batch,false,true);});
             if(tail)r.capture(r.tail,[&]{r.prefill(16,false,true);});
@@ -67,10 +115,12 @@ struct ActiveSlot {
                 session.each([&](Rank& r){
                     auto& g=step<early?r.early:step<chunks?r.pre:r.tail;
                     CU(g->replay(r.stream));
+                    if(cut>reused&&step+1==save_step)image[r.id].transfer(r,false);
                 });
             }
             session.sync();
             session.mesh.verify();
+            if(cut&&step>=save_step)valid=true;
             if(step<chunks+tail)return tokens;
         }
         if(!started){
@@ -228,11 +278,11 @@ int serve_slots(Session& session,int capacity) {
                 continue;
             }
             slot.open(session,ids,limit);
-            cout<<"OK"<<std::endl;
+            cout<<"OK "<<slot.reused<<" "<<slot.cut<<std::endl;
         }else if(op=="STEP"){
             require(slot.length&&!slot.done,"inactive slot");
             auto tokens=slot.advance(session);
-            int read=slot.started?slot.length:std::min(slot.step,slot.chunks)*slot.batch+
+            int read=slot.started?slot.length:slot.reused+std::min(slot.step,slot.chunks)*slot.batch+
                      std::max(0,slot.step-slot.chunks)*16;
             cout<<"STEP "<<read<<" "<<int(slot.done);
             for(int token:tokens)cout<<" "<<token;

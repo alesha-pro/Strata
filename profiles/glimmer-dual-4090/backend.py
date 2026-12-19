@@ -133,9 +133,13 @@ class Backend:
         )
         if self.proc.stdout.readline().strip() != "READY 4 262144":
             raise RuntimeError("startup failed")
-        self.free = queue.Queue()
-        for i in range(4):
-            self.free.put(i)
+        self.free = set(range(4))
+        self.prefixes = [[] for _ in range(4)]
+        self.recent = [0] * 4
+        self.clock = self.requests = self.hits = self.evictions = 0
+        self.reused_tokens = self.prompt_tokens = self.last_cached = (
+            self.last_prompt
+        ) = 0
         self.cv = threading.Condition()
         self.turns = collections.deque()
         self.live = [None] * 4
@@ -143,6 +147,48 @@ class Backend:
         self.decoding = set()
         threading.Thread(target=self.dispatch, daemon=True).start()
         threading.Thread(target=self.watch, daemon=True).start()
+
+    def acquire(self, ids):
+        with self.cv:
+            self.cv.wait_for(lambda: self.free)
+
+            def score(i):
+                prefix = self.prefixes[i]
+                matched = (
+                    len(prefix)
+                    if prefix
+                    and len(ids) >= len(prefix) + 33
+                    and ids[: len(prefix)] == prefix
+                    else 0
+                )
+                return (matched, not prefix, -self.recent[i], -i)
+
+            i = max(self.free, key=score)
+            if self.prefixes[i] and not score(i)[0]:
+                self.evictions += 1
+            self.free.remove(i)
+            self.prefixes[i] = []
+            return i
+
+    def release(self, i):
+        with self.cv:
+            self.clock += 1
+            self.recent[i] = self.clock
+            self.free.add(i)
+            self.cv.notify_all()
+
+    def cache_metrics(self):
+        with self.cv:
+            return dict(
+                reused_tokens=self.reused_tokens,
+                prompt_tokens=self.prompt_tokens,
+                requests=self.requests,
+                hits=self.hits,
+                evictions=self.evictions,
+                last_cached=self.last_cached,
+                last_prompt=self.last_prompt,
+                retained=[len(p) for p in self.prefixes],
+            )
 
     def watch(self):
         self.proc.wait()
@@ -199,7 +245,11 @@ class Backend:
 
     def steps(self, slot, ids, limit):
         body = json.dumps(dict(ids=ids, max_tokens=limit), separators=(",", ":"))
-        self.call(f"OPEN {slot} {body}")
+        _, reused, cut = self.call(f"OPEN {slot} {body}")
+        reused, cut = int(reused), int(cut)
+        if not 0 <= reused <= cut < len(ids):
+            raise RuntimeError("inconsistent prefix cache counters")
+        self.live[slot].update(cached=reused, read=reused)
         lane = None
         try:
             while True:
@@ -211,6 +261,14 @@ class Backend:
                 yield int(read), list(map(int, tokens))
                 if done == "1":
                     break
+            with self.cv:
+                self.prefixes[slot] = ids[:cut]
+                self.last_cached = reused
+                self.last_prompt = len(ids)
+                self.prompt_tokens += len(ids)
+                self.reused_tokens += reused
+                self.hits += int(reused > 0)
+                self.requests += 1
         finally:
             with self.cv:
                 self.decoding.discard(slot)

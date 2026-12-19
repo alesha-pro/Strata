@@ -68,6 +68,7 @@ class Handler(api.Handler):
                 dict(
                     stats,
                     slots=runner.live,
+                    cache=runner.cache_metrics(),
                     waiting=runner.waiting,
                     gpu=[row.split(", ") for row in gpu.splitlines()],
                 ),
@@ -128,7 +129,7 @@ class Handler(api.Handler):
             return self.error(400, str(exc))
         with lock:
             runner.waiting += 1
-        slot = runner.free.get()
+        slot = runner.acquire(ids)
         with lock:
             runner.waiting -= 1
             runner.live[slot] = dict(prompt=n, read=0, generated=0)
@@ -145,7 +146,7 @@ class Handler(api.Handler):
                 runner.live[slot] = None
                 if not any(runner.live):
                     stats["state"] = "idle"
-            runner.free.put(slot)
+            runner.release(slot)
 
     def generate(self, req, stream, slot, ids, funcs):
         start = time.monotonic()
@@ -238,6 +239,7 @@ class Handler(api.Handler):
             finish = "tool_calls"
         usage = dict(
             prompt_tokens=len(ids),
+            prompt_tokens_details=dict(cached_tokens=runner.live[slot]["cached"]),
             completion_tokens=len(history),
             total_tokens=len(ids) + len(history),
         )
