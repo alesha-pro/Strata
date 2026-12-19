@@ -139,6 +139,10 @@ void print_usage() {
         "  --route-packet         Single D2H of routes and latent for split decode\n"
         "  --split-segments       Capture GDP mixer segments on partial split\n"
         "  --split-profile        Log split allocation details and collect timing counters\n"
+        "  --specter [0|1]        Opt-in Specter draft-phase H2D scheduler + async pipeline (env STRATA_SPECTER)\n"
+        "  --specter-ahead N      Specter lookahead MoE distance (0..2, default: 2)\n"
+        "  --specter-inflight N   Specter max in-flight H2D transfers (1..8, default: 2)\n"
+        "  --specter-burst C,W    Draft-window H2D burst cold,warm (default: 4,2)\n"
         "  --stable               Fixed ordering for MoE and DSA (freeze placement for exact tests)\n"
         "  --placement MODE       auto, split, tp4 (official Nano only)\n"
         "  --tp-replicate-shared  1 or 0 for replicated or sharded shared experts\n"
@@ -234,6 +238,50 @@ int run_info(const std::string& model_dir) {
     return 0;
 }
 
+
+static void print_split_profile_delta(const char* tag, const NcStats& a, const NcStats& b) {
+    uint64_t lookups = b.total_expert_lookups - a.total_expert_lookups;
+    uint64_t hits    = b.vram_expert_hits - a.vram_expert_hits;
+    uint64_t misses  = b.cpu_expert_misses - a.cpu_expert_misses;
+    uint64_t groups  = b.cpu_groups - a.cpu_groups;
+    uint64_t d2d     = b.cache_d2d - a.cache_d2d;
+    uint64_t subs    = b.cache_submits - a.cache_submits;
+    uint64_t comms   = b.cache_commits - a.cache_commits;
+    uint64_t d_miss  = b.draft_misses - a.draft_misses;
+    uint64_t d_look  = b.draft_lookups - a.draft_lookups;
+    uint64_t d_calls = b.draft_calls - a.draft_calls;
+    uint64_t steps   = b.mtp_steps - a.mtp_steps;
+    uint64_t acc     = b.mtp_accepted - a.mtp_accepted;
+    uint64_t dft     = b.mtp_drafted - a.mtp_drafted;
+    uint64_t fw      = b.four_windows - a.four_windows;
+    uint64_t fm      = b.four_misses - a.four_misses;
+    uint64_t fg      = b.four_groups - a.four_groups;
+    double draft_ms  = b.draft_ms - a.draft_ms;
+    double verify_ms = b.verify_ms - a.verify_ms;
+    double hot_ms    = b.hot_ms - a.hot_ms;
+    double wait_ms   = b.wait_ms - a.wait_ms;
+    double dwait_ms  = b.draft_wait_ms - a.draft_wait_ms;
+    double fhot_ms   = b.four_hot_ms - a.four_hot_ms;
+    double fver_ms   = b.four_verify_ms - a.four_verify_ms;
+    double hit_pct   = lookups ? 100.0 * (double)hits / (double)lookups : 0.0;
+    double acc_pct   = dft ? 100.0 * (double)acc / (double)dft : 0.0;
+    double tps_step  = steps ? (double)(acc + steps) / (double)steps : 0.0;
+    std::fprintf(stderr,
+        "[profile:%s] hit=%.1f%% (%llu/%llu) miss=%llu grp=%llu | draft=%.1fms(wait=%.1fms miss=%llu/%llu calls=%llu) "
+        "verify=%.1fms(hot=%.1fms wait=%.1fms) | cache(sub=%llu com=%llu d2d=%llu sp_pf=%llu sp_jit=%llu sp_thr=%llu) | "
+        "mtp=%llu/%llu(%.1f%% %.2f/st) w=[%llu,%llu,%llu,%llu] 4win=%llu(ver=%.1fms hot=%.1fms miss=%llu grp=%llu)\n",
+        tag, hit_pct, (unsigned long long)hits, (unsigned long long)lookups,
+        (unsigned long long)misses, (unsigned long long)groups,
+        draft_ms, dwait_ms, (unsigned long long)d_miss, (unsigned long long)d_look, (unsigned long long)d_calls,
+        verify_ms, hot_ms, wait_ms - dwait_ms,
+        (unsigned long long)subs, (unsigned long long)comms, (unsigned long long)d2d,
+        (unsigned long long)(b.specter_prefetches - a.specter_prefetches), (unsigned long long)(b.specter_jit_hits - a.specter_jit_hits), (unsigned long long)(b.specter_usb4_throttled - a.specter_usb4_throttled),
+        (unsigned long long)acc, (unsigned long long)dft, acc_pct, tps_step,
+        (unsigned long long)(b.widths[0]-a.widths[0]), (unsigned long long)(b.widths[1]-a.widths[1]),
+        (unsigned long long)(b.widths[2]-a.widths[2]), (unsigned long long)(b.widths[3]-a.widths[3]),
+        (unsigned long long)fw, fver_ms, fhot_ms, (unsigned long long)fm, (unsigned long long)fg);
+}
+
 int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     const auto& cfg = eng.config();
     const auto& pl  = eng.placement();
@@ -285,6 +333,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             std::printf("PP %zu %.2f\n", ids.size(), pp_ms);
             std::fflush(stdout);
 
+            NcStats st_before = eng.stats();
             int gen_cnt = 0;
             auto tg0 = std::chrono::steady_clock::now();
             while (gen_cnt < max_new) {
@@ -325,6 +374,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             }
             auto tg1 = std::chrono::steady_clock::now();
             double tg_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
+            if (opts.split_profile) print_split_profile_delta("tg", st_before, eng.stats());
             std::printf("DONE %d %.2f\n", gen_cnt, tg_ms);
             std::fflush(stdout);
         }
@@ -383,6 +433,25 @@ int main(int argc, char** argv) {
         else if (a == "--route-packet") opts.route_packet = true;
         else if (a == "--split-segments") opts.split_segments = true;
         else if (a == "--split-profile") opts.split_profile = true;
+        else if (a == "--specter") {
+            if (i + 1 < argc && (std::string(argv[i + 1]) == "0" || std::string(argv[i + 1]) == "1")) {
+                opts.specter = std::atoi(nx().c_str()) != 0;
+            } else {
+                opts.specter = true;
+            }
+        }
+        else if (a == "--specter-ahead") opts.specter_ahead = std::atoi(nx().c_str());
+        else if (a == "--specter-inflight") opts.specter_inflight = std::atoi(nx().c_str());
+        else if (a == "--specter-burst") {
+            std::string bw = nx();
+            auto c = bw.find(",");
+            if (c != std::string::npos) {
+                opts.specter_burst_cold = std::atoi(bw.substr(0, c).c_str());
+                opts.specter_burst_warm = std::atoi(bw.substr(c + 1).c_str());
+            } else {
+                opts.specter_burst_cold = opts.specter_burst_warm = std::atoi(bw.c_str());
+            }
+        }
         else if (a == "--stable") opts.stable = true;
         else if (a == "--placement") opts.placement = nx();
         else if (a == "--tp-wire") opts.tp_wire = nx();
@@ -463,6 +532,11 @@ int main(int argc, char** argv) {
     }
     if (do_info) return run_info(opts.model_dir);
 
+    if (!opts.specter) {
+        if (const char* ev = std::getenv("STRATA_SPECTER")) {
+            if (std::atoi(ev) != 0) opts.specter = true;
+        }
+    }
     if (num_gpus_flag > 0) {
         opts.gpu_ids.clear();
         for (int g = 0; g < num_gpus_flag; ++g) opts.gpu_ids.push_back(g);
@@ -583,6 +657,7 @@ int main(int argc, char** argv) {
                             opts.load_mtp ? "MTP" : "Base",
                             eng.placement().num_gpus, pp_n, generated, pp_tps, tg_tps, hit_pct,
                             (unsigned long long)st.lru_promotions);
+    if (opts.split_profile) { NcStats z{}; print_split_profile_delta("tg", z, st); }
     if (st.mtp_steps > 0) {
         std::fprintf(stderr, "[nc] MTP: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
                      (unsigned long long)st.mtp_accepted, (unsigned long long)st.mtp_drafted,

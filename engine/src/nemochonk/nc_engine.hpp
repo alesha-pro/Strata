@@ -85,6 +85,11 @@ struct NcEngineOpts {
     std::string cvec_file;              // NCV1 projection after each wide residual write
     float cvec_scale = 1.0f;
     int cvec_first = 0, cvec_last = 1000000; // inclusive block indices
+    bool specter = false;               // opt-in Specter draft-phase H2D scheduler + async pipelining + residency manager
+    int specter_ahead = 2;              // lookahead distance in MoE layers (0..2, inline prefetch mode)
+    int specter_inflight = 2;           // max concurrent USB4 H2D transfers in flight (1..8)
+    int specter_burst_cold = 4;         // draft-window H2D burst size in cold regime (<88% hit rate)
+    int specter_burst_warm = 2;         // draft-window H2D burst size in warm regime (>=88% hit rate)
     bool quiet = false;
 
     void resolve_freeze() {
@@ -99,6 +104,7 @@ struct NcStats {
     uint64_t cpu_expert_misses = 0;
     uint64_t lru_promotions = 0;
     uint64_t cache_d2d = 0, cache_submits = 0, cache_commits = 0;
+    uint64_t specter_prefetches = 0, specter_jit_hits = 0, specter_usb4_throttled = 0;
     uint64_t mtp_drafted = 0;
     uint64_t mtp_accepted = 0;
     uint64_t mtp_steps = 0;
