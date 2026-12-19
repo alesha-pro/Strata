@@ -93,9 +93,10 @@ __global__ void local_ffn(const B *in,Quant z){
     }
     quant_row<19968,1024>(x,nullptr,z);
 }
-template<bool Ordered,bool Decode=false>
+template<bool Ordered,bool Decode=false,bool Project=false>
 __global__ void residual_norm(B *res,const B *branch,const B *post,const B *pre,
-                              B *out,Quant z,bool final) {
+                              B *out,Quant z,bool final,
+                              const float *direction=nullptr,float proj_scale=0.f) {
     B x[13],res0[13],after[13],before[13];
     int i=threadIdx.x,r=blockIdx.x*H;
     float sum=0;
@@ -120,8 +121,23 @@ __global__ void residual_norm(B *res,const B *branch,const B *post,const B *pre,
             if constexpr(Decode)y=B(float(x[j])*inv*float(after[j]));
             else if(post)y=B(float(x[j])*inv*float(B(float(post[c])+1.f)));
             x[j]=B(float(Decode?res0[j]:res[r+c])+float(y));
-            res[r+c]=x[j];
-            sum+=float(x[j])*float(x[j]);
+            if constexpr(!Project) {
+                res[r+c]=x[j];
+                sum+=float(x[j])*float(x[j]);
+            }
+        }
+        if constexpr(Project) {
+            float dot=0;
+            #pragma unroll
+            for(int j=0;j<13;j++) dot=fmaf(float(x[j]),direction[i+j*512],dot);
+            float factor=proj_scale*reduce<false>(dot);
+            #pragma unroll
+            for(int j=0;j<13;j++) {
+                int c=i+j*512;
+                x[j]=B(fmaf(-factor,direction[c],float(x[j])));
+                res[r+c]=x[j];
+                sum+=float(x[j])*float(x[j]);
+            }
         }
     }
     float inv=Ordered?ordered_rms(x,1e-5f):rms(sum,1e-5f);
@@ -152,12 +168,19 @@ __global__ void activate(int width,const B *gate,const B *up,B *out,Quant z) {
     emit(x,width,out,z,External);
 }
 void norm(int m,B *res,const B *branch,const B *post,const B *pre,B *out,
-          Quant z,bool final,cudaStream_t s) {
+          Quant z,bool final,cudaStream_t s,const float *direction,float proj_scale) {
     static const bool ordered=std::getenv("GLIMMER_STRICT_FP32")!=nullptr;
-    if(ordered)residual_norm<true><<<m,512,0,s>>>(res,branch,post,pre,out,z,final);
-    else if(m<=16&&branch&&post&&pre&&z.a&&!z.phase)
-        residual_norm<false,true><<<m,512,0,s>>>(res,branch,post,pre,out,z,final);
-    else residual_norm<false><<<m,512,0,s>>>(res,branch,post,pre,out,z,final);
+    if(ordered) {
+        if(direction) residual_norm<true,false,true><<<m,512,0,s>>>(res,branch,post,pre,out,z,final,direction,proj_scale);
+        else residual_norm<true><<<m,512,0,s>>>(res,branch,post,pre,out,z,final);
+    } else if(m<=16&&branch&&post&&pre&&z.a&&!z.phase) {
+        if(direction) residual_norm<false,true,true><<<m,512,0,s>>>(res,branch,post,pre,out,z,final,direction,proj_scale);
+        else residual_norm<false,true><<<m,512,0,s>>>(res,branch,post,pre,out,z,final);
+    } else if(direction) {
+        residual_norm<false,false,true><<<m,512,0,s>>>(res,branch,post,pre,out,z,final,direction,proj_scale);
+    } else {
+        residual_norm<false><<<m,512,0,s>>>(res,branch,post,pre,out,z,final);
+    }
 }
 void quantize_local(int m,int w,const B *x,Quant z,cudaStream_t s) {
     if(m<=16&&w==19968&&z.a&&!z.phase){

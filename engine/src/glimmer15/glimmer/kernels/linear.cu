@@ -183,7 +183,10 @@ template<int L> D void head_epilogue(const Plan& p,float *scores){
         Hit x=c<n?Hit{ptr[lane],p.job.base_id+c}:empty_hit();
         Hit y=c+32<n?Hit{ptr[32+lane],p.job.base_id+c+32}:empty_hit();
         Hit h=best64(x,y);
-        if(lane<L)p.pool[(row*gridDim.x+blockIdx.x)*L+lane]=h;
+        if(lane<L){
+            if(!p.job.out&&p.job.head==Head::greedy&&h.id!=INT_MAX)h.score=logit(h.score,Head::greedy);
+            p.pool[(row*gridDim.x+blockIdx.x)*L+lane]=h;
+        }
     }
 }
 
@@ -488,7 +491,8 @@ template<bool I,int NT,bool Classic=false> __global__ void tensor(Plan p){
                 if(c>=wa.l.n)continue;
                 float v=j?b:a;
                 if(job.head!=Head::none){
-                    v=logit(v,job.head);
+                    if(job.out||job.head!=Head::greedy)v=logit(v,job.head);
+                    else v=rounded(v);
                     sm.scores[m*NT+(c%NT)]=v;
                 }
                 p.store(m,p.offset[wi]+c,v);
@@ -703,7 +707,18 @@ cudaError_t swiglu_a8(const Job& j,A8 dst,float *peaks,cudaStream_t s){
     }
     Job input=j;
     void *args[]={&input,&dst,&peaks};
-    return cudaLaunchCooperativeKernel((const void*)swiglu_quant,ffn_ctas,128,args,0,s);
+    static const int steps=[]{
+        if(const char* e=std::getenv("GLIMMER_SWIGLU_STEPS"))return std::atoi(e)==3?3:4;
+        int dev=0,maj=0,mnr=0,sms=82;
+        if(cudaGetDevice(&dev)==cudaSuccess){
+            cudaDeviceGetAttribute(&maj,cudaDevAttrComputeCapabilityMajor,dev);
+            cudaDeviceGetAttribute(&mnr,cudaDevAttrComputeCapabilityMinor,dev);
+            cudaDeviceGetAttribute(&sms,cudaDevAttrMultiProcessorCount,dev);
+        }
+        return (maj==8&&mnr==9&&sms>=120)?3:4;
+    }();
+    if(steps==3)return cudaLaunchCooperativeKernel((const void*)swiglu_quant<3>,208,128,args,0,s);
+    return cudaLaunchCooperativeKernel((const void*)swiglu_quant<4>,ffn_ctas,128,args,0,s);
 }
 cudaError_t conv_projection(const bf *x,const bf *w,bf *y,int n,int k,cudaStream_t s){
     return conv_prefill(x,w,y,16,n,k,s);

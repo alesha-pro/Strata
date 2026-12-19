@@ -104,7 +104,10 @@ void Engine::shadow(int m,cudaStream_t s) {
         w.z.phase=c.phase;
         tp=c.ffn<19968;
         bool fused=c.fused&&m>=3;
-        if(fused){
+        bool direct_a8=c.swiglu_a8&&m==16&&!tp&&!no_row;
+        if(direct_a8){
+            // Op::gate_up already fused SwiGLU + INT8 quant into the runner's A8 buffer.
+        }else if(fused){
             std::swap(w.x,w.g);
             if(!no_row)quantize_local(m,c.ffn,w.x,tp?local:w.z,s);
         }else swiglu(m,c.ffn,w.g,w.up,w.x,no_row?none:(tp?local:w.z),s);
@@ -113,15 +116,18 @@ void Engine::shadow(int m,cudaStream_t s) {
             quantize(m,c.ffn,w.x,w.z,s);
         }
         linear.project(Op::down,i,m,c.ffn,w,s);
-        if(fused)std::swap(w.x,w.g);
+        if(fused&&!direct_a8)std::swap(w.x,w.g);
         w.z.phase=0;
         bool last=i==51;
         const B* gain=last?c.final:c.layers[i+1].input;
-        normalize(Op::down,a.post_ffn,gain,last);
         // Layer zero has no vector. direction.1 follows block index 1.
-        if(c.directions && i>=c.first && i<=c.last)
-            project_row<<<m,512,0,s>>>(w.res,c.directions+(i-1)*hidden,c.scale,
-                                       gain,w.x,c.no_quant?none:w.z,last);
+        const float* dir=(c.directions && i>=c.first && i<=c.last) ? c.directions+(i-1)*hidden : nullptr;
+        auto q=c.no_quant?none:w.z;
+        if(linear.sum_norm(Op::down,m,w,a.post_ffn,gain,q,last,s)) {
+            if(dir) project_row<<<m,512,0,s>>>(w.res,dir,c.scale,gain,w.x,q,last);
+        } else {
+            norm(m,w.res,w.branch,a.post_ffn,gain,w.x,q,last,s,dir,c.scale);
+        }
         if(i%12==1) {
             auto e=cudaMemcpyAsync(w.taps+(i/12)*(m>16?m:16)*hidden,w.res,m*hidden*sizeof(B),
                                    cudaMemcpyDeviceToDevice,s);

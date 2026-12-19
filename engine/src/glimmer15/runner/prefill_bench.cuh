@@ -15,7 +15,7 @@ void bench_wide(Rank& r){
     sample<<<512*I/256,256,0,st>>>(z.x);
     using Method=prefill::Method;
     std::vector<std::tuple<string,Method,int>> methods={
-        {"blocks",Method::Blocks,64},{"64x64",Method::Exact,64},{"64x128",Method::Exact,128},{"join",Method::Exact,32}};
+        {"blocks",Method::Blocks,64},{"64x64",Method::Exact,64},{"128x64",Method::Exact128,64},{"64x128",Method::Exact,128},{"join",Method::Exact,32},{"join128",Method::Exact128,32}};
     if(env("GLIMMER_PP_LT",0)){
         methods.emplace_back("bf16",Method::LtBF16,128);
         methods.emplace_back("fp16",Method::LtHalf,128);

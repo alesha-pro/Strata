@@ -123,7 +123,7 @@ D U pack_bf(U q,float2 p){
 // the B tile follows the N8/K32 disk permutation. Keep the original
 // split tree, including the two distinct sums at every cut group.
 template<int R,int N,bool Pair,bool Int,bool Join=false,bool Quad=false,int Stages=4>
-__global__ void gemm(Work p){
+__global__ void __launch_bounds__(R*N/32, Int?((R==64&&N==64)?4:2):1) gemm(Work p){
     __shared__ Stage<R,N,Int> s[Stages];
     int lane=threadIdx.x%32,r=lane/4,t=lane%4,warp=threadIdx.x/32;
     int mblock=blockIdx.x,nblock=blockIdx.z;
@@ -141,7 +141,8 @@ __global__ void gemm(Work p){
     int base=nblock*(Pair?N/16:N/8),wr=(warp/(N/32))*32,wn=(warp%(N/32))*4;
     int m0=mblock*R+wr+r;
     int k=p.w.l.k,phase=p.w.l.phase,G=(k+phase+255)/256;
-    float total[2][4][4]={},left[2][4][4]={};
+    float total[2][4][4]={};
+    float left[Join?2:1][Join?4:1][Join?4:1]={};
     #pragma unroll 1
     for(int part=Join?0:int(blockIdx.y);part<(Join?p.split:int(blockIdx.y)+1);++part){
         int first=Pair?0:int(G*part/p.split),last=Pair?G:int(G*(part+1)/p.split);
@@ -154,7 +155,7 @@ __global__ void gemm(Work p){
         constexpr int Depth=Int?64:32;
         constexpr int Steps=4;
         if(!Int){first=lo/128;last=hi/128;}
-        float acc[2][4][4]={};
+        float acc_join[Join?2:1][Join?4:1][Join?4:1]={};
         int start=Int?first*256-phase:lo;
         #pragma unroll
         for(int j=0;j<2;j++){
@@ -222,7 +223,8 @@ __global__ void gemm(Work p){
                                       p.halves[row*4+part]:p.a.sums[row*G+g];
                             x=correct(z[h][j][i],sum,i%2?b:a);
                         }else x=z[h][j][i];
-                        acc[h][j][i]=__fadd_rn(acc[h][j][i],x);
+                        if constexpr(Join) acc_join[h][j][i]=__fadd_rn(acc_join[h][j][i],x);
+                        else total[h][j][i]=__fadd_rn(total[h][j][i],x);
                     }
                 }
             }
@@ -235,7 +237,7 @@ __global__ void gemm(Work p){
                     int row=m0+16*h+8*(i/2);
                     #pragma unroll
                     for(int j=0;j<4;j++){
-                        float v=acc[h][j][i];
+                        float v=acc_join[h][j][i];
                         if(Int&&p.quarters){
                             v=__fmul_rn(v,float(p.a.scale[row]));
                             if(part%2)total[h][j][i]=__fadd_rn(total[h][j][i],__fadd_rn(left[h][j][i],v));
@@ -244,13 +246,6 @@ __global__ void gemm(Work p){
                     }
                 }
             __syncthreads();
-        }else{
-            #pragma unroll
-            for(int h=0;h<2;h++)
-                #pragma unroll
-                for(int i=0;i<4;i++)
-                    #pragma unroll
-                    for(int j=0;j<4;j++)total[h][j][i]=acc[h][j][i];
         }
     }
     #pragma unroll
@@ -291,8 +286,22 @@ cudaError_t blocks(const Job& j,void* scratch,size_t bytes,cudaStream_t st){
     }
     return cudaSuccess;
 }
+template<class Fn>
+void carve_max_smem(Fn fn){
+    cudaFuncSetAttribute(fn,cudaFuncAttributePreferredSharedMemoryCarveout,100);
+}
 template<int R,int N,bool Int>
-void exact(Work p,bool pair,cudaStream_t st){
+void exact(Work p,bool pair,cudaStream_t st,bool carve=false){
+    if constexpr(Int){
+        if(carve){
+            static const bool carved=[]{
+                carve_max_smem(gemm<R,N,true,true>);
+                carve_max_smem(gemm<R,N,false,true>);
+                return true;
+            }();
+            (void)carved;
+        }
+    }
     dim3 grid(p.m/R,p.split,p.w.l.n/(pair?N/2:N));
     constexpr int threads=R*N/32;
     if constexpr(Int){
@@ -388,11 +397,19 @@ struct Lt {
 struct Linear::Impl{
     Method method;
     int tile;
+    bool sm89_large=false;
 #ifdef GLIMMER_USE_LT
     std::unique_ptr<Lt> lt;
 #endif
     Impl(Method m,int t):method(m),tile(t){
-        if(m!=Method::Blocks&&m!=Method::Exact){
+        int dev=0,major=0,minor=0,sms=0;
+        if(cudaGetDevice(&dev)==cudaSuccess &&
+           cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,dev)==cudaSuccess &&
+           cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,dev)==cudaSuccess &&
+           cudaDeviceGetAttribute(&sms,cudaDevAttrMultiProcessorCount,dev)==cudaSuccess){
+            sm89_large=(major==8&&minor==9&&sms>=120);
+        }
+        if(m!=Method::Blocks&&m!=Method::Exact&&m!=Method::Exact128){
 #ifdef GLIMMER_USE_LT
             lt=std::make_unique<Lt>();
 #else
@@ -410,11 +427,21 @@ cudaError_t Linear::run(const Job& j,void* scratch,size_t bytes,cudaStream_t st,
        (j.a.a&&j.split>1&&!j.compact))return blocks(j,scratch,bytes,st);
     if(j.quarters&&j.w[0].l.k>=9984)
         halves<<<j.m,128,0,st>>>(j.a,j.w[0].l.k,j.half_sums);
-    if(method==Method::Exact&&j.count==4&&j.direct[0]&&j.a.a&&j.split==4&&impl->tile!=128){
+    bool carve=impl->sm89_large;
+    if((method==Method::Exact||method==Method::Exact128)&&j.count==4&&j.direct[0]&&j.a.a&&j.split==4&&impl->tile!=128){
         int width=2*(j.w[0].l.n+j.w[1].l.n);
         if(size_t(width)*j.split*j.m*sizeof(float)>bytes)return cudaErrorInvalidValue;
         Work p{j.w[0],j.w[1],nullptr,j.a,nullptr,nullptr,(float*)scratch,nullptr,j.split,j.m,false,false,j.w[2],j.w[3]};
-        gemm<64,64,false,true,false,true><<<dim3(j.m/64,j.split,width/64),128,0,st>>>(p);
+        if(method==Method::Exact128){
+            if(carve){static const bool c=[]{carve_max_smem(gemm<128,64,false,true,false,true>);return true;}();(void)c;}
+            gemm<128,64,false,true,false,true><<<dim3(j.m/128,j.split,width/64),256,0,st>>>(p);
+        }else if(impl->tile==0&&impl->sm89_large&&j.w[0].l.n%128==0&&j.w[1].l.n%128==0){
+            static const bool c=[]{carve_max_smem(gemm<64,128,false,true,false,true>);return true;}();(void)c;
+            gemm<64,128,false,true,false,true><<<dim3(j.m/64,j.split,width/128),256,0,st>>>(p);
+        }else{
+            if(carve){static const bool c=[]{carve_max_smem(gemm<64,64,false,true,false,true>);return true;}();(void)c;}
+            gemm<64,64,false,true,false,true><<<dim3(j.m/64,j.split,width/64),128,0,st>>>(p);
+        }
         for(int i=0;i<4;i++){
             p.w=j.w[i];p.y=j.direct[i];
             finish<true><<<dim3((p.w.l.n+255)/256,p.m),256,0,st>>>(p);
@@ -426,18 +453,25 @@ cudaError_t Linear::run(const Job& j,void* scratch,size_t bytes,cudaStream_t st,
         Work p{j.w[i],j.w[1],j.x,j.a,j.direct[i]?j.direct[i]:j.rounded,j.out,(float*)scratch,
                j.half_sums,j.split,j.m,j.quarters,j.single_silu};
         if(p.w.l.n%128||p.w.l.k%128||size_t(p.split)*j.m*p.w.l.n*4>bytes)return cudaErrorInvalidValue;
-        if(method==Method::Exact){
+        if(method==Method::Exact||method==Method::Exact128){
             bool join=impl->tile==32||(impl->tile==0&&!draft&&p.w.l.k<=4096&&p.w.l.n==6656&&j.split>1);
             if(join&&!j.swiglu){
-                dim3 grid(p.m/64,1,p.w.l.n/64);
-                if(j.a.a)gemm<64,64,false,true,true><<<grid,128,0,st>>>(p);
-                else gemm<64,64,false,false,true><<<grid,128,0,st>>>(p);
+                if(j.a.a&&method==Method::Exact128){
+                    if(carve){static const bool c=[]{carve_max_smem(gemm<128,64,false,true,true>);return true;}();(void)c;}
+                    gemm<128,64,false,true,true><<<dim3(p.m/128,1,p.w.l.n/64),256,0,st>>>(p);
+                }else if(j.a.a){
+                    if(carve){static const bool c=[]{carve_max_smem(gemm<64,64,false,true,true>);return true;}();(void)c;}
+                    gemm<64,64,false,true,true><<<dim3(p.m/64,1,p.w.l.n/64),128,0,st>>>(p);
+                }else
+                    gemm<64,64,false,false,true><<<dim3(p.m/64,1,p.w.l.n/64),128,0,st>>>(p);
             }else if(j.a.a){
-                if(impl->tile!=128)exact<64,64,true>(p,j.swiglu,st);
-                else exact<64,128,true>(p,j.swiglu,st);
+                bool auto_n128=(impl->tile==0&&impl->sm89_large&&(j.swiglu||p.w.l.k>=6656));
+                if(method==Method::Exact128)exact<128,64,true>(p,j.swiglu,st,carve);
+                else if(impl->tile==128||auto_n128)exact<64,128,true>(p,j.swiglu,st,carve);
+                else exact<64,64,true>(p,j.swiglu,st,carve);
             }else{
-                if(impl->tile!=128)exact<64,64,false>(p,false,st);
-                else exact<64,128,false>(p,false,st);
+                if(impl->tile!=128)exact<64,64,false>(p,false,st,false);
+                else exact<64,128,false>(p,false,st,false);
             }
         }
 #ifdef GLIMMER_USE_LT

@@ -3,7 +3,7 @@
 #include <memory>
 
 namespace glimmer::prefill {
-enum class Method { Exact, LtBF16, LtHalf, LtHalfFloat, Blocks };
+enum class Method { Exact, Exact128, LtBF16, LtHalf, LtHalfFloat, Blocks };
 class Linear {
     struct Impl;
     std::unique_ptr<Impl> impl;

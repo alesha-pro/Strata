@@ -12,7 +12,7 @@ struct Config {
     const float* directions=nullptr;
     float scale=1;
     int first=1,last=51;
-    bool no_row_quant=false,no_quant=false,fused=false,wide_a8=false;
+    bool no_row_quant=false,no_quant=false,fused=false,wide_a8=false,swiglu_a8=false;
 };
 // State starts zeroed, or pos set to valid committed prefix length. Sticky
 // error invalidates outputs until reset. Never interleave streams per state.
