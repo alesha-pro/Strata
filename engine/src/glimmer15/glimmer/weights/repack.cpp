@@ -2,12 +2,27 @@
 #include <cstring>
 #include <cstdlib>
 #include <stdexcept>
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 namespace glimmer {
-void AlignedFree::operator()(void* ptr)const noexcept {std::free(ptr);}
+void AlignedFree::operator()(void* ptr)const noexcept {
+#ifdef _WIN32
+    _aligned_free(ptr);
+#else
+    std::free(ptr);
+#endif
+}
 template<class T> static T* aligned(size_t n){
+#ifdef _WIN32
+    void* p=_aligned_malloc(n*sizeof(T),128);
+    if(!p)throw std::bad_alloc();
+    return static_cast<T*>(p);
+#else
     void* p=nullptr;
     if(posix_memalign(&p,128,n*sizeof(T)))throw std::bad_alloc();
     return static_cast<T*>(p);
+#endif
 }
 Packed pack(Matrix m,Slice s){
     if(m.n<=0||m.n>202048||m.k<=0||m.k>33280||m.k%256||
