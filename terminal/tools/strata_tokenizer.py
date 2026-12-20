@@ -148,6 +148,12 @@ def _sequence_findall(patterns, text: str) -> list[str]:
     return pieces
 
 
+# Mistral Tekken (this fork's native model, NemoChonk-Nano): the "pattern" field of tekken.json,
+# transcribed verbatim rather than approximated by another family's rule.
+TEKKEN_PATTERN = regex.compile(r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+")
+TEKKEN_PRES = ("tekken", "tekken-num3", "mistral", "llama3")
+
+
 class UnknownPreTokenizer(ValueError):
     """The model names a pre-tokenizer type this file has no splitting rule for."""
 
@@ -168,6 +174,8 @@ def pre_tokenizer_kind(pre) -> str | None:
         return "deepseek3"
     if p in O200K_PRES:
         return "o200k"
+    if p in TEKKEN_PRES:
+        return "tekken"
     return None
 
 
@@ -206,6 +214,19 @@ class Tokenizer:
         # naming a token that is not in the vocabulary, would make BPE silently produce different ids than the
         # model was trained with, so both are checked here rather than discovered as a bad answer later.
         self.ranks: dict[tuple[str, str], int] = {}
+        self._whole: dict[str, int] | None = None    # tekken: the vocabulary without its special tokens (a whole piece is looked up here)
+        if pre_tokenizer_kind(pre) == "tekken":
+            # Mistral's Tekken (tiktoken's byte_pair_merge) keeps no merge list: a pair merges when its concatenation is a
+            # token, and its rank is that token's id (the ids follow the ranks).  A merge LIST derived from the vocabulary is
+            # an approximation, and "left right" cannot even name a pair whose parts hold a space.  Measured on
+            # NemoChonk-Nano-95B with the derived list: 18 of 20 strings came out in other tokens than the model's own
+            # tokenizer gives ("The" as 'T' 'he', "get_weather" in six pieces), which the model then reads as misspelt
+            # text.  So the pairs are taken from the vocabulary itself, and a piece that is a token by itself is that
+            # token (tiktoken looks the piece up before it merges anything).
+            self.ignore_merges = True
+            self._whole = {t: i for i, t in enumerate(tokens) if not token_types or token_types[i] not in (3, 4)}
+            self.ranks = self._tekken_ranks(self._whole)
+            merges = []
         ids_get = self.ids.get
         for i, m in enumerate(merges):
             parts = m.split(" ")
@@ -233,6 +254,9 @@ class Tokenizer:
             self._split = self._re.findall
         elif pre_tokenizer_kind(pre) == "inkling2":
             self._re = regex.compile(O200K_PATTERN)
+            self._split = self._re.findall
+        elif pre_tokenizer_kind(pre) == "tekken":
+            self._re = TEKKEN_PATTERN
             self._split = self._re.findall
         else:
             self._re = regex.compile(QWEN35_PATTERN)
@@ -272,6 +296,18 @@ class Tokenizer:
         if not literals:
             return None
         return regex.compile("|".join(regex.escape(s) for s in sorted(literals, key=len, reverse=True)))
+
+    @staticmethod
+    def _tekken_ranks(vocab: dict[str, int]) -> dict[tuple[str, str], int]:
+        """Every pair of vocabulary tokens whose concatenation is one too -> the concatenation's id."""
+        ranks: dict[tuple[str, str], int] = {}
+        has = vocab.__contains__
+        for tok, i in vocab.items():
+            for k in range(1, len(tok)):
+                a = tok[:k]
+                if has(a) and has(tok[k:]):
+                    ranks[(a, tok[k:])] = i
+        return ranks
 
     # -------------------------------------------------------------- constructors
     @classmethod
@@ -422,7 +458,7 @@ class Tokenizer:
             got = cache.get(piece)
             if got is None:
                 mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
-                if self.ignore_merges and mapped in self.ids:
+                if self.ignore_merges and mapped in (self._whole or self.ids):
                     got = [self.ids[mapped]]
                 else:
                     got = []

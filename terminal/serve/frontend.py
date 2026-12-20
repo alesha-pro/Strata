@@ -67,6 +67,7 @@ class ChatTemplate:
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
         from serve import toolformat as _toolformat
         self._is_ling32 = _toolformat.tool_format(self.source) == "ling32"        # Ling-3.2-Air (serve/ling32_dialect.py)
+        self._is_mistral = _toolformat.tool_format(self.source) == "mistral"      # Mistral's Tekken v13+ models (serve/mistral_dialect.py)
         from serve import qwen4_dialect as _qwen4_dialect
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
         self.template = env.from_string(self.source)
@@ -90,6 +91,9 @@ class ChatTemplate:
         elif self._is_ling32:                                    # the template thinks when `enable_thinking` is missing: it is always passed
             from serve import ling32_dialect
             kwargs = ling32_dialect.template_kwargs(kwargs)
+        elif self._is_mistral:                                   # Mistral: `reasoning_effort` is always one of the template's levels (serve/mistral_dialect.py)
+            from serve import mistral_dialect
+            kwargs = mistral_dialect.template_kwargs(kwargs)
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
@@ -157,6 +161,20 @@ class ChatTemplate:
                     "supports_tool_calls": ling_calls(1),
                     "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
                     "supports_parallel_tool_calls": ling_calls(2),
+                    "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
+        if self._is_mistral:                      # Mistral (serve/mistral_dialect.py): `[TOOL_CALLS]NAME[ARGS]{...}` after `[AVAILABLE_TOOLS]`, results in `[TOOL_RESULTS]`
+            def mistral_calls(count):
+                calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}} for i in range(count)]
+                messages = [user, {"role": "assistant", "content": "", "tool_calls": [{"function": call} for call in calls]}]
+                messages += [{"role": "tool", "content": f"strata_caps_result_{i}"} for i in range(count)] + [user]
+                prompt = render(messages, tools)
+                return all(f"[TOOL_CALLS]strata_caps_call_{i}[ARGS]" in prompt and f"strata_caps_result_{i}" in prompt
+                           and "[TOOL_RESULTS]" in prompt for i in range(count))
+            return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description", "[AVAILABLE_TOOLS]")),
+                    "supports_tool_calls": mistral_calls(1),
+                    "supports_system_role": "strata_caps_system" in render(
+                        [{"role": "system", "content": "strata_caps_system"}, user]),
+                    "supports_parallel_tool_calls": mistral_calls(2),
                     "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
         if "<tool_calls{}>" in self.source:      # Hy4-Flash (serve/hy4_dialect.py): its own spelling of the same capabilities
             def hy4_calls(count):
@@ -3222,6 +3240,81 @@ class InklingOutputParser(JsonOutputParser):
         return out + super().finish(reason)
 
 
+class MistralOutputParser(OutputParser):
+    """The parser for Mistral's Tekken v13+ models (Mistral 5 Nano / NemoChonk-Nano): the model opens its thinking itself (`[THINK]`, which the
+    tokenizer directory spells `<think>`) and closes it with `</think>`; a call is `[TOOL_CALLS]NAME[ARGS]{json}`.  serve/mistral_dialect.py reads the
+    calls as the text arrives and hands each whole one to this class (a call is never streamed in pieces); the reasoning and the answer's text are
+    OutputParser's.  With thinking on the parser starts in the reasoning (the model's own `<think>` is dropped); with thinking off it starts in the
+    answer, and a `<think>` the model writes anyway starts the reasoning there."""
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+        super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=recover,
+                         declared_only=declared_only, deferred=deferred)
+        from serve import mistral_dialect
+        self._dialect = mistral_dialect.MistralDialect(resolve=self._mistral_tool, reasoning=self.state == "reasoning")
+
+    def _mistral_tool(self, name: str) -> str | None:
+        """#3075: the declared tool a call's `name` names (an alias spelling resolved; `deferred`: any name); None for one the request did not
+        declare."""
+        return self.aliases.get(name, name) if self._callable(name) else None
+
+    @property
+    def clean(self) -> bool:
+        """The dialect's held text counts too: the start of a marker still arriving, a call being written."""
+        return super().clean and self._dialect.state in ("start", "text") and not self._dialect.buf
+
+    def feed(self, delta: str) -> list[Event]:
+        return self._read(self._dialect.feed(delta))
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        return self._read(self._dialect.finish(reason)) + super().finish(reason)
+
+    def _read(self, pieces: list) -> list[Event]:
+        out: list[Event] = []
+        for piece in pieces:
+            kind = piece[0]
+            if kind == "text":
+                out += super().feed(piece[1])
+            elif kind == "reason":           # the model opened its thinking inside the answer: what follows is read as the reasoning
+                self.state, self.after_think = "reasoning", False
+                self._reset_track()
+            elif kind == "answer":           # the reply is the answer: there is no thinking to wait for
+                self.state, self.after_think = "content", True
+                self._reset_track()
+            elif kind == "call":
+                out += self._mistral_call(*piece[1:])
+            else:                            # "raw": a call that is not one, as the model wrote it
+                out += self._mistral_raw(piece[1], piece[2])
+        return out
+
+    def _mistral_call(self, name: str, args_json: str, raw: str) -> list[Event]:
+        out: list[Event] = []
+        if self.state == "reasoning":       # not reached with the dialect's own </think>: kept for a text fed by hand
+            out += super().feed(THINK_END + "\n\n")
+        held, self.buf = self.buf, ""
+        if held and self.state == "content" and held.strip("\n"):
+            out.append(Event("content", self._track(held)))   # text held back as the possible start of a tag: it was the answer's
+        try:
+            args = json.loads(args_json) if args_json.strip() else {}
+        except ValueError:
+            args = None
+        if not isinstance(args, dict):
+            return out + self._mistral_raw(raw, None)
+        self.state, self.lead = "content", True
+        out.append(Event("tool_call", call=ToolCall(name=name, arguments=args)))
+        return out
+
+    def _mistral_raw(self, text: str, name) -> list[Event]:
+        if name:
+            self.unread += 1                 # logged by the server: otherwise "the model ignored my tool" is the only clue
+            if len(self.unread_names) < 5:
+                self.unread_names.append(name[:80])
+        kind = "reasoning" if self.state == "reasoning" else "content"
+        text, self.buf = self.buf + text, ""
+        return [Event(kind, self._track(text))] if text else []
+
+
 def parser_for_template(source: str | None):
     """The OutputParser class for a chat template's text, by the tool-call form the template documents (serve/toolformat.py):
     the JSON form gets JsonOutputParser; the XML form every Strata model ships with, templates without tools, and forms nothing
@@ -3234,4 +3327,6 @@ def parser_for_template(source: str | None):
         return Ling32OutputParser
     if kind == "inkling2":
         return InklingOutputParser
+    if kind == "mistral":
+        return MistralOutputParser
     return JsonOutputParser if kind == "json" else OutputParser

@@ -676,6 +676,12 @@ MODEL_CARD_SAMPLING["qwen4exp_q4_lite"] = {"thinking": {"temperature": 1.0, "top
 # engine keeps its own top_k 64 / top_p 1.0.  Before, a request that named nothing got the engine's temperature 0 (greedy), which can loop.
 MODEL_CARD_SAMPLING.update({arch: {"thinking": {"temperature": 1.0}, "instruct": {"temperature": 1.0}}
                             for arch in ("inkling2_loop", "inkling2", "inkling2_loop_text")})
+# Mistral 5 Nano (NemoChonk-Nano-95B-A7B; the vLLM recipe of mistralai/NemoChonk-Nano-95B-A7B-Preview, read 2026-12-19): temperature 1.0, top_p 1.0,
+# min_p 0.005, for thinking and non-thinking alike (the model has no setting that turns its thinking off).  No top_k: the card cuts with min_p, and a
+# top_k of the GEN line would keep the engine at its 64 candidates.  Before, a request that named nothing got Qwen3.8's card (top_p 0.95, top_k 20).
+MODEL_CARD_SAMPLING["mistral5-nano"] = {"thinking": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+                                        "instruct": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}}
+FAMILY_MODEL_NAMES["mistral5-nano"] = "mistral5-nano"
 
 
 # The card's penalties: a greedy request must not get them (see model_card_sampling)
