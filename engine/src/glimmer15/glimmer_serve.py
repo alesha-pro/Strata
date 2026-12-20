@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Text chat for the packed INT4 target and DFlash-2 assistant."""
 import argparse
+import base64
 import json
 import re
 import subprocess
 import sys
 import time
+import urllib.request
 import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -19,6 +21,8 @@ from glimmer_protocol import Channels, Policy, fail, history
 
 MODEL = "muse-glimmer"
 EFFORTS = ("low", "medium", "high", "xhigh")
+H_TEXT = 6656  # must match H in runner/glimmer_runner.cu
+IMAGE_TOKEN_ID, IMAGE_START_TOKEN, IMAGE_END_TOKEN = 200092, 200080, 200081
 
 
 class ChatFormat:
@@ -83,6 +87,86 @@ class Runner:
             raise RuntimeError("runner exited")
         return json.loads(line)
 
+    def _vision_embed(self, image_bytes):
+        # vision_bridge.py: a separate process (needs torch/torchvision, which
+        # this venv deliberately doesn't have) that runs the real Muse-Glimmer
+        # vision tower on CPU and hands back projected per-patch embeddings.
+        req = urllib.request.Request(
+            self.args.vision_bridge_url + "/embed", data=image_bytes,
+            headers={"Content-Type": "application/octet-stream"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                payload = json.loads(resp.read())
+        except Exception as exc:
+            fail(f"vision bridge unreachable or failed: {exc}")
+        if "error" in payload:
+            fail(f"vision bridge error: {payload['error']}")
+        if payload.get("hidden") != H_TEXT:
+            fail("vision bridge hidden size mismatch")
+        return base64.b64decode(payload["embeds_b64"]), payload["count"]
+
+    @staticmethod
+    def _decode_image_url(url):
+        if not isinstance(url, str) or not url.startswith("data:"):
+            fail("only base64 data: image URLs are supported")
+        header, _, data = url.partition(",")
+        if ";base64" not in header:
+            fail("only base64 data: image URLs are supported")
+        try:
+            return base64.b64decode(data)
+        except Exception:
+            fail("invalid base64 image data")
+
+    def _collect_images(self, messages):
+        # chat_template.jinja's render_content() already understands a list
+        # `content` of text/image/video parts natively: it emits exactly one
+        # literal `<|patch|>` marker per image (bypassing its own "<|"
+        # escaping, which exists specifically so free text in a message can't
+        # forge special tokens). We leave messages untouched - the template
+        # renders the placeholders - and separately compute each image's real
+        # embeddings and true patch count here, in the same left-to-right
+        # order the template will emit their single-token markers in. Those
+        # single markers get expanded into the full
+        # <|image_start|>...N patches...<|image_end|> sequence afterward, by
+        # walking the already-tokenized ids (see _expand_image_tokens).
+        if not isinstance(messages, list) or not messages:
+            fail("expected nonempty messages")
+        images = []
+        for m in messages:
+            content = m.get("content") if isinstance(m, dict) else None
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                ptype = part.get("type") if isinstance(part, dict) else None
+                if ptype in ("image", "input_image", "image_url"):
+                    url = part.get("image_url")
+                    url = url.get("url") if isinstance(url, dict) else part.get("image")
+                    image_bytes = self._decode_image_url(url)
+                    images.append(self._vision_embed(image_bytes))
+                elif ptype in ("video", "input_video", "video_url"):
+                    fail("video content is not supported")
+        return images
+
+    def _expand_image_tokens(self, ids, images):
+        if not images:
+            return ids, b""
+        out, embeds, it = [], bytearray(), iter(images)
+        for tok in ids:
+            if tok != IMAGE_TOKEN_ID:
+                out.append(tok)
+                continue
+            try:
+                chunk, count = next(it)
+            except StopIteration:
+                fail("fewer images than image placeholders in the rendered prompt")
+            out.append(IMAGE_START_TOKEN)
+            out.extend([IMAGE_TOKEN_ID] * count)
+            out.append(IMAGE_END_TOKEN)
+            embeds += chunk
+        if next(it, None) is not None:
+            fail("more images than image placeholders in the rendered prompt")
+        return out, bytes(embeds)
+
     def close(self):
         self.proc.stdin.close()
         try:
@@ -114,7 +198,10 @@ class Runner:
             fail("max_tokens must be an integer in [1,16384]")
         policy = Policy(request)
         effort = request.get("reasoning_effort", self.args.reasoning_effort)
-        ids = self.format.encode(request.get("messages"), effort, policy=policy)
+        messages = request.get("messages")
+        images = self._collect_images(messages)
+        ids = self.format.encode(messages, effort, policy=policy)
+        ids, image_embeds = self._expand_image_tokens(ids, images)
         if len(ids) + limit + 16 > self.args.capacity:
             fail("prompt and output exceed capacity minus 16 reserved tokens")
         params = {k: request[k] for k in ("temperature", "top_k", "top_p", "min_p", "seed")
@@ -123,8 +210,17 @@ class Runner:
                                  not -(2**63) <= params["seed"] < 2**64):
             fail("seed must be a 64-bit integer")
         feedback = bool(policy.stops)
+        # The engine's prefix-cache reuse matches by raw token ID, and every
+        # image patch has the same ID (IMAGE_TOKEN_ID) regardless of which
+        # image it came from - it has no way to tell two different images'
+        # patch runs apart, so a cached span from a prior image could get
+        # reused for this request's (different) one. Images always start
+        # from a clean prefill to rule that out.
+        reuse = False if image_embeds else request.get("prefix_cache", True)
         params.update(ids=ids, max_tokens=limit, stream=stream or feedback,
-                      feedback=feedback, reuse=request.get("prefix_cache", True))
+                      feedback=feedback, reuse=reuse)
+        if image_embeds:
+            params["image_embeds"] = base64.b64encode(image_embeds).decode("ascii")
         meta = dict(id="chatcmpl-" + uuid.uuid4().hex, created=int(time.time()), model=MODEL)
 
         def chunk(delta, finish=None):
@@ -224,8 +320,8 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             size = int(self.headers.get("Content-Length", 0))
-            if not 0 < size <= 1048576:
-                fail("expected 1 to 1048576 bytes")
+            if not 0 < size <= 33554432:
+                fail("expected 1 to 33554432 bytes")
             result = self.server.runner.complete(json.loads(self.rfile.read(size)), event)
             if started:
                 return event(None)
@@ -277,6 +373,7 @@ def main():
     parser.add_argument("--capacity", "--max-context", type=int, default=12288)
     parser.add_argument("--max-tokens", type=int, default=2048)
     parser.add_argument("--reasoning-effort", choices=EFFORTS, default="low")
+    parser.add_argument("--vision-bridge-url", default="http://127.0.0.1:18001")
     parser.add_argument("--cvec", type=Path)
     parser.add_argument("--cvec-scale", type=float)
     parser.add_argument("--cvec-layers")

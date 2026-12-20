@@ -19,6 +19,28 @@ def function_name(tool):
     fail("expected a function with a valid, non-reserved name")
 
 
+_TEXT_PARTS = ("text", "input_text", "output_text")
+_MEDIA_PARTS = ("image", "input_image", "image_url", "video", "input_video", "video_url")
+
+
+def _valid_content_parts(body):
+    # Mirrors chat_template.jinja's render_content: a list of text/image/video
+    # parts, passed through as-is so the template's own placeholder expansion
+    # (and its "<|" escaping of free text) runs unchanged.
+    if not isinstance(body, list) or not body:
+        return False
+    for part in body:
+        if not isinstance(part, dict):
+            return False
+        ptype = part.get("type")
+        if ptype in _TEXT_PARTS:
+            if not isinstance(part.get("text", ""), str):
+                return False
+        elif ptype not in _MEDIA_PARTS:
+            return False
+    return True
+
+
 def history(messages):
     if not isinstance(messages, list) or not messages:
         fail("expected nonempty messages")
@@ -65,7 +87,8 @@ def history(messages):
             if not isinstance(name, str) or not name:
                 fail("tool result needs a name or matching tool_call_id")
             out["name"] = name
-        if not isinstance(body, str) and not (body is None and out.get("tool_calls")):
+        if (not isinstance(body, str) and not (body is None and out.get("tool_calls"))
+                and not _valid_content_parts(body)):
             fail("expected text messages")
         result.append(out)
     return result

@@ -36,6 +36,7 @@ using std::cerr;
 using std::cout;
 using d::B;
 constexpr int H=6656,I=19968,V=202048;
+constexpr int IMAGE_TOKEN_ID=200092,IMAGE_EMBED_CAP=8192;
 static_assert(sizeof(l::Hit)==sizeof(d::Candidate));
 void ck(cudaError_t rc,int line){
     if(rc)throw std::runtime_error("CUDA line "+std::to_string(line)+" "+cudaGetErrorString(rc));
@@ -71,6 +72,22 @@ __global__ void lookup(l::Weight w,const int *ids,B *out,const t::State *from,bo
     float inv=1.f/sqrtf(sum/H+1e-5f);
     #pragma unroll
     for(int j=0;j<13;++j)out[r*H+512*j+threadIdx.x]=B(float(v[j])*inv);
+}
+// Overwrites the rows `lookup` just wrote for any position whose token is
+// the image placeholder, with externally computed vision embeddings. Mirrors
+// the HF reference's `inputs_embeds.masked_scatter(image_mask, image_embeds)`:
+// a full replacement, not a blend, and image embeddings skip the embed-table
+// RMS norm `lookup` applies (they carry their own `perception_emb_norm`).
+// One block per row, 256 threads strided over H; slots are consumed in
+// left-to-right token order via an atomic cursor reset once per request.
+__global__ void patch_image(const int *ids,const t::State *from,const float *embeds,int *cursor,B *out){
+    int r=blockIdx.x,pos=(from?from->pos:0)+r;
+    if(ids[pos]!=IMAGE_TOKEN_ID)return;
+    __shared__ int slot;
+    if(!threadIdx.x)slot=atomicAdd(cursor,1);
+    __syncthreads();
+    const float* src=embeds+size_t(slot)*H;
+    for(int j=threadIdx.x;j<H;j+=blockDim.x)out[r*H+j]=B(src[j]);
 }
 __global__ void unpack(B *src,B *a,B *b,B *v,B *gate,int n,int k){
     int i=blockIdx.x*256+threadIdx.x,r=blockIdx.y;
@@ -246,6 +263,9 @@ struct Rank: t::Linear {
     bool directed=env("GLIMMER_REPLAY_ACCEPTANCE",0);
     l::Weight simulated[52][2][4]{};
     float *partial_rows=nullptr;
+    float *image_embeds=nullptr;
+    int *image_cursor=nullptr;
+    bool has_images=false;
     l::Weight head,embedding;
     std::map<string,l::Weight> draft_weights;
     cudaStream_t stream{};
@@ -376,6 +396,11 @@ struct Rank: t::Linear {
         cache=mem.alloc<d::Cache>(5);out=mem.alloc<d::RoundOutput>(1);
         size=(batch>128?132ULL:80ULL)<<20;
         scratch=mem.alloc<char>(size);
+        // Large and only ever touched during prompt prefill (never by the
+        // decode hot path) - kept after all the small per-round decode
+        // structures above so it can't land between them and hurt their
+        // locality.
+        image_embeds=mem.alloc<float>(size_t(IMAGE_EMBED_CAP)*H);image_cursor=mem.alloc<int>(1);
         CU(cudaMemset(hits,0,sizeof(*hits)*16));CU(cudaMemset(w.z.amax,0,64));
         init_draft(dr);
         require(cfg.chunk==128||cfg.chunk==256||cfg.chunk==512||cfg.chunk==1024,"attention chunk");
@@ -613,6 +638,7 @@ struct Rank: t::Linear {
     }
     void prefill(int rows,bool last,bool with_draft,int pad=0){
         lookup<<<rows,512,0,stream>>>(embedding,prompt,w.res,w.state);
+        if(has_images)patch_image<<<rows,256,0,stream>>>(prompt,w.state,image_embeds,image_cursor,w.res);
         skip_head=!last||directed;
         head_rows=rows-pad;
         engine->shadow(rows,stream);engine->commit(rows-pad-1,stream);
@@ -657,8 +683,11 @@ struct Rank: t::Linear {
         CU(cudaMemcpyAsync(host,out,sizeof(*out),cudaMemcpyDeviceToHost,stream));
         mark("end");
     }
-    void reset(const vector<int>& ids,int tokens,string precision,string wire_name,int cached=0){
+    void reset(const vector<int>& ids,int tokens,string precision,string wire_name,int cached=0,
+               const vector<float>& image_embeds_in={}){
         use();
+        require(image_embeds_in.size()%H==0 && image_embeds_in.size()/H<=size_t(IMAGE_EMBED_CAP),
+                "image_embeds size must be a multiple of hidden size, under the per-request image-token cap");
         if(precision=="a8")mode=int8;
         else if(precision=="mix")mode=mixed;
         else if(precision=="a16")mode=bf16;
@@ -680,6 +709,11 @@ struct Rank: t::Linear {
         if(cached)transfer(std::max(0,cached-d::W),cached,true);
         if(save)CU(cudaMemset(cache,0,5*sizeof(d::Cache)));
         CU(cudaMemcpy(prompt+cached,ids.data()+cached,(ids.size()-cached)*4,cudaMemcpyHostToDevice));
+        has_images=!image_embeds_in.empty();
+        if(has_images){
+            CU(cudaMemset(image_cursor,0,4));
+            CU(cudaMemcpy(image_embeds,image_embeds_in.data(),image_embeds_in.size()*4,cudaMemcpyHostToDevice));
+        }
         CU(cudaDeviceSynchronize());
         pre.reset();early.reset();tail.reset();decode.reset();clear_trace();
     }
@@ -704,6 +738,7 @@ struct Case {
     string topology,mode,precision,wire,path;
     int tokens;
     vector<int> ids;
+    vector<float> image_embeds;
     int width=0,pp_tile=0;
     string pp_method;
     void load(){
@@ -841,7 +876,7 @@ struct Session {
         double origin=now();
         each([&](Rank& r){
             r.collect_logits=sampling||audit;
-            r.reset(input,test.tokens,test.precision,test.wire,cached);
+            r.reset(input,test.tokens,test.precision,test.wire,cached,test.image_embeds);
         });
         // Compile only the partitions reachable in the current interval.
         // Shrinking the grid does not change split boundaries or cache indices.
@@ -1084,7 +1119,7 @@ int main(int argc,char** argv){
                 Case request{std::to_string(devices),"graph",devices==1?"a8":"mix",
                              devices==1?"fp32":"bf16","stdio",0};
                 Options options;
-                if(!parse_request(line,capacity,V,request.ids,request.tokens,&options)){
+                if(!parse_request(line,capacity,V,request.ids,request.tokens,&options,&request.image_embeds)){
                     cout<<"{\"error\":\"invalid ids, output budget, capacity or sampling options\"}"<<std::endl;
                     continue;
                 }

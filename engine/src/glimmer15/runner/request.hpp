@@ -13,5 +13,6 @@ struct Options {
     int sample(const std::vector<float>& logits);
 };
 bool parse_request(const std::string& line,int capacity,int vocab,
-                   std::vector<int>& ids,int& tokens,Options* options=nullptr);
+                   std::vector<int>& ids,int& tokens,Options* options=nullptr,
+                   std::vector<float>* image_embeds=nullptr);
 }

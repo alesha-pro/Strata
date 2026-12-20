@@ -3,12 +3,47 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <cstring>
 
 namespace glimmer {
+namespace {
+// Decodes standard base64 (with or without padding) into raw bytes, then
+// reinterprets those bytes as a little-endian float32 array. Returns false
+// on malformed input (bad alphabet or a byte count not a multiple of 4).
+bool decode_base64_floats(const std::string& text,std::vector<float>& out){
+    static int8_t table[256];
+    static bool init=false;
+    if(!init){
+        std::fill(std::begin(table),std::end(table),int8_t(-1));
+        const char* alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for(int i=0;i<64;++i)table[uint8_t(alphabet[i])]=int8_t(i);
+        init=true;
+    }
+    std::vector<uint8_t> bytes;
+    bytes.reserve(text.size()/4*3);
+    unsigned buf=0;int bits=0;
+    for(char c:text){
+        if(c=='='||c=='\n'||c=='\r')continue;
+        int8_t v=table[uint8_t(c)];
+        if(v<0)return false;
+        buf=(buf<<6)|v;bits+=6;
+        if(bits>=8){bits-=8;bytes.push_back(uint8_t((buf>>bits)&0xFF));}
+    }
+    if(bytes.size()%4)return false;
+    out.resize(bytes.size()/4);
+    std::memcpy(out.data(),bytes.data(),bytes.size());
+    return true;
+}
+}
 bool parse_request(const std::string& line,int capacity,int vocab,
-                   std::vector<int>& ids,int& tokens,Options* options) {
+                   std::vector<int>& ids,int& tokens,Options* options,
+                   std::vector<float>* image_embeds) {
     using json=nlohmann::json;
-    if(line.size()>size_t(capacity)*16+256) return false;
+    // Must cover the worst case of an "image_embeds" field too: base64 of
+    // IMAGE_EMBED_CAP*H float32s (IMAGE_EMBED_CAP=8192, H=6656 in
+    // glimmer_runner.cu) is up to ~292MB of base64 text.
+    constexpr size_t max_image_embeds_b64=300000000;
+    if(line.size()>size_t(capacity)*16+256+max_image_embeds_b64) return false;
     auto j=json::parse(line,nullptr,false);
     if(!j.is_object() || (!options && j.size()!=2) || !j.contains("ids") || !j.contains("max_tokens"))
         return false;
@@ -25,6 +60,9 @@ bool parse_request(const std::string& line,int capacity,int vocab,
             else if(key=="min_p" && v.is_number() && v>=0 && v<=1)o.min_p=v;
             else if(key=="top_k" && v.is_number_unsigned() && v.get<uint64_t>()<=uint64_t(vocab))o.top_k=v;
             else if(key=="seed" && v.is_number_integer())o.rng.seed(v.get<uint64_t>());
+            else if(key=="image_embeds" && v.is_string()){
+                if(!image_embeds || !decode_base64_floats(v.get<std::string>(),*image_embeds))return false;
+            }
             else return false;
         }
         if(o.feedback && !o.stream)return false;
