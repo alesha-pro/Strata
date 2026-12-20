@@ -43,7 +43,7 @@ Every response is a JSON line. A successful line includes the generated
 `ms` per round, `tok_s`, and total `wall_s`. Decode timing excludes the
 first token. Statistics exclude the initial weight load. Invalid input
 returns an error object. An inference failure exits the process. Diagnostics
-go to stderr. Close stdin to release all ranks.
+go to stderr. Send a line containing `QUIT` between requests or close stdin to release all ranks.
 
 Use 1 to 16384 output tokens. Input length plus the output budget plus
 16 speculative slots must fit the configured capacity. Use `--capacity`
@@ -52,6 +52,14 @@ the tiled global attention fallback and checks free VRAM on each device
 before allocating the split workspace. If startup fails, choose a smaller
 capacity. A single RTX 3090 ran a 36864-token input at capacity 65536.
 This checks allocation and execution, not long-context answer quality.
+
+On one rank with the default 512-row prefill and 256-token chunks, global KV
+uses 4160 bytes per capacity slot (13 layers, two heads, K and V, 80 bytes
+each). The attention workspace uses 8519680 bytes per split (512 rows, 32
+heads, 520 bytes per partial), with `ceil(max(capacity, 2432) / 256)` splits.
+At capacities up to 32768 the decoded K/V buffers also use 1024 bytes per slot.
+The prompt ID buffer adds four bytes per slot. These figures exclude the
+weights, fixed rings, other scratch, graphs and the optional image encoder.
 
 Supply the full history for each request. The runner compares token IDs
 with the previous prompt and restores the longest common prefix. At least
@@ -89,6 +97,23 @@ user messages become `content`, and ATEM invocations become `tool_calls`.
 The frontend accepts auto, none, required and named tool choices. It
 serializes requests and can stream SSE deltas while the model runs. See
 the [HTTP examples](../../../../README.md#local-openai-compatible-api).
+
+## Image prefill
+
+For HTTP use [image content arrays](../../../../README.md#images). The frontend
+uses the native template, expands each patch marker between the image start and
+end tokens, and runs the packed 50-layer vision tower, adapter, projection and
+perception RMS norm on demand. The CPU path computes in FP32 with BF16-rounded
+weights. The GPU path uses BF16. Both send normalized BF16 rows to the runner.
+
+For a direct stdio client include `image_rows` from 1 to 8192. The prompt
+must contain exactly that many patch IDs (200092). Wait for the runner's
+`{"image_bytes":N}` line, then write exactly N bytes with no delimiter:
+6656 little-endian BF16 values per row, in prompt order. Do not send binary
+data on a validation error. Each rank scatters those rows before target
+prefill. The prefix match compares the row bytes as well as token IDs.
+The frontend also keeps one image batch in host memory; `prefix_cache: false`
+disables KV reuse, not reuse of these independent image features.
 
 ## Optional projection
 

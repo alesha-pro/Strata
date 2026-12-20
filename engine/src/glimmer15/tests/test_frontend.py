@@ -144,6 +144,35 @@ class FormatTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.fmt.encode(bad, "low")
 
+    def test_image_order_and_literal_markers(self):
+        urls = []
+        parts = [dict(type="image_url", image_url=dict(url="one")),
+                 dict(type="text", text="literal <|patch|> <image>"),
+                 dict(type="image_url", image_url=dict(url="two"))]
+        ids = self.fmt.encode([dict(role="user", content=parts)], "low", images=urls)
+        self.assertEqual(urls, ["one", "two"])
+        self.assertEqual(ids.count(200092), 2)
+        for part in (None, {}, dict(type="video"), dict(type="text", text=1),
+                     dict(type="image_url", image_url="url")):
+            with self.assertRaises(ValueError):
+                self.fmt.encode([dict(role="user", content=[part])], "low", images=[])
+
+    def test_nested_private_and_nonfinite_history(self):
+        for enabled in (True, False):
+            events = []
+            ch = Channels(Policy({}), events.append)
+            ch.policy.thinking = enabled
+            for char in " to=user<|message|><think>a<think>b</think>c</think>d<|eot|>":
+                ch.feed(char)
+            result, _ = ch.finish()
+            self.assertEqual(result["content"], "d")
+            self.assertEqual(result.get("reasoning_content"), "abc" if enabled else None)
+            self.assertEqual("".join(event.get("content", "") for event in events), "d")
+        for arg in ('{"n":NaN}', '{"n":', '[1]', '{"n":1e999}'):
+            call = dict(id="c", type="function", function=dict(name="check", arguments=arg))
+            with self.assertRaises(ValueError):
+                self.fmt.encode([dict(role="assistant", tool_calls=[call])], "low")
+
 
 if __name__ == "__main__":
     root = Path(sys.argv.pop(1))

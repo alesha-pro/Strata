@@ -4,7 +4,7 @@
 ![Ampere](https://img.shields.io/badge/Ampere-sm__86-26558a)
 ![GPUs](https://img.shields.io/badge/RTX_3090-1x_%7C_2x_%7C_4x-444444)
 
-Run Meta's packed INT4 text model and DFlash-2 assistant on one 24 GB RTX 3090 or split inference across two or four cards. The [standalone engine](engine/src/glimmer15) loads the original safetensors, verifies the file hashes and packs the matrices in memory. The same process can handle a single prompt, a chat session or a local HTTP endpoint. The desktop app and top-level launcher do not select this backend.
+Run Meta's packed INT4 model and DFlash-2 assistant on one 24 GB RTX 3090 or split text inference across two or four cards. The [standalone engine](engine/src/glimmer15) loads the original safetensors, verifies the file hashes and packs the matrices in memory. The HTTP endpoint also accepts still images. Image inference was tested on one RTX 3090. The desktop app and top-level launcher do not select this backend.
 
 ## Quick start
 
@@ -20,7 +20,7 @@ python3 -m venv .venv
 python -m pip install 'tokenizers==0.22.2' 'jinja2>=3.1.6,<4' 'huggingface_hub>=1,<2'
 ```
 
-The [model package](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata) contains the target, assistant and optional vector. Check the model license and usage policy. Use a regular local directory because the loader rejects symlinks to individual weight files.
+The [model package](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata) contains the target, assistant and optional vector. Check the model license and usage policy. A Hugging Face snapshot with symlinks to cached blobs works too. The loader checks the opened files against the same size and hash pins.
 
 ```sh
 MODEL="$PWD/models/glimmer"
@@ -70,8 +70,8 @@ curl -sS http://127.0.0.1:18000/v1/chat/completions \
   -d '{"model":"muse-glimmer","messages":[{"role":"user","content":"What is 37 times 19? Answer in digits only."}],"max_tokens":1024,"temperature":0,"reasoning_effort":"low"}'
 ```
 
-Send the full text history on every request. The server handles one request at a time.
-Keep it on loopback. It has no authentication, TLS, batching or vision support.
+Send the full history, including earlier images, on every request. The server handles one request at a time.
+Keep it on loopback. It has no authentication, TLS or batching.
 
 - Set `stream: true` for server-sent events. Set `stream_options.include_usage: true` to receive usage and timings before `[DONE]`.
 - The native self channel becomes `reasoning_content`. Visible text goes to `content`. Effort levels are `low` (default), `medium`, `high` and `xhigh`. Use `enable_thinking` at the top level or inside `chat_template_kwargs`. Omit it for the model's normal recipient choice. True starts a self message. False starts the answer directly, or primes a tool recipient or an empty plan when tools are available. Any further self messages stay hidden in this mode. The template has no native zero-effort setting.
@@ -94,7 +94,34 @@ curl -N http://127.0.0.1:18000/v1/chat/completions \
   }'
 ```
 
-For raw token IDs and benchmark plans see the [native protocol](engine/src/glimmer15/runner/README.md). The `--serve-stdio` mode accepts one JSON request per line.
+### Images
+
+Install the optional packages in the server environment. Choose matching PyTorch and torchvision builds for your CUDA driver. Text requests do not import these packages. The first image pays for importing them and unpacking the vision weights.
+
+```sh
+python -m pip install torch 'torchvision>=0.27' pillow safetensors
+python glimmer_serve.py serve --model-dir "$MODEL" --vision-device auto
+```
+
+Send a local photo from the client. Only inline PNG, JPEG and WebP data URLs are accepted. The server never fetches URLs or opens client-supplied paths. Videos and animated images are not supported.
+
+```python
+import base64, json, pathlib, urllib.request
+
+data = base64.b64encode(pathlib.Path("photo.jpg").read_bytes()).decode()
+parts = [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + data}},
+         {"type": "text", "text": "Describe this photo."}]
+body = {"model": "muse-glimmer", "messages": [{"role": "user", "content": parts}]}
+req = urllib.request.Request("http://127.0.0.1:18000/v1/chat/completions",
+                             json.dumps(body).encode(), {"Content-Type": "application/json"})
+print(json.load(urllib.request.urlopen(req))["choices"][0]["message"])
+```
+
+- `--vision-device auto` checks free memory on the first visible GPU after the text runner starts. It falls back to CPU for the encoder if memory is tight. Use `gpu` to require CUDA or `cpu` to keep the encoder off the GPU. The language model still needs CUDA. Both paths allow 4096 visual tokens per image. The whole prompt, including these tokens, must fit the context budget.
+- Each image is limited to 8 MiB decoded file size, 16 megapixels and 16384 pixels per side. Each request is limited to 16 MiB of JSON, eight images, 32 megapixels and 8192 visual tokens in total.
+- `timings.vision_device`, `vision_ms`, `image_tokens` and `cached_images` report placement, encoder time including lazy initialization, visual token count and reused encodings. Runner timings exclude image processing. A changed image invalidates KV reuse at the first different embedding, even if its patch count stays the same.
+
+For raw token IDs, image framing and benchmark plans see the [native protocol](engine/src/glimmer15/runner/README.md).
 
 ## Measurements
 
@@ -150,6 +177,13 @@ python tests/test_serve_e2e.py --url http://127.0.0.1:18000
 ```
 
 Use a dedicated instance. The suite exercises real calls, streaming, reasoning, cache rollback, sampling, stop sequences and the P2 recurrence. It prints decode rates and accepts an optional minimum P2 rate via `--min-decode`.
+
+For live image tests, use the chelsea and coffee photos from scikit-image. For numerical checks, stop the server and use a separate reference environment with Transformers 5.18.0, torch 2.15 and torchvision 0.29.2. The reference test compares both patches and projected rows with zero tolerance.
+
+```sh
+python tests/test_vision_e2e.py --device gpu --cat chelsea.png --coffee coffee.png
+python tests/test_vision_reference.py "$MODEL" astronaut.png cuda
+```
 
 The synthetic graph checks block routing, both ends of the projection range, draft taps, quantized head inputs and serial and speculative shapes. To include weight checks in CTest, configure with `-DMODELS="$MODEL"`.
 

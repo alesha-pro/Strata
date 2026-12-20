@@ -1,4 +1,4 @@
-"""Glimmer 1.5 text messages, native recipients and ATEM tool calls."""
+"""Glimmer 1.5 messages, native recipients and ATEM tool calls."""
 import html
 import json
 import re
@@ -19,7 +19,7 @@ def function_name(tool):
     fail("expected a function with a valid, non-reserved name")
 
 
-def history(messages):
+def history(messages, images=None):
     if not isinstance(messages, list) or not messages:
         fail("expected nonempty messages")
     result, pending = [], {}
@@ -28,6 +28,27 @@ def history(messages):
                 "system", "developer", "user", "assistant", "tool"):
             fail("invalid message role")
         role, body = m["role"], m.get("content")
+        if isinstance(body, list) and body:
+            parts = []
+            for part in body:
+                if not isinstance(part, dict):
+                    fail("expected a content part")
+                kind = part.get("type")
+                if kind == "text" and isinstance(part.get("text"), str):
+                    parts.append(dict(type="text", text=part["text"]))
+                elif kind == "image_url" and role == "user" and images is not None:
+                    source = part.get("image_url")
+                    if not isinstance(source, dict) or not isinstance(source.get("url"), str):
+                        fail("expected image_url.url")
+                    if len(images) >= 8:
+                        fail("expected at most eight images")
+                    images.append(source["url"])
+                    parts.append(dict(type="image_url"))
+                else:
+                    fail("expected text or a user image_url")
+            body = parts
+        elif not isinstance(body, str) and not (role == "assistant" and body is None and m.get("tool_calls")):
+            fail("expected text or a nonempty content array")
         out = dict(role=role, content=body)
         if role == "assistant":
             thought = m.get("reasoning_content") or m.get("reasoning")
@@ -49,6 +70,7 @@ def history(messages):
                         args = json.loads(args)
                     if not isinstance(args, dict):
                         fail("function arguments must be a JSON object")
+                    json.dumps(args, allow_nan=False)
                     pending[key] = name
                     out["tool_calls"].append(dict(id=key, type="function",
                                                   function=dict(name=name, arguments=args)))
@@ -65,8 +87,6 @@ def history(messages):
             if not isinstance(name, str) or not name:
                 fail("tool result needs a name or matching tool_call_id")
             out["name"] = name
-        if not isinstance(body, str) and not (body is None and out.get("tool_calls")):
-            fail("expected text messages")
         result.append(out)
     return result
 
@@ -175,7 +195,7 @@ class Channels:
         self.policy, self.emit = policy, emit
         self.buffer = policy.prefix
         self.recipient = None
-        self.inline_thought = False
+        self.inline_thought = 0
         self.calls = []
         self.message = dict(role="assistant", content="")
         self.stopped = False
@@ -247,7 +267,7 @@ class Channels:
                 self.buffer = before
                 self.body(True)
                 self.buffer = rest
-                self.inline_thought = tag == "<think>"
+                self.inline_thought = max(0, self.inline_thought + (1 if tag == "<think>" else -1))
                 self.recipient = "self" if self.inline_thought else "user"
                 continue
             marker, sep, rest = self.buffer[boundary.start():].partition("|>")
@@ -259,7 +279,7 @@ class Channels:
             self.buffer = self.buffer[:boundary.start()]
             self.body(True)
             self.buffer, self.recipient = rest, None
-            self.inline_thought = False
+            self.inline_thought = 0
             if marker in ("<|eot|>", "<|end_of_text|>"):
                 self.stopped = True
 

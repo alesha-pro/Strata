@@ -90,8 +90,13 @@ endif()
 if(GLIMMER_CUDA)
   set(GLIMMER_LT_ROOT "" CACHE PATH "Optional CUDA 13 cuBLASLt root for prefill comparisons")
   if(GLIMMER_LT_ROOT)
-    set(lt_flags -DGLIMMER_USE_LT -I${GLIMMER_LT_ROOT}/include)
-    set(lt_link -Xlinker=${GLIMMER_LT_ROOT}/lib/libcublasLt.so.13 -Xlinker=-rpath -Xlinker=${GLIMMER_LT_ROOT}/lib)
+    unset(lt_library CACHE)
+    find_library(lt_library NAMES libcublasLt.so.13 libcublasLt.so.12 cublasLt
+      PATHS "${GLIMMER_LT_ROOT}/lib" "${GLIMMER_LT_ROOT}/lib64" NO_DEFAULT_PATH REQUIRED)
+    get_filename_component(lt_dir "${lt_library}" DIRECTORY)
+    # A separate Lt toolkit must not override nvcc's own runtime headers.
+    set(lt_flags -DGLIMMER_USE_LT -I${bin}/../include -I${GLIMMER_LT_ROOT}/include)
+    set(lt_link -Xlinker=${lt_library} -Xlinker=-rpath -Xlinker=${lt_dir})
   endif()
   file(GLOB pp_headers CONFIGURE_DEPENDS glimmer/prefill/*.hpp)
   add_custom_command(OUTPUT pp_linear.o

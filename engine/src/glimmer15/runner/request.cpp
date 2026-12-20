@@ -20,6 +20,7 @@ bool parse_request(const std::string& line,int capacity,int vocab,
             if(key=="stream" && v.is_boolean())o.stream=v;
             else if(key=="feedback" && v.is_boolean())o.feedback=v;
             else if(key=="reuse" && v.is_boolean())o.reuse=v;
+            else if(key=="image_rows" && v.is_number_unsigned() && v.get<uint64_t>()<=8192)o.image_rows=v;
             else if(key=="temperature" && v.is_number() && v>=0 && v<=2)o.temperature=v;
             else if(key=="top_p" && v.is_number() && v>0 && v<=1)o.top_p=v;
             else if(key=="min_p" && v.is_number() && v>=0 && v<=1)o.min_p=v;
@@ -40,6 +41,13 @@ bool parse_request(const std::string& line,int capacity,int vocab,
     for(auto& id:input){
         if(!id.is_number_unsigned() || id.get<uint64_t>()>=uint64_t(vocab)) return false;
         ids.push_back(id.get<int>());
+    }
+    if(options && options->image_rows){
+        // Negative IDs never arrive from the wire. They index normalized BF16
+        // rows for prefill only, and cannot match a text-only cache entry.
+        int rows=0;
+        for(auto& id:ids)if(id==200092)id=-(++rows);
+        if(rows!=options->image_rows)return false;
     }
     return true;
 }

@@ -72,6 +72,12 @@ __global__ void lookup(l::Weight w,const int *ids,B *out,const t::State *from,bo
     #pragma unroll
     for(int j=0;j<13;++j)out[r*H+512*j+threadIdx.x]=B(float(v[j])*inv);
 }
+// lookup skips negative IDs. Do not apply the text embedding norm again.
+__global__ void scatter_image(const int* ids,const t::State* state,const B* image,B* out){
+    int row=blockIdx.x, token=ids[state->pos+row];
+    if(token>=0)return;
+    for(int i=threadIdx.x;i<H;i+=blockDim.x)out[row*H+i]=image[(-1-token)*H+i];
+}
 __global__ void unpack(B *src,B *a,B *b,B *v,B *gate,int n,int k){
     int i=blockIdx.x*256+threadIdx.x,r=blockIdx.y;
     B z=src[r*(2*n+2*k)+i];
@@ -238,6 +244,8 @@ struct Rank: t::Linear {
     c::Wire wire=c::Wire::FP32;
     enum Mode {int8,mixed,bf16,qad} mode=int8;
     Arena mem;
+    std::unique_ptr<Arena> image_mem;
+    B* image=nullptr;
     Layer layers[52];
     int sim=env("GLIMMER_SIM_TP",0),sim_attn=env("GLIMMER_SIM_ATTN",sim);
     std::unique_ptr<prefill::Linear> wide;
@@ -613,6 +621,7 @@ struct Rank: t::Linear {
     }
     void prefill(int rows,bool last,bool with_draft,int pad=0){
         lookup<<<rows,512,0,stream>>>(embedding,prompt,w.res,w.state);
+        if(image)scatter_image<<<rows,512,0,stream>>>(prompt,w.state,image,w.res);
         skip_head=!last||directed;
         head_rows=rows-pad;
         engine->shadow(rows,stream);engine->commit(rows-pad-1,stream);
@@ -802,6 +811,7 @@ struct Session {
         cout<<name<<" "<<tag<<" rows="<<written<<std::endl;
     }
     vector<int> previous;
+    vector<uint16_t> previous_image;
     void run(const Case& test,Options* options=nullptr){
         bool resident=options!=nullptr;
         bool sampling=resident&&options->temperature>0;
@@ -809,7 +819,14 @@ struct Session {
         int cached=0;
         if(resident&&options->reuse){
             int limit=std::min(previous.size(),test.ids.size()-1);
-            while(cached<limit&&previous[cached]==test.ids[cached])++cached;
+            while(cached<limit&&previous[cached]==test.ids[cached]){
+                int token=test.ids[cached];
+                if(token<0){
+                    size_t offset=size_t(-1-token)*H;
+                    if(std::memcmp(previous_image.data()+offset,options->image.data()+offset,H*2))break;
+                }
+                ++cached;
+            }
         }
         bool directed=ranks.front()->directed;
         require(!directed||(mesh.nr==1&&test.mode=="graph"&&!getenv("GLIMMER_TEACHER")&&
@@ -842,6 +859,13 @@ struct Session {
         each([&](Rank& r){
             r.collect_logits=sampling||audit;
             r.reset(input,test.tokens,test.precision,test.wire,cached);
+            r.image_mem.reset();
+            r.image=nullptr;
+            if(resident&&options->image_rows){
+                r.image_mem=std::make_unique<Arena>();
+                r.image=r.image_mem->alloc<B>(options->image.size());
+                CU(cudaMemcpy(r.image,options->image.data(),options->image.size()*2,cudaMemcpyHostToDevice));
+            }
         });
         // Compile only the partitions reachable in the current interval.
         // Shrinking the grid does not change split boundaries or cache indices.
@@ -913,6 +937,7 @@ struct Session {
         if(resident){
             snapshot(p);
             previous=test.ids;
+            previous_image=std::move(options->image);
         }
         int first=ranks[0]->anchor();
         each([&](Rank& r){require(r.anchor()==first,"TP anchor disagreement");});
@@ -1056,7 +1081,9 @@ int main(int argc,char** argv){
         vector<Case> tests;int cap=32;
         if(serve){
             require(devices==1||devices==2||devices==4,"invalid device count");
-            require(capacity>=32&&capacity<=65536,"capacity must be in [32,65536]");
+            require(capacity>=32&&capacity<=65536,
+                    "capacity must be in [32,65536]; TP1 default global KV uses 4160 bytes/token "
+                    "plus 8519680 bytes per 256-token attention split (512 prefill rows)");
             require(!getenv("GLIMMER_TEACHER")&&!getenv("GLIMMER_AUDIT")&&!getenv("GLIMMER_PP_SAVE")
                     &&!env("GLIMMER_REPLAY_ACCEPTANCE",0),"disable diagnostics for stdio");
             if(devices>1)setenv("GLIMMER_DRAFT_TP","2",0);
@@ -1081,12 +1108,21 @@ int main(int argc,char** argv){
             cout<<"{\"ready\":true,\"capacity\":"<<capacity<<"}"<<std::endl;
             string line;
             while(std::getline(std::cin,line)){
+                if(line=="QUIT")break;
                 Case request{std::to_string(devices),"graph",devices==1?"a8":"mix",
                              devices==1?"fp32":"bf16","stdio",0};
                 Options options;
                 if(!parse_request(line,capacity,V,request.ids,request.tokens,&options)){
                     cout<<"{\"error\":\"invalid ids, output budget, capacity or sampling options\"}"<<std::endl;
                     continue;
+                }
+                if(options.image_rows){
+                    // Acknowledge only validated requests before reading binary
+                    // data so rejected requests cannot desynchronize the pipe.
+                    options.image.resize(size_t(options.image_rows)*H);
+                    size_t bytes=options.image.size()*2;
+                    cout<<"{\"image_bytes\":"<<bytes<<"}"<<std::endl;
+                    if(!std::cin.read(reinterpret_cast<char*>(options.image.data()),bytes))break;
                 }
                 if(options.temperature>0)request.mode="serial";
                 session.run(request,&options);
