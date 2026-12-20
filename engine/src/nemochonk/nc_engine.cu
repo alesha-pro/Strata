@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cfloat>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -226,6 +227,16 @@ struct MoeLayerWeights {
     std::vector<uint32_t> expert_hits;
     uint64_t lru_clock = 0;
     std::unique_ptr<live::Policy> adaptive;
+
+    // Exclusive tiers: which arena slice currently holds each expert's host
+    // copy — itself, or the slice inherited from the expert that replaced it
+    // in VRAM. -1 = resident with no host copy.
+    std::vector<int> home;
+    const uint8_t* home_w1_p(int e) const { return host_arena.get() + slices[(size_t)home[(size_t)e]].w1_off; }
+    const uint8_t* home_w1_s(int e) const { return host_arena.get() + slices[(size_t)home[(size_t)e]].s1_off; }
+    const uint8_t* home_w2_p(int e) const { return host_arena.get() + slices[(size_t)home[(size_t)e]].w2_off; }
+    const uint8_t* home_w2_s(int e) const { return host_arena.get() + slices[(size_t)home[(size_t)e]].s2_off; }
+    uint8_t* home_w1_dst(int e) { return host_arena.get() + slices[(size_t)home[(size_t)e]].w1_off; }
 
     // Async g.copy_stream LRU promotion state (zero g.stream stall!)
     bool promo_in_flight = false;
@@ -440,6 +451,7 @@ struct GpuCtx {
     NcLinearWeight output_w;
     __nv_bfloat16* d_final_h = nullptr;
     __nv_bfloat16* d_saved_last_h = nullptr;
+    __nv_bfloat16* d_prev_h = nullptr;      // --prompt-cache only: the row d_saved_last_h held before this token's
     __nv_bfloat16* d_mtp_concat = nullptr;
     __nv_bfloat16* d_mtp_x = nullptr;
     __nv_bfloat16* d_mtp_res = nullptr;
@@ -707,6 +719,8 @@ struct NcEngine::Impl {
     bool q8all=false, replicated=false;
     int stage_min=0, stage_warm=0;
     int cache_warm=0, cache_budget=0;
+    bool no_host_pin=false;
+    bool exclusive_tiers=false;
     bool prefill=false;
     live::Round admissions;
     bool split_fast=false;
@@ -1220,12 +1234,14 @@ struct NcEngine::Impl {
 
         // Size host RAM arena ONLY for experts that need a host copy!
         size_t cur_off = 0;
+        m.home.assign((size_t)E, -1);
         for (int e = 0; e < E; ++e) {
             auto& sl = m.slices[(size_t)e];
-            if (in_peer[(size_t)e] || (in_vram[(size_t)e] && skip_host_for_vram)) {
+            if (in_peer[(size_t)e] || (in_vram[(size_t)e] && (skip_host_for_vram || (exclusive_tiers && sl.fmt == ExpertFmt::MXFP4)))) {
                 sl.w1_off = sl.s1_off = sl.w2_off = sl.s2_off = 0;
                 continue;
             }
+            m.home[(size_t)e] = e;
             if (sl.fmt == ExpertFmt::MXFP4) {
                 sl.w1_off = cur_off;
                 sl.s1_off = sl.w1_off + eb.w1_packed;
@@ -1251,7 +1267,7 @@ struct NcEngine::Impl {
         for (int t = 0; t < n_thr; ++t) {
             threads.emplace_back([&, t]() {
                 for (int e = t; e < E; e += n_thr) {
-                    if (in_peer[(size_t)e] || (in_vram[(size_t)e] && skip_host_for_vram)) continue;
+                    if (in_peer[(size_t)e] || (in_vram[(size_t)e] && (skip_host_for_vram || (exclusive_tiers && m.slices[(size_t)e].fmt == ExpertFmt::MXFP4)))) continue;
                     std::string ep = m.ckpt_prefix + ".experts." + std::to_string(e);
                     const auto& sl = m.slices[(size_t)e];
                     std::string lerr;
@@ -1284,14 +1300,14 @@ struct NcEngine::Impl {
         for (auto& th : threads) th.join();
         for (const auto& te : terrs) if (!te.empty()) { err = te; return false; }
 
-        if((stage_min || (cache_budget && m.adaptive)) && cur_off){
+        if((stage_min || (cache_budget && m.adaptive)) && cur_off && !no_host_pin){
             NC_CUDA_CHECK(cudaHostRegister(m.host_arena.get(),cur_off,cudaHostRegisterPortable));
             m.registered=true;
         }
         // Upload VRAM-resident MXFP4 experts (either from host_arena or directly via tiny staging buffer!)
         if (m.vram_slots > 0) {
             cudaSetDevice(g.dev_id);
-            if (!skip_host_for_vram) {
+            if (!skip_host_for_vram && !exclusive_tiers) {
                 for (int s = 0; s < m.vram_slots; ++s) {
                     int e = mxfp4_ids[(size_t)s];
                     NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base(s, eb), m.host_w1_p(e), eb.total(), cudaMemcpyHostToDevice));
@@ -1568,7 +1584,7 @@ struct NcEngine::Impl {
             for(int j=0;j<n;j++){
                 int e=cold[i+j];
                 map.slot[e]=j;
-                cudaMemcpyAsync(g.slab[b]+j*eb.total(),m.host_w1_p(e),eb.total(),
+                cudaMemcpyAsync(g.slab[b]+j*eb.total(),m.home_w1_p(e),eb.total(),
                                 cudaMemcpyHostToDevice,g.copy_stream);
             }
             cudaEventRecord(g.ready[b],g.copy_stream);
@@ -1580,6 +1596,15 @@ struct NcEngine::Impl {
                 if(cache_warm ? m.adaptive->warm_score(e)<=m.adaptive->warm_score(old)+1
                               : counts[e]<=counts[old]) break;
                 int slot=m.expert_to_slot[old];
+                // Exclusive tiers: capture the victim into the admitted expert's
+                // arena slice (its RAM copy is no longer needed), then swap homes.
+                if(exclusive_tiers && m.slices[(size_t)old].fmt==ExpertFmt::MXFP4 && m.home[(size_t)e]>=0){
+                    int dst_home=m.home[(size_t)e];
+                    cudaMemcpyAsync(m.host_arena.get()+m.slices[(size_t)dst_home].w1_off,m.gpu_slot_base(slot,eb),eb.total(),
+                                    cudaMemcpyDeviceToHost,g.stream);
+                    m.home[(size_t)old]=dst_home;
+                    m.home[(size_t)e]=-1;
+                }
                 live::warm(m.gpu_slot_base(slot,eb),g.slab[b]+j*eb.total(),eb.total(),g.stream,
                            old,e,m.expert_to_slot,m.slot_to_expert);
                 changed=true;
@@ -1665,10 +1690,24 @@ struct NcEngine::Impl {
                 auto* policy=m.adaptive.get();
                 bool changed=false;
                 if(policy){
+                    int admitted=policy->pending;
                     if(policy->poll(m.promo_ev,m.expert_to_slot,m.slot_to_expert)){
                         changed=true;
                         ++stats.lru_promotions;
                         ++stats.cache_commits;
+                        // Exclusive tiers: the orphaned spare slot still holds the victim's
+                        // weights. Capture them into the admitted expert's slice (its RAM
+                        // copy is no longer needed) before anything re-reads the victim.
+                        if (exclusive_tiers && policy->spare_data >= 0 && admitted >= 0 &&
+                            m.home[(size_t)admitted] >= 0 &&
+                            m.slices[(size_t)policy->spare_data].fmt == ExpertFmt::MXFP4) {
+                            cudaMemcpyAsync(m.home_w1_dst(admitted),
+                                            m.gpu_slot_base(policy->spare, eb), eb.total(),
+                                            cudaMemcpyDeviceToHost, g.copy_stream);
+                            live::check(cudaStreamSynchronize(g.copy_stream));
+                            m.home[(size_t)policy->spare_data] = m.home[(size_t)admitted];
+                            m.home[(size_t)admitted] = -1;
+                        }
                     }
                     if(prefill ? cache_warm : cache_budget)
                         policy->observe(g.h_topk_ids,T*K,T,prefill);
@@ -1710,8 +1749,8 @@ struct NcEngine::Impl {
                         auto& b=cpu_buckets[e];
                         for(size_t i=0;i<b.size();i+=8){
                             CpuExpertGroup cg;
-                            cg.w1_packed=m.host_w1_p(e); cg.w1_scale=m.host_w1_s(e);
-                            cg.w2_packed=m.host_w2_p(e); cg.w2_scale=m.host_w2_s(e);
+                            cg.w1_packed=m.home_w1_p(e); cg.w1_scale=m.home_w1_s(e);
+                            cg.w2_packed=m.home_w2_p(e); cg.w2_scale=m.home_w2_s(e);
                             cg.count=std::min<size_t>(8,b.size()-i);
                             for(int j=0;j<cg.count;j++){
                                 cg.token_idx[j]=b[i+j].first;
@@ -1725,6 +1764,7 @@ struct NcEngine::Impl {
                     if(!packed)live::check(cudaStreamSynchronize(g.stream));
                     std::memset(g.h_latent_cpu,0,T*L*sizeof(float));
                     if(overlap_cpu){
+                        if(exclusive_tiers)live::check(cudaStreamSynchronize(g.stream));
                         cpu_pool->start_groups_async(plan.cpu_groups.data(),plan.cpu_groups.size(),
                             packed?g.route_host->latent:g.h_latent_in,g.h_latent_cpu,T,L,
                             cfg.expert_hidden_dim,cfg.clamp_scale);
@@ -1735,7 +1775,7 @@ struct NcEngine::Impl {
                     if(admit){
                         int e=policy->choose(active,count);
                         if(e>=0 && policy->victim(m.slot_to_expert,e)>=0){
-                            policy->submit(e,m.gpu_slot_base(policy->spare,eb),m.host_w1_p(e),
+                            policy->submit(e,m.gpu_slot_base(policy->spare,eb),m.home_w1_p(e),
                                            eb.total(),g.copy_stream,m.promo_ev);
                             --admissions.left;
                             ++stats.cache_submits;
@@ -2108,7 +2148,17 @@ struct NcEngine::Impl {
                         int old_e = m.slot_to_expert[(size_t)victim_slot];
                         if (old_e >= 0) m.expert_to_slot[(size_t)old_e] = -1;
                         m.slot_to_expert[(size_t)victim_slot] = -1;
-                        std::memcpy(g.h_promo_ring[ri], m.host_w1_p(cand), eb.total());
+                        // Exclusive tiers: write the victim into the candidate's arena slice
+                        // (its RAM copy is no longer needed) before the promotion H2D
+                        // overwrites the slot; same stream, so order is guaranteed.
+                        if (old_e >= 0 && exclusive_tiers && m.slices[(size_t)old_e].fmt == ExpertFmt::MXFP4 && m.home[(size_t)cand] >= 0) {
+                            int dst_home = m.home[(size_t)cand];
+                            cudaMemcpyAsync(m.host_arena.get() + m.slices[(size_t)dst_home].w1_off, m.gpu_slot_base(victim_slot, eb), eb.total(),
+                                            cudaMemcpyDeviceToHost, g.copy_stream);
+                            m.home[(size_t)old_e] = dst_home;
+                            m.home[(size_t)cand] = -1;
+                        }
+                        std::memcpy(g.h_promo_ring[ri], m.home_w1_p(cand), eb.total());
                         cudaMemcpyAsync(m.gpu_slot_base(victim_slot, eb),
                                         g.h_promo_ring[ri], eb.total(),
                                         cudaMemcpyHostToDevice, g.copy_stream);
@@ -2301,6 +2351,8 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
     impl_->stage_warm=opts_.stage_warm;
     impl_->cache_warm=opts_.cache_warm;
     impl_->cache_budget=opts_.cache_budget;
+    impl_->no_host_pin=opts_.no_host_pin;
+    impl_->exclusive_tiers=opts_.exclusive_tiers;
     impl_->admissions={};
     impl_->prefill=false;
     impl_->split_fast = rank<0 && opts.split_fast;
@@ -2914,6 +2966,7 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
         if (!impl_->upload_linear(gl, "output.weight", cfg_.vocab_size/(rank>=0?4:1), H, gl.output_w, err)) return false;
         if (!(gl.d_final_h      = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
         if (!(gl.d_saved_last_h = gl.dev_alloc<__nv_bfloat16>(H, err))) return false;
+        if (opts_.prompt_cache && !(gl.d_prev_h = gl.dev_alloc<__nv_bfloat16>(H, err))) return false;
         if (!(gl.d_logits       = gl.dev_alloc<float>((size_t)4 * cfg_.vocab_size, err))) return false;
         if (!(gl.d_argmax_id    = gl.dev_alloc<int32_t>(6*33, err))) return false;
         if (!(gl.d_argmax_val   = gl.dev_alloc<float>(6*33, err))) return false;
@@ -3210,6 +3263,7 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
     if (!opts.quiet && (impl_->stable || q!="bf16")) std::fprintf(stderr,"[wave] quant=%s q8=%d fp8=%d stable=%d\n",
         q.c_str(),impl_->q8_count,impl_->fp8_linear_count,int(impl_->stable));
     impl_->cpu_pool = std::make_unique<CpuMxfp4Pool>(opts.cpu_threads,impl_->stable,opts.cpu_q8);
+    if (opts.cpu_idle_sleep_us > 0) impl_->cpu_pool->set_idle_sleep(opts.cpu_idle_sleep_us);
     reset_state();
 
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -3244,6 +3298,7 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
 }
 
 void NcEngine::reset_state() {
+    cache_forget();
     cur_pos_ = 0;
     if(tp_){for(auto& e:tp_->ranks)e.reset_state();return;}
     for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
@@ -3265,6 +3320,169 @@ void NcEngine::reset_state() {
     }
 }
 
+// ---- Prompt cache (--prompt-cache) ----
+// Every token the engine reads for good is noted at its position. Checkpoints of the sequence state are taken while
+// reading; a prompt that starts with tokens the engine has already read resumes at the newest checkpoint inside that
+// common prefix, so the caller reads only the rest of it. The KV caches are not part of a checkpoint: their first
+// `pos` positions are still those of the checkpointed sequence until they are read over.
+
+namespace {
+constexpr size_t NC_CK_RECENT = 16;     // the newest recent checkpoints (every cache_step tokens of a reply)
+constexpr size_t NC_CK_COARSE = 48;     // the coarse checkpoints (one per crossing of cache_coarse tokens)
+}
+
+void NcEngine::cache_forget() {
+    fed_.clear();
+    ck_coarse_.clear();
+    ck_recent_.clear();
+    ck_recent_pos_ = 0;
+}
+
+void NcEngine::track_fed(const int* tokens, int n) {
+    if (!cache_on() || n <= 0) return;
+    fed_.insert(fed_.end(), tokens, tokens + n);
+}
+
+bool NcEngine::save_state(NcSeqState& out, std::string& err) {
+    if (tp_) { err = "prompt cache: TP is not supported"; return false; }
+    const size_t q_sz = (size_t)cfg_.gdp_q_dim() * 3 * 2;
+    const size_t k_sz = (size_t)cfg_.gdp_k_dim() * 3 * 2;
+    const size_t v_sz = (size_t)cfg_.gdp_v_dim() * 3 * 2;
+    const size_t s_sz = (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim * sizeof(float);
+    const size_t per_block = q_sz + k_sz + v_sz + s_sz;
+    for (auto& g : impl_->gpus) {
+        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+        NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+        if (g.copy_stream) NC_CUDA_CHECK(cudaStreamSynchronize(g.copy_stream));
+    }
+    out.pos = cur_pos_;
+    out.mtp_pos = impl_->mtp.loaded ? impl_->mtp.pos : 0;
+    out.gdp.assign(per_block * (size_t)std::max(1, cfg_.num_gdp_layers), 0);
+    for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
+        const auto& bw = impl_->blocks[(size_t)b];
+        if (bw.spec.mixer != MixerKind::GDP) continue;
+        auto& g = impl_->gpus[(size_t)bw.gpu_slot];
+        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+        auto& gs = impl_->gdp_states[(size_t)bw.spec.gdp_idx];
+        unsigned char* p = out.gdp.data() + per_block * (size_t)bw.spec.gdp_idx;
+        NC_CUDA_CHECK(cudaMemcpy(p, gs.q_conv, q_sz, cudaMemcpyDeviceToHost)); p += q_sz;
+        NC_CUDA_CHECK(cudaMemcpy(p, gs.k_conv, k_sz, cudaMemcpyDeviceToHost)); p += k_sz;
+        NC_CUDA_CHECK(cudaMemcpy(p, gs.v_conv, v_sz, cudaMemcpyDeviceToHost)); p += v_sz;
+        NC_CUDA_CHECK(cudaMemcpy(p, gs.ssm, s_sz, cudaMemcpyDeviceToHost));
+    }
+    out.last_h.clear();
+    if (impl_->mtp.loaded) {
+        auto& gl = impl_->gpus.back();
+        NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+        out.last_h.resize((size_t)cfg_.dim * 2);
+        NC_CUDA_CHECK(cudaMemcpy(out.last_h.data(), gl.d_saved_last_h, (size_t)cfg_.dim * 2, cudaMemcpyDeviceToHost));
+    }
+    return true;
+}
+
+bool NcEngine::load_state(const NcSeqState& in, std::string& err) {
+    if (tp_) { err = "prompt cache: TP is not supported"; return false; }
+    const size_t q_sz = (size_t)cfg_.gdp_q_dim() * 3 * 2;
+    const size_t k_sz = (size_t)cfg_.gdp_k_dim() * 3 * 2;
+    const size_t v_sz = (size_t)cfg_.gdp_v_dim() * 3 * 2;
+    const size_t s_sz = (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim * sizeof(float);
+    const size_t per_block = q_sz + k_sz + v_sz + s_sz;
+    if (in.pos <= 0 || in.pos > opts_.max_ctx || in.gdp.size() != per_block * (size_t)std::max(1, cfg_.num_gdp_layers) ||
+        (impl_->mtp.loaded && in.last_h.size() != (size_t)cfg_.dim * 2)) {
+        err = "prompt cache: the checkpoint does not fit this engine";
+        return false;
+    }
+    for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
+        const auto& bw = impl_->blocks[(size_t)b];
+        if (bw.spec.mixer != MixerKind::GDP) continue;
+        auto& g = impl_->gpus[(size_t)bw.gpu_slot];
+        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+        auto& gs = impl_->gdp_states[(size_t)bw.spec.gdp_idx];
+        const unsigned char* p = in.gdp.data() + per_block * (size_t)bw.spec.gdp_idx;
+        NC_CUDA_CHECK(cudaMemcpy(gs.q_conv, p, q_sz, cudaMemcpyHostToDevice)); p += q_sz;
+        NC_CUDA_CHECK(cudaMemcpy(gs.k_conv, p, k_sz, cudaMemcpyHostToDevice)); p += k_sz;
+        NC_CUDA_CHECK(cudaMemcpy(gs.v_conv, p, v_sz, cudaMemcpyHostToDevice)); p += v_sz;
+        NC_CUDA_CHECK(cudaMemcpy(gs.ssm, p, s_sz, cudaMemcpyHostToDevice));
+    }
+    if (impl_->mtp.loaded) {
+        auto& gl = impl_->gpus.back();
+        NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+        NC_CUDA_CHECK(cudaMemcpy(gl.d_saved_last_h, in.last_h.data(), (size_t)cfg_.dim * 2, cudaMemcpyHostToDevice));
+        impl_->mtp.pos = in.mtp_pos;
+    }
+    cur_pos_ = in.pos;
+    for (auto& g : impl_->gpus) {
+        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+        NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+    }
+    return true;
+}
+
+bool NcEngine::push_checkpoint(std::vector<Checkpoint>& list, size_t cap, std::string& err) {
+    if (cur_pos_ <= 0 || (size_t)cur_pos_ != fed_.size()) return true;    // nothing read for good here yet
+    Checkpoint c;
+    c.pos = cur_pos_;
+    if (!save_state(c.state, err)) return false;
+    // NC_CACHE_DUMP=DIR (a test aid): every checkpoint as a file, to compare a resumed read with a full one
+    if (const char* dir = std::getenv("NC_CACHE_DUMP")) {
+        const std::string path = std::string(dir) + "/ck-" + std::to_string(ck_serial_++) + "-" + std::to_string(c.pos) + ".bin";
+        if (FILE* f = std::fopen(path.c_str(), "wb")) {
+            std::fwrite(&c.state.pos, sizeof(int), 1, f);
+            std::fwrite(&c.state.mtp_pos, sizeof(int), 1, f);
+            std::fwrite(c.state.gdp.data(), 1, c.state.gdp.size(), f);
+            std::fwrite(c.state.last_h.data(), 1, c.state.last_h.size(), f);
+            std::fclose(f);
+        }
+    }
+    list.push_back(std::move(c));
+    if (list.size() > cap) list.erase(list.begin());
+    return true;
+}
+
+// Called at a position that was read for good. Checkpoints sit only on multiples of the prefill chunk: a read that
+// resumes at one keeps the chunk boundaries of a full read of the same prompt and computes the same numbers (the
+// serve loop reads from there in chunks again). One coarse checkpoint per block of cache_coarse tokens (up to 48), and
+// a recent one every cache_step tokens (the newest 16).
+bool NcEngine::checkpoint_if_due(std::string& err) {
+    if (!cache_on() || impl_->record_gdp_hist || cur_pos_ <= 0 || cur_pos_ % opts_.max_chunk != 0) return true;
+    const int step_w = std::max(1, opts_.cache_coarse);
+    const int block = cur_pos_ / step_w;
+    const int last = ck_coarse_.empty() ? 0 : ck_coarse_.back().pos / step_w;
+    if (block > last) return push_checkpoint(ck_coarse_, NC_CK_COARSE, err);
+    if (cur_pos_ - ck_recent_pos_ >= std::max(opts_.max_chunk, opts_.cache_step)) {
+        if (!push_checkpoint(ck_recent_, NC_CK_RECENT, err)) return false;
+        ck_recent_pos_ = cur_pos_;
+    }
+    return true;
+}
+
+// The serve loop calls it after an MTP step and at the end of a reply: the same rule decides whether this is a place.
+bool NcEngine::checkpoint(std::string& err) {
+    return checkpoint_if_due(err);
+}
+
+int NcEngine::resume(const std::vector<int>& ids, std::string& err) {
+    if (!cache_on() || ids.empty()) return 0;
+    size_t common = 0;
+    while (common < ids.size() && common < fed_.size() && ids[common] == fed_[common]) ++common;
+    // The last token is always read again: its logits are the first token of the reply
+    const int limit = (int)std::min<size_t>(common, ids.size() - 1);
+    const Checkpoint* best = nullptr;
+    for (const auto* list : {&ck_coarse_, &ck_recent_})
+        for (const auto& c : *list)
+            if (c.pos <= limit && (!best || c.pos > best->pos)) best = &c;
+    if (!best || best->pos < std::min(opts_.max_chunk, opts_.cache_coarse)) return 0;
+    if (!load_state(best->state, err)) return 0;
+    const int pos = best->pos;
+    fed_.resize((size_t)pos);
+    // Checkpoints past the common prefix belong to a sequence that is not continued
+    auto past = [&](const Checkpoint& c) { return c.pos > (int)common; };
+    ck_coarse_.erase(std::remove_if(ck_coarse_.begin(), ck_coarse_.end(), past), ck_coarse_.end());
+    ck_recent_.erase(std::remove_if(ck_recent_.begin(), ck_recent_.end(), past), ck_recent_.end());
+    ck_recent_pos_ = ck_recent_.empty() ? 0 : ck_recent_.back().pos;
+    return pos;
+}
+
 bool NcEngine::forward_tokens(const int* token_ids, int T,
                               bool need_full_logits,
                               std::vector<float>* out_last_logits,
@@ -3278,6 +3496,11 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
     }
 
     if(tp_)return tp_->forward(*this,token_ids,T,0,nullptr,need_full_logits?out_last_logits:nullptr,out_greedy_id,err);
+    // --prompt-cache: a one-token read that is not an MTP verification also gives the draft its KV entry (the MTP step
+    // does that itself), so every checkpoint restores a draft in step with the trunk.
+    const bool keep_draft = cache_on() && !opts_.graphs && impl_->mtp.loaded && T == 1 && !impl_->record_gdp_hist &&
+                            impl_->gpus.back().d_prev_h != nullptr;
+    const int start_pos = cur_pos_;
     if(!impl_->phase(T,stats_,err))return false;
     impl_->prefill=T>4;
     if(impl_->prefill && impl_->cache_warm){
@@ -3495,8 +3718,9 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
 
         // If MTP is loaded and this is a multi-token prefill, populate MTP KV cache in ONE batched pass
         // including the boundary pair (token[done], prev_chunk_last_h) when done > 0!
+        // --prompt-cache: a read that resumes at start_pos > 0 has a previous hidden state too (the checkpoint's).
         if (impl_->mtp.loaded && T > 1) {
-            if (done > 0 && impl_->mtp.pos < opts_.max_ctx) {
+            if ((done > 0 || (cache_on() && start_pos > 0)) && impl_->mtp.pos < opts_.max_ctx) {
                 impl_->pipe_ids=pipe?prompt+done:nullptr;
                 impl_->run_mtp_step(gl, cfg_, token_ids[done], gl.d_saved_last_h,
                                     nullptr, opts_.shortcut_overlap, 0, stats_);
@@ -3521,6 +3745,8 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
         }
 
         impl_->pipe_ids=nullptr;
+        if (keep_draft)
+            cudaMemcpyAsync(gl.d_prev_h, gl.d_saved_last_h, (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream);
         // Always save last trunk hidden state of this chunk (for next chunk MTP boundary + next decode step)
         const __nv_bfloat16* last_h = gl.d_final_h + (size_t)(chunk - 1) * H;
         cudaMemcpyAsync(gl.d_saved_last_h, last_h, (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream);
@@ -3589,6 +3815,18 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
             } else {
                 NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
             }
+            if (keep_draft && impl_->mtp.pos + 1 == cur_pos_) {
+                NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+                impl_->prefill = false;
+                impl_->run_mtp_step(gl, cfg_, token_ids[0], gl.d_prev_h, nullptr,
+                                    opts_.shortcut_overlap, opts_.promote_thresh, stats_);
+            }
+        }
+        if (!impl_->record_gdp_hist) {
+            // Prompt cache: these tokens are read for good; note them, and keep a checkpoint where one is due.
+            // After the draft's step: a checkpoint holds the draft in step with the trunk.
+            track_fed(token_ids + done - chunk, chunk);
+            if (!checkpoint_if_due(err)) return false;
         }
     }
     return true;
@@ -3778,6 +4016,8 @@ bool NcEngine::step_split(int last_token,int depth,std::vector<int>& out_tokens,
         }
         // d_saved_last_h already points to gl.d_final_h[accepted] (last row of verify_in)!
     }
+    // Prompt cache: the verification pass does not note its rows (they may be rolled back); these ones were read for good
+    track_fed(verify_in.data(), cur_pos_ - saved_pos);
     return true;
 }
 

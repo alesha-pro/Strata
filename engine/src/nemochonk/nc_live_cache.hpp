@@ -20,6 +20,7 @@ struct Policy {
     std::array<uint64_t,512> last{};
     uint64_t rows = 0;
     int spare = -1, pending = -1;
+    int spare_data = -1; // expert whose weights still live in the spare slot buffer
 
     void observe(const int* ids, int n, int tokens, bool prefill) {
         if (prefill) {
@@ -87,6 +88,7 @@ struct Policy {
         slots[spare]=e;
         map[e]=spare;
         spare=next;
+        spare_data=old;
         return true;
     }
 };

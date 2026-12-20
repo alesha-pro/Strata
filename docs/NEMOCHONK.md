@@ -121,7 +121,21 @@ Use `--promote 3` (default, async `copy_stream` LRU) for maximum sustained throu
 ./strata-nemochonk --model /path/to/NemoChonk-Nano-95B-A7B-Preview --gpus 2 --mtp 1 --serve
 ```
 
-Emits `INFO ...`, `READY <max_ctx> 2`, and accepts `GEN <max_new> [temperature=...] <comma_token_ids>` and `QUIT`.
+Emits `INFO engine=... gpus=N blocks=N vocab=N chunk=N vram_experts=X/Y mtp=0|1` and `READY <max_ctx> 2`, then reads one command per line:
+
+- `GEN <max_new> [temperature=t] [top_p=p] [min_p=p] [top_k=k] [seed=s] <comma_token_ids>` runs one completion. It answers with `PP <prompt_len> <pp_ms>`, one `T <token_id>` per generated token, then `DONE <gen> <prompt_len> <pp_ms> <tg_ms> <stop|length>`. With `--prompt-cache` a `RESUME <n>` line comes first when n prompt tokens were reused, and the `DONE` line gains three fields: drafts accepted, drafts offered, prompt tokens reused. `ERR <reason>` replaces the expected line on failure.
+- `QUIT` (or `EXIT`) stops the engine.
+
+The Python server in `terminal/serve` speaks this protocol and exposes an OpenAI-compatible API with Mistral tool calls.
+
+### Serving flags
+
+All of these are opt-in; without them the serve loop behaves as before (the `RESUME` line and the extra `DONE` fields exist only with `--prompt-cache` on).
+
+- `--prompt-cache` keeps checkpoints of the sequence state (every GDP block's conv and SSM state, the trunk's last hidden row, the draft's position) for prompt tokens read for good. A request whose prompt starts with tokens the engine has already read resumes at the newest checkpoint inside that common prefix and only reads the rest. Checkpoints sit on multiples of `--chunk`, so a resumed read computes the same numbers as a full read. `--prompt-cache-step N` (default 256) sets how often a recent checkpoint is taken, `--prompt-cache-coarse N` (default 2048) sets the coarse one for a new conversation that shares a system prompt. `FORGET` makes the engine forget what it read, placement untouched, and `NC_CACHE_DUMP=DIR` writes every checkpoint to a file (both are test aids).
+- `--cpu-idle-sleep N` parks the CPU expert pool: after 20 ms without work its threads sleep N microseconds between polls instead of spinning. Measured on 1x RTX 3090 (Windows): idle engine CPU fell from ~22 cores to ~0.5-0.8 with `--cpu-idle-sleep 500`.
+- `--no-host-pin` skips `cudaHostRegister` of the expert host arena (H2D copies go through pageable memory).
+- `--exclusive-tiers` keeps no host copy for experts resident in VRAM; an eviction writes the victim back to host RAM.
 
 ---
 

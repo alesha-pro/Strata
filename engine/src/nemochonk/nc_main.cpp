@@ -128,6 +128,8 @@ void print_usage() {
         "  --cache-warm N         Live D2D swaps/layer/chunk (requires --stage-min; default 0)\n"
         "  --cache-budget N       Live async swaps per decode step (0..28; default 0)\n"
         "  --freeze-cache         Disable all promotions, including --stage-warm and --promote\n"
+        "  --no-host-pin          Leave the expert host arena pageable instead of pinning it\n"
+        "  --exclusive-tiers      VRAM residents keep no host copy; eviction writes them back to RAM\n"
         "  --cpu-q8               AVX2 Q8 activations for split CPU experts\n"
         "  --expert-profile FILE  Static counts, one layer prefix and 512 counts per line\n"
         "  --route-trace FILE     Record nonresident layer top-k IDs\n"
@@ -168,6 +170,10 @@ void print_usage() {
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
         "  --cpu-threads N        AVX2 CPU cold-expert threads (default: auto)\n"
+        "  --cpu-idle-sleep N     The CPU pool sleeps N us between polls once no work came for 20 ms (default: 0 = spins)\n"
+        "  --prompt-cache         Serve: a prompt that starts with tokens already read resumes at a checkpoint (--serve)\n"
+        "  --prompt-cache-step N  Prompt cache: a checkpoint every N tokens of a reply, on multiples of the chunk (default: 256)\n"
+        "  --prompt-cache-coarse N Prompt cache: also one checkpoint per N tokens of the whole sequence (default: 2048)\n"
         "  --temp F               Sampling temperature (default: 0.0 greedy; recommended: 1.0)\n"
         "  --top-p F              Top-p nucleus sampling (default: 1.0)\n"
         "  --min-p F              Min-p threshold (default: 0.005)\n"
@@ -247,6 +253,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     while (std::getline(std::cin, line)) {
         if (line.empty()) continue;
         if (line == "QUIT" || line == "EXIT") break;
+        if (line == "FORGET" && opts.prompt_cache) { eng.reset_state(); continue; }    // a test aid: forget what was read, placement untouched
         if (line.rfind("GEN ", 0) == 0) {
             std::istringstream iss(line.substr(4));
             int max_new = 128;
@@ -267,28 +274,34 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             auto ids = parse_csv_ints(tok_csv);
             if (ids.empty()) { std::printf("ERR empty_prompt\n"); std::fflush(stdout); continue; }
 
-            eng.reset_state();
+            // --prompt-cache: read from the newest checkpoint inside the tokens this prompt shares with what was read before
+            std::string err;
+            const NcStats stats0 = opts.prompt_cache ? eng.stats() : NcStats{};
+            int reuse = opts.prompt_cache ? eng.resume(ids, err) : 0;
+            err.clear();
+            if (reuse <= 0) eng.reset_state();
             std::mt19937_64 rng(seed);
             std::vector<float> logits;
             int next_id = 0;
-            std::string err;
             auto t0 = std::chrono::steady_clock::now();
-            if (!eng.forward_tokens(ids.data(), (int)ids.size(), temp > 0.0f,
+            if (!eng.forward_tokens(ids.data() + reuse, (int)ids.size() - reuse, temp > 0.0f,
                                     temp > 0.0f ? &logits : nullptr, &next_id, err)) {
                 std::printf("ERR %s\n", err.c_str());
                 std::fflush(stdout);
+                if (opts.prompt_cache) eng.reset_state();    // what was read no longer matches the prompt: the next one starts at token 0
                 continue;
             }
             if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
             auto t1 = std::chrono::steady_clock::now();
             double pp_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            std::printf("PP %zu %.2f\n", ids.size(), pp_ms);
+            if (reuse > 0) { std::printf("RESUME %d\n", reuse); std::fflush(stdout); }
+            std::printf("PP %zu %d\n", ids.size(), (int)(pp_ms + 0.5));
             std::fflush(stdout);
 
             int gen_cnt = 0;
             auto tg0 = std::chrono::steady_clock::now();
             while (gen_cnt < max_new) {
-                std::printf("TOK %d\n", next_id);
+                std::printf("T %d\n", next_id);
                 std::fflush(stdout);
                 gen_cnt++;
                 if (next_id == TekkenTokenizer::ID_EOS) break;
@@ -304,7 +317,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     for (size_t si = 0; si < step_toks.size(); ++si) {
                         int tid = step_toks[si];
                         if (si + 1 < step_toks.size()) {
-                            std::printf("TOK %d\n", tid);
+                            std::printf("T %d\n", tid);
                             std::fflush(stdout);
                             gen_cnt++;
                             if (tid == TekkenTokenizer::ID_EOS || gen_cnt >= max_new) { stop = true; break; }
@@ -322,10 +335,28 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     }
                     if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
                 }
+                // A plain decode step takes its own checkpoint; the rows of an MTP step are final only now
+                if (opts.prompt_cache && !eng.checkpoint(err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    std::fflush(stdout);
+                    break;
+                }
             }
             auto tg1 = std::chrono::steady_clock::now();
             double tg_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
-            std::printf("DONE %d %.2f\n", gen_cnt, tg_ms);
+            err.clear();
+            const char* finish = (gen_cnt >= max_new) ? "length" : "stop";
+            if (opts.prompt_cache) {
+                // The server's conversation-cache fields: the reply's MTP drafts and the prompt tokens not read again
+                const NcStats& st = eng.stats();
+                std::printf("DONE %d %d %d %d %s %llu %llu %d\n", gen_cnt, (int)ids.size(),
+                            (int)(pp_ms + 0.5), (int)(tg_ms + 0.5), finish,
+                            (unsigned long long)(st.mtp_accepted - stats0.mtp_accepted),
+                            (unsigned long long)(st.mtp_drafted - stats0.mtp_drafted), reuse);
+            } else {
+                std::printf("DONE %d %d %d %d %s\n", gen_cnt, (int)ids.size(),
+                            (int)(pp_ms + 0.5), (int)(tg_ms + 0.5), finish);
+            }
             std::fflush(stdout);
         }
     }
@@ -372,6 +403,8 @@ int main(int argc, char** argv) {
         else if (a == "--cache-warm") opts.cache_warm = std::stoi(nx());
         else if (a == "--cache-budget") opts.cache_budget = std::stoi(nx());
         else if (a == "--freeze-cache") opts.freeze_cache = true;
+        else if (a == "--no-host-pin") opts.no_host_pin = true;
+        else if (a == "--exclusive-tiers") opts.exclusive_tiers = true;
         else if (a == "--cpu-q8") opts.cpu_q8 = true;
         else if (a == "--expert-profile") opts.expert_profile = nx();
         else if (a == "--route-trace") opts.route_trace = nx();
@@ -420,6 +453,10 @@ int main(int argc, char** argv) {
         else if (a == "--promote") opts.promote_thresh = std::atoi(nx().c_str());
         else if (a == "--overlap") opts.shortcut_overlap = (std::atoi(nx().c_str()) != 0);
         else if (a == "--cpu-threads") opts.cpu_threads = std::atoi(nx().c_str());
+        else if (a == "--cpu-idle-sleep") opts.cpu_idle_sleep_us = std::atoi(nx().c_str());
+        else if (a == "--prompt-cache") opts.prompt_cache = true;
+        else if (a == "--prompt-cache-step") opts.cache_step = std::atoi(nx().c_str());
+        else if (a == "--prompt-cache-coarse") opts.cache_coarse = std::atoi(nx().c_str());
         else if (a == "--temp") temp = std::strtof(nx().c_str(), nullptr);
         else if (a == "--top-p") top_p = std::strtof(nx().c_str(), nullptr);
         else if (a == "--min-p") min_p = std::strtof(nx().c_str(), nullptr);
