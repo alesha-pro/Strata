@@ -3857,7 +3857,10 @@ class Vision:
                 pass
         for pipe in (proc.stdin, proc.stdout):
             if pipe is not None:
-                pipe.close()
+                try:
+                    pipe.close()        # a QUIT that failed to flush is retried here; the reader is gone (SIGTERM to the cgroup)
+                except OSError:
+                    pass
         self.stopped = True
 
     def shutdown(self):
