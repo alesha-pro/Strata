@@ -1,0 +1,127 @@
+[dispatch-off]
+strata generate: PLE table loaded (not locked) (--ple-io ram chosen by the residency policy) in 0.1 s
+strata generate: GPU 0: NVIDIA GeForce RTX 4090, compute capability 8.9
+strata: prompt kernels: chunks of 1024 tokens or more run 39 of 40 layers on the fused kernels and 1 on the int8 kernels; shorter chunks run 39 on the staged fused entry and 1 on the int8 kernels.
+strata serve: prompt 29 tokens = 0 reused + 29 read in 33 ms (878.0 tok/s), 21 generated in 35 ms (605.4 tok/s), drafts accepted 16 of 18, 0 checkpoints
+strata serve: prompt 3898 tokens = 0 reused + 3898 read in 533 ms (7307.9 tok/s), 96 generated in 252 ms (380.9 tok/s), drafts accepted 59 of 95, 0 checkpoints
+[dispatch-on]
+strata generate: PLE table loaded (not locked) (--ple-io ram chosen by the residency policy) in 0.1 s
+strata generate: GPU 0: NVIDIA GeForce RTX 4090, compute capability 8.9
+strata: prompt kernels: chunks of 1024 tokens or more run 39 of 40 layers on the fused kernels and 1 on the int8 kernels; shorter chunks run 39 on the staged fused entry and 1 on the int8 kernels.
+strata serve: prompt 29 tokens = 0 reused + 29 read in 33 ms (889.3 tok/s), 21 generated in 35 ms (605.9 tok/s), drafts accepted 16 of 18, 0 checkpoints
+BENCH_DIAGNOSTIC: observed Q8_0 PLE GPU dequantization
+strata serve: prompt 3898 tokens = 0 reused + 3898 read in 529 ms (7372.7 tok/s), 96 generated in 254 ms (377.3 tok/s), drafts accepted 59 of 95, 0 checkpoints
+[pair1-a]
+strata generate: PLE table loaded (not locked) (--ple-io ram chosen by the residency policy) in 0.1 s
+strata generate: GPU 0: NVIDIA GeForce RTX 4090, compute capability 8.9
+strata: prompt kernels: chunks of 1024 tokens or more run 39 of 40 layers on the fused kernels and 1 on the int8 kernels; shorter chunks run 39 on the staged fused entry and 1 on the int8 kernels.
+strata serve: prompt 29 tokens = 0 reused + 29 read in 33 ms (870.0 tok/s), 21 generated in 35 ms (606.1 tok/s), drafts accepted 16 of 18, 0 checkpoints
+strata serve: prompt 53 tokens = 0 reused + 53 read in 43 ms (1241.9 tok/s), 479 generated in 1750 ms (273.7 tok/s), drafts accepted 185 of 441, 0 checkpoints
+strata serve: prompt 53 tokens = 0 reused + 53 read in 42 ms (1261.6 tok/s), 900 generated in 1613 ms (557.9 tok/s), drafts accepted 701 of 1005, 0 checkpoints
+strata serve: prompt 55 tokens = 0 reused + 55 read in 43 ms (1271.0 tok/s), 900 generated in 1577 ms (570.8 tok/s), drafts accepted 695 of 906, 0 checkpoints
+strata serve: prompt 61330 tokens = 0 reused + 61330 read in 6427 ms (9542.9 tok/s), 384 generated in 1082 ms (354.9 tok/s), drafts accepted 233 of 387, 0 checkpoints
+[pair1-b]
+strata generate: PLE table loaded (not locked) (--ple-io ram chosen by the residency policy) in 0.2 s
+strata generate: GPU 0: NVIDIA GeForce RTX 4090, compute capability 8.9
+strata: prompt kernels: chunks of 1024 tokens or more run 39 of 40 layers on the fused kernels and 1 on the int8 kernels; shorter chunks run 39 on the staged fused entry and 1 on the int8 kernels.
+strata serve: prompt 29 tokens = 0 reused + 29 read in 34 ms (864.9 tok/s), 21 generated in 34 ms (610.2 tok/s), drafts accepted 16 of 18, 0 checkpoints
+strata serve: prompt 53 tokens = 0 reused + 53 read in 42 ms (1267.8 tok/s), 479 generated in 1745 ms (274.4 tok/s), drafts accepted 185 of 441, 0 checkpoints
+strata serve: prompt 53 tokens = 0 reused + 53 read in 43 ms (1234.8 tok/s), 900 generated in 1611 ms (558.5 tok/s), drafts accepted 701 of 1005, 0 checkpoints
+strata serve: prompt 55 tokens = 0 reused + 55 read in 44 ms (1263.7 tok/s), 900 generated in 1578 ms (570.4 tok/s), drafts accepted 695 of 906, 0 checkpoints
+strata serve: prompt 61330 tokens = 0 reused + 61330 read in 6401 ms (9581.0 tok/s), 384 generated in 1081 ms (355.1 tok/s), drafts accepted 233 of 387, 0 checkpoints
+[pair2-a]
+strata generate: PLE table loaded (not locked) (--ple-io ram chosen by the residency policy) in 0.1 s
+strata generate: GPU 0: NVIDIA GeForce RTX 4090, compute capability 8.9
+strata: prompt kernels: chunks of 1024 tokens or more run 39 of 40 layers on the fused kernels and 1 on the int8 kernels; shorter chunks run 39 on the staged fused entry and 1 on the int8 kernels.
+strata serve: prompt 29 tokens = 0 reused + 29 read in 33 ms (870.9 tok/s), 21 generated in 35 ms (600.3 tok/s), drafts accepted 16 of 18, 0 checkpoints
+strata serve: prompt 53 tokens = 0 reused + 53 read in 43 ms (1224.4 tok/s), 479 generated in 1746 ms (274.3 tok/s), drafts accepted 185 of 441, 0 checkpoints
+strata serve: prompt 53 tokens = 0 reused + 53 read in 49 ms (1071.4 tok/s), 900 generated in 1613 ms (558.0 tok/s), drafts accepted 701 of 1006, 0 checkpoints
+strata serve: prompt 55 tokens = 0 reused + 55 read in 44 ms (1250.9 tok/s), 900 generated in 1574 ms (571.6 tok/s), drafts accepted 695 of 906, 0 checkpoints
+strata serve: prompt 61330 tokens = 0 reused + 61330 read in 6436 ms (9529.3 tok/s), 384 generated in 1073 ms (357.8 tok/s), drafts accepted 233 of 387, 0 checkpoints
+[pair2-b]
+strata generate: PLE table loaded (not locked) (--ple-io ram chosen by the residency policy) in 0.1 s
+strata generate: GPU 0: NVIDIA GeForce RTX 4090, compute capability 8.9
+strata: prompt kernels: chunks of 1024 tokens or more run 39 of 40 layers on the fused kernels and 1 on the int8 kernels; shorter chunks run 39 on the staged fused entry and 1 on the int8 kernels.
+strata serve: prompt 29 tokens = 0 reused + 29 read in 35 ms (820.5 tok/s), 21 generated in 35 ms (601.4 tok/s), drafts accepted 16 of 18, 0 checkpoints
+strata serve: prompt 53 tokens = 0 reused + 53 read in 42 ms (1250.9 tok/s), 479 generated in 1745 ms (274.5 tok/s), drafts accepted 185 of 441, 0 checkpoints
+strata serve: prompt 53 tokens = 0 reused + 53 read in 42 ms (1257.4 tok/s), 900 generated in 1609 ms (559.3 tok/s), drafts accepted 701 of 1005, 0 checkpoints
+strata serve: prompt 55 tokens = 0 reused + 55 read in 44 ms (1263.4 tok/s), 900 generated in 1579 ms (569.9 tok/s), drafts accepted 695 of 906, 0 checkpoints
+strata serve: prompt 61330 tokens = 0 reused + 61330 read in 6376 ms (9618.8 tok/s), 384 generated in 1078 ms (356.4 tok/s), drafts accepted 233 of 387, 0 checkpoints
+[pair3-a]
+strata generate: PLE table loaded (not locked) (--ple-io ram chosen by the residency policy) in 0.1 s
+strata generate: GPU 0: NVIDIA GeForce RTX 4090, compute capability 8.9
+strata: prompt kernels: chunks of 1024 tokens or more run 39 of 40 layers on the fused kernels and 1 on the int8 kernels; shorter chunks run 39 on the staged fused entry and 1 on the int8 kernels.
+strata serve: prompt 29 tokens = 0 reused + 29 read in 33 ms (879.2 tok/s), 21 generated in 35 ms (603.4 tok/s), drafts accepted 16 of 18, 0 checkpoints
+strata serve: prompt 53 tokens = 0 reused + 53 read in 42 ms (1253.7 tok/s), 479 generated in 1735 ms (276.1 tok/s), drafts accepted 185 of 441, 0 checkpoints
+strata serve: prompt 53 tokens = 0 reused + 53 read in 42 ms (1256.3 tok/s), 900 generated in 1609 ms (559.2 tok/s), drafts accepted 701 of 1005, 0 checkpoints
+strata serve: prompt 55 tokens = 0 reused + 55 read in 43 ms (1267.0 tok/s), 900 generated in 1582 ms (568.8 tok/s), drafts accepted 695 of 906, 0 checkpoints
+strata serve: prompt 61330 tokens = 0 reused + 61330 read in 6430 ms (9538.6 tok/s), 384 generated in 1077 ms (356.6 tok/s), drafts accepted 233 of 386, 0 checkpoints
+[pair3-b]
+strata generate: PLE table loaded (not locked) (--ple-io ram chosen by the residency policy) in 0.1 s
+strata generate: GPU 0: NVIDIA GeForce RTX 4090, compute capability 8.9
+strata: prompt kernels: chunks of 1024 tokens or more run 39 of 40 layers on the fused kernels and 1 on the int8 kernels; shorter chunks run 39 on the staged fused entry and 1 on the int8 kernels.
+strata serve: prompt 29 tokens = 0 reused + 29 read in 34 ms (860.3 tok/s), 21 generated in 35 ms (595.2 tok/s), drafts accepted 16 of 18, 0 checkpoints
+strata serve: prompt 53 tokens = 0 reused + 53 read in 43 ms (1243.4 tok/s), 479 generated in 1741 ms (275.2 tok/s), drafts accepted 185 of 441, 0 checkpoints
+strata serve: prompt 53 tokens = 0 reused + 53 read in 42 ms (1258.5 tok/s), 900 generated in 1604 ms (561.1 tok/s), drafts accepted 701 of 1005, 0 checkpoints
+strata serve: prompt 55 tokens = 0 reused + 55 read in 43 ms (1266.1 tok/s), 900 generated in 1577 ms (570.6 tok/s), drafts accepted 695 of 906, 0 checkpoints
+strata serve: prompt 61330 tokens = 0 reused + 61330 read in 6401 ms (9581.8 tok/s), 384 generated in 1075 ms (357.3 tok/s), drafts accepted 233 of 387, 0 checkpoints
+[pair4-a]
+strata generate: PLE table loaded (not locked) (--ple-io ram chosen by the residency policy) in 0.1 s
+strata generate: GPU 0: NVIDIA GeForce RTX 4090, compute capability 8.9
+strata: prompt kernels: chunks of 1024 tokens or more run 39 of 40 layers on the fused kernels and 1 on the int8 kernels; shorter chunks run 39 on the staged fused entry and 1 on the int8 kernels.
+strata serve: prompt 29 tokens = 0 reused + 29 read in 33 ms (881.6 tok/s), 21 generated in 35 ms (602.2 tok/s), drafts accepted 16 of 18, 0 checkpoints
+strata serve: prompt 53 tokens = 0 reused + 53 read in 42 ms (1247.4 tok/s), 479 generated in 1739 ms (275.4 tok/s), drafts accepted 185 of 441, 0 checkpoints
+strata serve: prompt 53 tokens = 0 reused + 53 read in 42 ms (1264.6 tok/s), 900 generated in 1614 ms (557.5 tok/s), drafts accepted 701 of 1005, 0 checkpoints
+strata serve: prompt 55 tokens = 0 reused + 55 read in 44 ms (1257.7 tok/s), 900 generated in 1574 ms (571.8 tok/s), drafts accepted 695 of 906, 0 checkpoints
+strata serve: prompt 61330 tokens = 0 reused + 61330 read in 6439 ms (9525.2 tok/s), 384 generated in 1077 ms (356.4 tok/s), drafts accepted 233 of 387, 0 checkpoints
+[pair4-b]
+strata generate: PLE table loaded (not locked) (--ple-io ram chosen by the residency policy) in 0.1 s
+strata generate: GPU 0: NVIDIA GeForce RTX 4090, compute capability 8.9
+strata: prompt kernels: chunks of 1024 tokens or more run 39 of 40 layers on the fused kernels and 1 on the int8 kernels; shorter chunks run 39 on the staged fused entry and 1 on the int8 kernels.
+strata serve: prompt 29 tokens = 0 reused + 29 read in 32 ms (892.3 tok/s), 21 generated in 35 ms (608.3 tok/s), drafts accepted 16 of 18, 0 checkpoints
+strata serve: prompt 53 tokens = 0 reused + 53 read in 42 ms (1269.4 tok/s), 479 generated in 1747 ms (274.2 tok/s), drafts accepted 185 of 441, 0 checkpoints
+strata serve: prompt 53 tokens = 0 reused + 53 read in 42 ms (1249.9 tok/s), 900 generated in 1601 ms (562.2 tok/s), drafts accepted 701 of 1005, 0 checkpoints
+strata serve: prompt 55 tokens = 0 reused + 55 read in 44 ms (1260.7 tok/s), 900 generated in 1588 ms (566.8 tok/s), drafts accepted 695 of 906, 0 checkpoints
+strata serve: prompt 61330 tokens = 0 reused + 61330 read in 6401 ms (9581.8 tok/s), 384 generated in 1078 ms (356.2 tok/s), drafts accepted 233 of 387, 0 checkpoints
+[stock1-a]
+strata generate: PLE table loaded (not locked) (--ple-io ram chosen by the residency policy) in 0.2 s
+strata generate: GPU 0: NVIDIA GeForce RTX 4090, compute capability 8.9
+strata: prompt kernels: chunks of 1024 tokens or more run 39 of 40 layers on the fused kernels and 1 on the int8 kernels; shorter chunks run 39 on the staged fused entry and 1 on the int8 kernels.
+strata serve: prompt 29 tokens = 0 reused + 29 read in 33 ms (876.9 tok/s), 21 generated in 35 ms (593.0 tok/s), drafts accepted 16 of 18, 0 checkpoints
+strata serve: prompt 53 tokens = 0 reused + 53 read in 42 ms (1253.5 tok/s), 128 generated in 457 ms (279.9 tok/s), drafts accepted 51 of 119, 0 checkpoints
+strata serve: prompt 25924 tokens = 0 reused + 25924 read in 2776 ms (9339.8 tok/s), 24 generated in 94 ms (255.2 tok/s), drafts accepted 9 of 23, 0 checkpoints
+[stock1-b]
+strata generate: PLE table loaded (not locked) (--ple-io ram chosen by the residency policy) in 0.1 s
+strata generate: GPU 0: NVIDIA GeForce RTX 4090, compute capability 8.9
+strata: prompt kernels: chunks of 1024 tokens or more run 39 of 40 layers on the fused kernels and 1 on the int8 kernels; shorter chunks run 39 on the staged fused entry and 1 on the int8 kernels.
+strata serve: prompt 29 tokens = 0 reused + 29 read in 33 ms (879.5 tok/s), 21 generated in 35 ms (602.4 tok/s), drafts accepted 16 of 18, 0 checkpoints
+strata serve: prompt 53 tokens = 0 reused + 53 read in 42 ms (1268.4 tok/s), 128 generated in 455 ms (281.0 tok/s), drafts accepted 51 of 119, 0 checkpoints
+strata serve: prompt 25924 tokens = 0 reused + 25924 read in 2762 ms (9385.1 tok/s), 24 generated in 94 ms (256.2 tok/s), drafts accepted 9 of 23, 0 checkpoints
+[stock2-a]
+strata generate: PLE table loaded (not locked) (--ple-io ram chosen by the residency policy) in 0.2 s
+strata generate: GPU 0: NVIDIA GeForce RTX 4090, compute capability 8.9
+strata: prompt kernels: chunks of 1024 tokens or more run 39 of 40 layers on the fused kernels and 1 on the int8 kernels; shorter chunks run 39 on the staged fused entry and 1 on the int8 kernels.
+strata serve: prompt 29 tokens = 0 reused + 29 read in 33 ms (883.5 tok/s), 21 generated in 35 ms (604.8 tok/s), drafts accepted 16 of 18, 0 checkpoints
+strata serve: prompt 53 tokens = 0 reused + 53 read in 42 ms (1254.3 tok/s), 128 generated in 453 ms (282.4 tok/s), drafts accepted 51 of 119, 0 checkpoints
+strata serve: prompt 25924 tokens = 0 reused + 25924 read in 2782 ms (9318.2 tok/s), 24 generated in 94 ms (255.4 tok/s), drafts accepted 9 of 23, 0 checkpoints
+[stock2-b]
+strata generate: PLE table loaded (not locked) (--ple-io ram chosen by the residency policy) in 0.1 s
+strata generate: GPU 0: NVIDIA GeForce RTX 4090, compute capability 8.9
+strata: prompt kernels: chunks of 1024 tokens or more run 39 of 40 layers on the fused kernels and 1 on the int8 kernels; shorter chunks run 39 on the staged fused entry and 1 on the int8 kernels.
+strata serve: prompt 29 tokens = 0 reused + 29 read in 33 ms (882.0 tok/s), 21 generated in 35 ms (604.5 tok/s), drafts accepted 16 of 18, 0 checkpoints
+strata serve: prompt 53 tokens = 0 reused + 53 read in 42 ms (1253.6 tok/s), 128 generated in 458 ms (279.6 tok/s), drafts accepted 51 of 119, 0 checkpoints
+strata serve: prompt 25924 tokens = 0 reused + 25924 read in 2755 ms (9410.4 tok/s), 24 generated in 94 ms (254.4 tok/s), drafts accepted 9 of 23, 0 checkpoints
+[stock3-a]
+strata generate: PLE table loaded (not locked) (--ple-io ram chosen by the residency policy) in 0.1 s
+strata generate: GPU 0: NVIDIA GeForce RTX 4090, compute capability 8.9
+strata: prompt kernels: chunks of 1024 tokens or more run 39 of 40 layers on the fused kernels and 1 on the int8 kernels; shorter chunks run 39 on the staged fused entry and 1 on the int8 kernels.
+strata serve: prompt 29 tokens = 0 reused + 29 read in 33 ms (880.1 tok/s), 21 generated in 35 ms (604.5 tok/s), drafts accepted 16 of 18, 0 checkpoints
+strata serve: prompt 53 tokens = 0 reused + 53 read in 42 ms (1251.0 tok/s), 128 generated in 456 ms (280.7 tok/s), drafts accepted 51 of 119, 0 checkpoints
+strata serve: prompt 25924 tokens = 0 reused + 25924 read in 2762 ms (9386.4 tok/s), 24 generated in 94 ms (255.1 tok/s), drafts accepted 9 of 23, 0 checkpoints
+[stock3-b]
+strata generate: PLE table loaded (not locked) (--ple-io ram chosen by the residency policy) in 0.1 s
+strata generate: GPU 0: NVIDIA GeForce RTX 4090, compute capability 8.9
+strata: prompt kernels: chunks of 1024 tokens or more run 39 of 40 layers on the fused kernels and 1 on the int8 kernels; shorter chunks run 39 on the staged fused entry and 1 on the int8 kernels.
+strata serve: prompt 29 tokens = 0 reused + 29 read in 33 ms (878.7 tok/s), 21 generated in 35 ms (606.7 tok/s), drafts accepted 16 of 18, 0 checkpoints
+strata serve: prompt 53 tokens = 0 reused + 53 read in 43 ms (1236.9 tok/s), 128 generated in 456 ms (280.7 tok/s), drafts accepted 51 of 119, 0 checkpoints
+strata serve: prompt 25924 tokens = 0 reused + 25924 read in 2761 ms (9389.3 tok/s), 24 generated in 94 ms (255.7 tok/s), drafts accepted 9 of 23, 0 checkpoints
