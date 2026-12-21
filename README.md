@@ -103,8 +103,11 @@ hf download alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF \
   qwen4-35b-a3b-cvec-nht.gguf \
   dflash2-q4_0-sel4.pack \
   expert-profile-40x256.bin \
-  --include "configs/*" \
   --local-dir qwen4-gsq
+
+# the run configs ship in the same pack, but hf ignores --include once files are named explicitly
+hf download alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF \
+ --include "configs/*" --local-dir qwen4-gsq
 ```
 
 ### 3. Split trunk & build pack *(one-time, ~2 min)*
