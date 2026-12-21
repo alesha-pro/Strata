@@ -14,6 +14,8 @@ class LiveCvecTest(unittest.TestCase):
         self.assertEqual(resolve_cvec_scale({}, 1.0, True), 1.0)
         self.assertEqual(resolve_cvec_scale({"experimental_speed_projection": True}, 1.0, True), 1.0)
         self.assertEqual(resolve_cvec_scale({"experimental_speed_projection": False}, 1.0, True), 0.0)
+        self.assertEqual(resolve_cvec_scale({"experimental_speed_projection": True}, 0.0, True, 1.0), 1.0)
+        self.assertEqual(resolve_cvec_scale({}, 0.0, True, 1.0), 0.0)
         self.assertEqual(resolve_cvec_scale({"cvec_scale": 0.5}, 1.0, True), 0.5)
         self.assertEqual(resolve_cvec_scale({"cvec_scale": 0}, 1.0, True), 0.0)
         # No cvec loaded: omitted or false is fine (None), explicit true / non-zero errors

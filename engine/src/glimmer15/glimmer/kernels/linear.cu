@@ -715,7 +715,7 @@ cudaError_t swiglu_a8(const Job& j,A8 dst,float *peaks,cudaStream_t s){
             cudaDeviceGetAttribute(&mnr,cudaDevAttrComputeCapabilityMinor,dev);
             cudaDeviceGetAttribute(&sms,cudaDevAttrMultiProcessorCount,dev);
         }
-        return (maj==8&&mnr==9&&sms>=120)?3:4;
+        return (maj==8&&mnr==9&&sms==128)?3:4;
     }();
     if(steps==3)return cudaLaunchCooperativeKernel((const void*)swiglu_quant<3>,208,128,args,0,s);
     return cudaLaunchCooperativeKernel((const void*)swiglu_quant<4>,ffn_ctas,128,args,0,s);

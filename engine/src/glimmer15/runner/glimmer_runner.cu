@@ -344,7 +344,7 @@ struct Rank: t::Linear {
                 cudaDeviceGetAttribute(&mnr,cudaDevAttrComputeCapabilityMinor,dev);
                 cudaDeviceGetAttribute(&sms,cudaDevAttrMultiProcessorCount,dev);
             }
-            return (maj==8&&mnr==9&&sms>=120)?1:0;
+            return (maj==8&&mnr==9&&sms==128)?1:0;
         }();
         cfg.swiglu_a8=(n==1&&cfg.fused&&env("GLIMMER_SWIGLU_A8",swiglu_a8_default));
         require(!sim||(n==1&&(sim==2||sim==4)&&(sim_attn==2||sim_attn==sim)),"invalid simulated topology");

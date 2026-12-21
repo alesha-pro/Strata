@@ -62,7 +62,7 @@ class ChatFormat:
 DEFAULT_CVEC = "Muse-Glimmer-1.5-30B-refusal-direction.gguf"
 
 
-def resolve_cvec_scale(request, default_scale, has_cvec):
+def resolve_cvec_scale(request, default_scale, has_cvec, on_scale=None):
     """Resolve per-request control-vector scale (matches Qwen4's experimental_speed_projection)."""
     has_esp = "experimental_speed_projection" in request
     has_scale = "cvec_scale" in request
@@ -76,7 +76,8 @@ def resolve_cvec_scale(request, default_scale, has_cvec):
             if flag:
                 fail("control vector not loaded (start with --uncensored or --cvec)")
             return None
-        return float(default_scale) if flag else 0.0
+        active = float(on_scale) if on_scale is not None else (float(default_scale) if float(default_scale) != 0.0 else 1.0)
+        return active if flag else 0.0
     if has_scale:
         val = request["cvec_scale"]
         if isinstance(val, bool) or not isinstance(val, (int, float)):
@@ -191,7 +192,7 @@ class Runner:
         limit = request.get("max_completion_tokens", request.get("max_tokens", self.args.max_tokens))
         if type(limit) is not int or not 1 <= limit <= 16384:
             fail("max_tokens must be an integer in [1,16384]")
-        cvec_scale = resolve_cvec_scale(request, self.default_scale, self.has_cvec)
+        cvec_scale = resolve_cvec_scale(request, self.default_scale, self.has_cvec, self.on_scale)
         policy = Policy(request)
         effort = request.get("reasoning_effort", self.args.reasoning_effort)
         urls = []

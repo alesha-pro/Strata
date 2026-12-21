@@ -340,7 +340,7 @@ void attention(Cache c,int m,int chunk,const B *q,const B *gate,B *out,
             cudaDeviceGetAttribute(&mnr,cudaDevAttrComputeCapabilityMinor,dev);
             cudaDeviceGetAttribute(&sms,cudaDevAttrMultiProcessorCount,dev);
         }
-        return (maj==8&&mnr==9&&sms>=120)?2*sms:82;
+        return (maj==8&&mnr==9&&sms==128)?2*sms:82;
     }();
     const bool few=splits(c,chunk)*c.heads<=slab_limit;
     if((slab>=0?slab:few)&&!ordered&&!override_gqa&&!grouped&&!plain&&m==16&&chunk==256){

@@ -123,7 +123,7 @@ D U pack_bf(U q,float2 p){
 // the B tile follows the N8/K32 disk permutation. Keep the original
 // split tree, including the two distinct sums at every cut group.
 template<int R,int N,bool Pair,bool Int,bool Join=false,bool Quad=false,int Stages=4>
-__global__ void __launch_bounds__(R*N/32, Int?((R==64&&N==64)?4:2):1) gemm(Work p){
+__global__ void __launch_bounds__(R*N/32, (Int && !Join && !Quad) ? ((R==64&&N==64)?4:2) : 1) gemm(Work p){
     __shared__ Stage<R,N,Int> s[Stages];
     int lane=threadIdx.x%32,r=lane/4,t=lane%4,warp=threadIdx.x/32;
     int mblock=blockIdx.x,nblock=blockIdx.z;
@@ -407,7 +407,7 @@ struct Linear::Impl{
            cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,dev)==cudaSuccess &&
            cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,dev)==cudaSuccess &&
            cudaDeviceGetAttribute(&sms,cudaDevAttrMultiProcessorCount,dev)==cudaSuccess){
-            sm89_large=(major==8&&minor==9&&sms>=120);
+            sm89_large=(major==8&&minor==9&&sms==128);
         }
         if(m!=Method::Blocks&&m!=Method::Exact&&m!=Method::Exact128){
 #ifdef GLIMMER_USE_LT
