@@ -1,0 +1,64 @@
+== base ready 20s VRAM 7146 MiB
+[base] code run1: 58.4 tok/s decode (400 tok, first token 0.47 s)
+[base] code run2: 65.2 tok/s decode (400 tok, first token 0.10 s)
+[base] prose run1: 44.2 tok/s decode (400 tok, first token 0.45 s)
+[base] prose run2: 43.1 tok/s decode (400 tok, first token 0.11 s)
+== base needle 65536
+answer: 'AMBER-7319\nCOBALT-4862\nVIOLET-1057'
+recall: 3/3 ['AMBER-7319', 'COBALT-4862', 'VIOLET-1057']
+prefill: 111 s (591 tok/s); wall 111 s
+decode at depth run1: 44.1 tok/s (300 tok, prompt 65676, first token 0.3 s)
+decode at depth run2: 42.2 tok/s (300 tok, prompt 65676, first token 0.2 s)
+strata serve: decode expert cache hit rate: 40.3% (2432 hits / 6035 lookups); 3885 more read by the GPU over PCIe or from another GPU (39.2% of all 9920 routed)
+strata serve: decode expert cache hit rate: 39.0% (32627 hits / 83714 lookups); 47486 more read by the GPU over PCIe or from another GPU (36.2% of all 131200 routed)
+strata serve: decode expert cache hit rate: 38.6% (32635 hits / 84495 lookups); 46385 more read by the GPU over PCIe or from another GPU (35.4% of all 130880 routed)
+EXIT done base
+== calib ready 15s VRAM 7148 MiB
+[calib] code run1: 92.5 tok/s decode (400 tok, first token 0.54 s)
+[calib] code run2: 111.5 tok/s decode (400 tok, first token 0.08 s)
+[calib] prose run1: 78.8 tok/s decode (400 tok, first token 0.42 s)
+[calib] prose run2: 76.4 tok/s decode (400 tok, first token 0.09 s)
+== calib needle 65536
+answer: 'AMBER-7319\nCOBALT-4862\nVIOLET-1057'
+recall: 3/3 ['AMBER-7319', 'COBALT-4862', 'VIOLET-1057']
+prefill: 106 s (618 tok/s); wall 107 s
+decode at depth run1: 73.7 tok/s (300 tok, prompt 65676, first token 0.3 s)
+decode at depth run2: 73.1 tok/s (300 tok, prompt 65676, first token 0.1 s)
+strata serve: decode expert cache hit rate: 66.9% (6268 hits / 9367 lookups); 2473 more read by the GPU over PCIe or from another GPU (20.9% of all 11840 routed)
+strata serve: decode expert cache hit rate: 86.3% (115738 hits / 134177 lookups); 10463 more read by the GPU over PCIe or from another GPU (7.2% of all 144640 routed)
+strata serve: decode expert cache hit rate: 88.1% (116749 hits / 132530 lookups); 6030 more read by the GPU over PCIe or from another GPU (4.4% of all 138560 routed)
+EXIT done calib
+== calib2 ready 14s VRAM 7148 MiB
+[calib2] code run1: 92.3 tok/s decode (400 tok, first token 0.54 s)
+[calib2] code run2: 111.2 tok/s decode (400 tok, first token 0.09 s)
+[calib2] prose run1: 78.5 tok/s decode (400 tok, first token 0.43 s)
+[calib2] prose run2: 76.2 tok/s decode (400 tok, first token 0.09 s)
+strata serve: decode expert cache hit rate: 88.9% (48120 hits / 54100 lookups); 1900 more read by the GPU over PCIe or from another GPU (3.4% of all 56000 routed)
+strata serve: decode expert cache hit rate: 83.5% (40229 hits / 48194 lookups); 5246 more read by the GPU over PCIe or from another GPU (9.8% of all 53440 routed)
+strata serve: decode expert cache hit rate: 87.7% (45690 hits / 52116 lookups); 2604 more read by the GPU over PCIe or from another GPU (4.8% of all 54720 routed)
+EXIT done calib2
+== base2 ready 16s VRAM 7146 MiB
+[base2] code run1: 58.2 tok/s decode (400 tok, first token 0.48 s)
+[base2] code run2: 65.0 tok/s decode (400 tok, first token 0.11 s)
+[base2] prose run1: 44.1 tok/s decode (400 tok, first token 0.46 s)
+[base2] prose run2: 43.1 tok/s decode (400 tok, first token 0.11 s)
+strata serve: decode expert cache hit rate: 39.1% (12993 hits / 33256 lookups); 18904 more read by the GPU over PCIe or from another GPU (36.2% of all 52160 routed)
+strata serve: decode expert cache hit rate: 42.9% (13806 hits / 32154 lookups); 23526 more read by the GPU over PCIe or from another GPU (42.3% of all 55680 routed)
+strata serve: decode expert cache hit rate: 40.0% (14161 hits / 35401 lookups); 21559 more read by the GPU over PCIe or from another GPU (37.8% of all 56960 routed)
+EXIT done base2
+== calib300k ready 16s VRAM 7148 MiB
+[calib300k] code run1: 91.7 tok/s decode (400 tok, first token 0.34 s)
+[calib300k] code run2: 111.6 tok/s decode (400 tok, first token 0.08 s)
+[calib300k] prose run1: 76.1 tok/s decode (400 tok, first token 0.41 s)
+[calib300k] prose run2: 79.0 tok/s decode (400 tok, first token 0.09 s)
+== calib300k needle 300000
+answer: 'AMBER-7319\nCOBALT-4862\nVIOLET-1057'
+recall: 3/3 ['AMBER-7319', 'COBALT-4862', 'VIOLET-1057']
+prefill: 622 s (482 tok/s); wall 623 s
+decode at depth run1: 67.5 tok/s (300 tok, prompt 299750, first token 0.4 s)
+decode at depth run2: 74.9 tok/s (300 tok, prompt 299750, first token 0.3 s)
+strata serve: decode expert cache hit rate: 69.1% (6990 hits / 10112 lookups); 2368 more read by the GPU over PCIe or from another GPU (19.0% of all 12480 routed)
+strata serve: decode expert cache hit rate: 86.3% (108391 hits / 125601 lookups); 7519 more read by the GPU over PCIe or from another GPU (5.6% of all 133120 routed)
+strata serve: decode expert cache hit rate: 87.6% (103349 hits / 118027 lookups); 6453 more read by the GPU over PCIe or from another GPU (5.2% of all 124480 routed)
+EXIT done calib300k
+EXIT round

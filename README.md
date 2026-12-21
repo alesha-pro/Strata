@@ -122,6 +122,14 @@ python3 terminal/tools/iq_pack.py \
   --out  packs/qwen4-gsq-iq3xxs --compat-bf16
 ```
 
+> **Cards that can't hold all 10,240 experts (8-16 GB):** point `--expert-profile` at the calibrated hot-expert order
+> `terminal/data/qwen4_strp_ranks.bin` (from upstream Strata 0.2.33) instead of `qwen4-gsq/expert-profile-40x256.bin`,
+> which is a flat order. It decides which experts pre-fill the VRAM cache. On an RTX 4070 12 GB the decode expert-cache hit
+> rate went from 73% to 96-99%: code 200 -> 290 tok/s, prose 121 -> 163, 300K context 101 -> 125. On an RTX 5060 Laptop
+> 8 GB (20% of experts in VRAM) it went from 40% to ~87%: code 62 -> 110, prose 43 -> 77, 64K 43 -> 73, 300K 8 -> ~70
+> ([measurements](docs/bench-results/2026-12-21-community-calibrated-expert-profile-12gb-8gb/)).
+> On a 24 GB card that holds every expert the profile makes no difference.
+
 ### 4. Run the OpenAI / Anthropic server
 
 **1x RTX 3090 Solo** *(256K `int8` KV · 10,240/10,240 experts resident · DFlash 2 · CPU Vision 0 MiB VRAM · uncensored by default)*:

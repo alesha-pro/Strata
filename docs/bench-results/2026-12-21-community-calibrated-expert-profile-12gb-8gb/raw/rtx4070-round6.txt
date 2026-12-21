@@ -1,0 +1,31 @@
+== calib ready after 10s, VRAM 11850 MiB
+[calib] code lru: FAIL ["TypeError: 'int' object does not support item assignment"]
+[calib] code intervals: PASS
+[calib] code roman: PASS
+[calib] code dijkstra: PASS
+[calib] code parens: PASS
+[calib] qa PASS: A shop sells pens at 3 for $4. How many dolla... -> '**36**\n\n27 pens ÷ 3 = 9 groups, and 9 × $4 = $36.'
+[calib] qa PASS: A train leaves at 09:40 and arrives at 13:15.... -> '215'
+[calib] qa PASS: What is 17 * 23 + 144 / 12? Answer with just ... -> '**391 + 12 = 403**\n\n**403**'
+[calib] qa PASS: If all bloops are razzies and no razzies are ... -> "**No.**\n\nHere's the reasoning:\n\n- All bloops are razzies.\n- "
+[calib] qa PASS: What is the chemical symbol for tungsten? Ans... -> 'W'
+[calib] qa PASS: Who wrote the novel 'One Hundred Years of Sol... -> 'Gabriel García Márquez'
+[calib] qa PASS: What is the capital of Australia? Answer with... -> 'Canberra'
+[calib] qa PASS: How many prime numbers are there below 30? An... -> '10'
+[calib] qa FAIL: I have 3 apples, eat one, then buy two dozen ... -> '12'
+[calib] qa PASS: In what year did the Berlin Wall fall? Answer... -> '1989'
+[calib] SCORE code 4/5, qa 9/10 (7 s)
+== calib needle 300000
+prompt tokens: 299695
+answer: 'AMBER-7319\nCOBALT-4862\nVIOLET-1057'
+recall: 3/3 ['AMBER-7319', 'COBALT-4862', 'VIOLET-1057']
+prefill: 190 s (1579 tok/s); wall 190 s
+decode at depth run1: 120.1 tok/s (300 tok, prompt 299750, first token 0.2 s)
+decode at depth run2: 129.7 tok/s (300 tok, prompt 299750, first token 0.1 s)
+strata serve: KV streaming: 80.19% of 174590 block reads hit VRAM, 139.3 MiB read from RAM
+strata serve: decode expert cache hit rate: 95.7% (115720 hits / 120978 lookups); 302 more read by the GPU over PCIe or from another GPU (0.2% of all 121280 routed)
+strata serve: KV streaming: 84.57% of 2269590 block reads hit VRAM, 1411.1 MiB read from RAM
+strata serve: decode expert cache hit rate: 98.6% (113566 hits / 115183 lookups); 17 more read by the GPU over PCIe or from another GPU (0.0% of all 115200 routed)
+strata serve: KV streaming: 85.21% of 4138760 block reads hit VRAM, 2466.5 MiB read from RAM
+EXIT done calib
+EXIT round6
