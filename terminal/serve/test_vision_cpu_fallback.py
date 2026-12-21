@@ -47,6 +47,14 @@ class Construction(unittest.TestCase):
         v = self.make(max_tokens=1024)
         self.assertEqual(v.fallback[0][v.fallback[0].index("--max-tokens") + 1], "1024")
 
+    def test_the_readers_own_default_limit_goes_with_it_too(self):
+        """A config that names no limit asks for a GPU reader, whose default is 1024 picture tokens; the CPU reader's
+        own default is 300.  Started with 300 a picture quietly became a third of the tokens the config was written
+        for (audit on a 1280x714 frame: 316 prompt tokens instead of 1072), so the fallback takes the limit the GPU
+        reader would have had."""
+        v = self.make()                                                     # no max_tokens: the GPU reader's 1024
+        self.assertEqual(v.fallback[0][v.fallback[0].index("--max-tokens") + 1], "1024")
+
     def test_a_cpu_reader_has_nothing_to_fall_back_to(self):
         self.assertIsNone(self.make(gpu=False).fallback)
 
