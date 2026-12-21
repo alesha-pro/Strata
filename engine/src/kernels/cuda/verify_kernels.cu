@@ -1885,7 +1885,8 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
     int rank_in_group = 0;
     int count_same = 0;
     bool scanned = false;
-#if !defined(__HIPCC__)
+#if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+    // __match_any_sync needs sm_70. Pascal uses the same shared-ID scan as HIP below.
     if constexpr (NT > 256) {   // dec2 (a 32 / 64-row build's 320 / 640 threads): the same three numbers in O(warps), not O(n)
         // per warp: the lanes of each expert (match_any); the lowest lane writes (count << 8 | lowest lane) for its warp -
         // one writer a (warp, expert), no atomics; then a thread sums its expert's earlier warps (rank, first) and all
