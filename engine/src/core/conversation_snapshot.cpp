@@ -1,4 +1,5 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/kernels/kv_e8.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_fp8.hpp"
 #include "conversation_checked.hpp"
@@ -52,11 +53,29 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
         return false;
     }
     const int64_t cells = ((upto + s.page_size - 1) / s.page_size) * s.page_size;
-    const size_t per = st.kv_q4 ? (size_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
-                              : (size_t) g.head_dim * (int8_keys ? 1 : 2);
     // Include the moving spare row, not only completed blocks. The checkpoint
     // restore reconstructs that row when rewinding to an earlier prefix.
     const int64_t pooled = index && upto > 0 ? upto / s.idx_block + 1 : 0;
+    if (st.kv_e8) {
+        if (st.kv_mode != 0 || g.head_dim % strata::kernels::KV_E8_TILE != 0) {
+            error = "conversation snapshot: resident E8 KV requires mode 0 and head_dim % 64 == 0";
+            return false;
+        }
+        const size_t per_k = (size_t) strata::kernels::kv_e8_bytes_per_head((int) g.head_dim, st.e8_k_bits);
+        const size_t per_v = (size_t) strata::kernels::kv_e8_bytes_per_head((int) g.head_dim, st.e8_v_bits);
+        const size_t sink_b = upto > 0 ? (size_t) strata::kernels::kv_e8_sink_bytes(s) : 0;
+        l = {64 + (st.e8_v_bits == 2 ? 1 : 0), cells, pooled, s.page_size, 0, sink_b, 0, 0, sink_b};
+        using conversation_detail::product;
+        if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per_k}) ||
+            !product(l.value_data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per_v}) ||
+            !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, sizeof(float)})) {
+            error = "conversation snapshot: E8 K/V byte count overflow";
+            return false;
+        }
+        return true;
+    }
+    const size_t per = st.kv_q4 ? (size_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
+                              : (size_t) g.head_dim * (int8_keys ? 1 : 2);
     // Format 3 identifies snapshot K8V4 only; never pass it to the block movers.  Rotated INT8 K/V (#293,
     // STRATA_KV_ROT=1) is another format too (+16): its bytes mean nothing to a state that does not rotate, so a
     // snapshot or prompt checkpoint taken with the rotation never restores into one without it, nor the reverse.
@@ -92,6 +111,8 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 
 std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
     const bool host = st.kv_mode != 0 && !resident;
+    if (st.kv_e8)
+        return {st.k_q4, st.v_q4, st.k_e8_sink, st.v_e8_sink, st.idx_pooled};
     if (st.kv_hybrid)
         return {host ? st.host.k_q : st.k_q, host ? st.host.v_q4 : st.v_q4, host ? st.host.k_scale : st.k_scale,
                 nullptr, st.idx_pooled};
@@ -451,6 +472,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
         const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
+                                  : (st.kv_e8 && (i == 2 || i == 3)) ? 0
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
         if (fast_host && i < 4) {

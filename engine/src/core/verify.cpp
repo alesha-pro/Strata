@@ -62,6 +62,7 @@
 #include "strata/kernels/loop_adapter.hpp"
 #endif
 #include "strata/kernels/gr.hpp"
+#include "strata/kernels/kv_e8.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -2577,7 +2578,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const char* e = std::getenv("STRATA_DF_QB_Q4");
                     return e == nullptr || std::atoi(e) != 0;
                 }();
-                const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled() && (!st.kv_q4 || qb_q4);
+                const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled() && ((!st.kv_q4 && !st.kv_e8) || qb_q4);
                 if (!q8_attn) quant_in(xm, (int) N);
                 // STRATA_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
                 // beside the K/V side; the indexer query joins before the block scores, the query before attention
@@ -2925,7 +2926,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                            kc_b, kc_b, (int) (NKV * HD), n, s, cs, mirror ? &hk : nullptr);
                         kv_append_q4_steps(st.v_q4, st.v_q4, st.page_table, step_b, kStepCount, n, vc_b, vc_b, s, cs,
                                            mirror ? &hv : nullptr);
-                    } else if (st.kv_q4)
+                    } else if (st.kv_e8)
+                        kv_append_e8_steps(st.k_q4, st.v_q4, st.k_e8_sink, st.v_e8_sink, st.e8_k_bits, st.e8_v_bits,
+                                           st.page_table, step_b, kStepCount, n, kc_b, vc_b, s, cs, &st.host);
+                    else if (st.kv_q4)
                         kv_append_q4_steps(st.k_q4, st.v_q4, st.page_table, step_b, kStepCount, n, kc_b, vc_b, s, cs,
                                            &st.host);
                     else if (st.kv_int8)
@@ -2945,8 +2949,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     for (int t = tb; t < te && fits;) {
                         const int first = t;
                         const QsaState& st = slot_ss(first).qsa_states[qi];
-                        t = run_end(first, te, slot_runs && !g_no_batch_kv && (st.kv_hybrid || st.kv_q4 || st.kv_int8));
-                        if (kg.n == strata::kernels::KvQ8Groups::kMax || !st.kv_int8 || st.kv_hybrid || st.kv_q4) { fits = false; break; }
+                        t = run_end(first, te, slot_runs && !g_no_batch_kv && (st.kv_hybrid || st.kv_q4 || st.kv_e8 || st.kv_int8));
+                        if (kg.n == strata::kernels::KvQ8Groups::kMax || !st.kv_int8 || st.kv_hybrid || st.kv_q4 || st.kv_e8) { fits = false; break; }
                         kg.k_q[kg.n] = st.k_q;
                         kg.v_q[kg.n] = st.v_q;
                         kg.k_scale[kg.n] = st.k_scale;
@@ -2965,7 +2969,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const int first = t;
                     const QsaState& st = slot_ss(first).qsa_states[qi];   // the row's own K/V (ss's outside a batch)
                     // a slot's rows in one launch per pool (slot_runs), where the pool's kind has the launch
-                    t = run_end(first, te, slot_runs && !g_no_batch_kv && (st.kv_hybrid || st.kv_q4 || st.kv_int8));
+                    t = run_end(first, te, slot_runs && !g_no_batch_kv && (st.kv_hybrid || st.kv_q4 || st.kv_e8 || st.kv_int8));
                     const int m = t - first;
                     const int32_t* step_t = step_ + first * kStepCount;
                     const float* kc = kcur_ + first * NKV * HD;
@@ -2984,6 +2988,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, step_t, vc, vc, s, cs,
                                               mirror ? &hv : nullptr);
                         }
+                    } else if (st.kv_e8) {
+                        if (m > 1) kv_append_e8_steps(st.k_q4, st.v_q4, st.k_e8_sink, st.v_e8_sink, st.e8_k_bits, st.e8_v_bits, st.page_table, step_t, kStepCount, m, kc, vc, s, cs, &st.host);
+                        else kv_append_e8_step(st.k_q4, st.v_q4, st.k_e8_sink, st.v_e8_sink, st.e8_k_bits, st.e8_v_bits, st.page_table, step_t, kc, vc, s, cs, &st.host);
                     } else if (st.kv_q4) {
                         if (m > 1) kv_append_q4_steps(st.k_q4, st.v_q4, st.page_table, step_t, kStepCount, m, kc, vc, s, cs, &st.host);
                         else kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, kc, vc, s, cs, &st.host);

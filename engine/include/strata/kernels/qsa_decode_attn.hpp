@@ -28,9 +28,14 @@ struct QsaAttnPools {
     const int8_t* v_q = nullptr;
     const uint16_t* k_scale = nullptr;  ///< fp16 [page][kv_head][page_size][head_dim / 64]
     const uint16_t* v_scale = nullptr;
-    const uint8_t* k_q4 = nullptr;      ///< q4_0 block_q4_0 [page][kv_head][page_size][head_dim / 32 * 18]
-    const uint8_t* v_q4 = nullptr;
+    const uint8_t* k_q4 = nullptr;      ///< q4_0 (144 B/head) or resident E8 (104 B/head when e8_k_bits==3)
+    const uint8_t* v_q4 = nullptr;      ///< q4_0 (144 B/head) or resident E8 (104 B/72 B when e8_v_bits==3/2)
     const int32_t* page_table = nullptr;
+    /// VIDEO-KV-11 Phase 4 (P2): Resident compressed E8 Lattice KV (`--kv e8` / `--kv e8_asym`)
+    uint8_t e8_k_bits = 0;              ///< 0 = off; 3 = 3-bit E8 (104 B/head)
+    uint8_t e8_v_bits = 0;              ///< 0 = off; 2 = 2-bit E8 (72 B/head); 3 = 3-bit E8 (104 B/head)
+    const uint16_t* k_e8_sink = nullptr;///< [n_head_kv][4][256] exact FP16 rotated sinks (pos < 4)
+    const uint16_t* v_e8_sink = nullptr;///< [n_head_kv][4][256] exact FP16 rotated sinks (pos < 4)
     /// `--kv fp8` (kv_fp8.hpp): k_q / v_q hold E4M3 bytes instead of int8 codes (same layout and scales).  Takes the process-wide
     /// switch at construction, so every site that builds pools gets it; false (the default) leaves every kernel as it was.
 #if defined(STRATA_KV_FP8)

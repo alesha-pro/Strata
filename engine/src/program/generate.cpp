@@ -1296,6 +1296,10 @@ void usage() {
 #endif
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
+                 "  --kv e8              resident 3-bit E8 lattice K/V after Hadamard-256 rotation + exact FP16\n"
+                 "                       attention sinks (pos < 4): 416 B/cell (4.92x vs fp16, 27.8% smaller than q4_0)\n"
+                 "  --kv e8_asym         asymmetric E8 lattice K/V: K=3-bit, V=2-bit on L0..L-3 and V=3-bit on L-2..L-1\n"
+                 "                       + exact FP16 sinks (pos < 4): ~5.61x vs fp16 (STRATA_E8_V2B_LAYERS overrides cutoff)\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
@@ -5258,20 +5262,25 @@ int main(int argc, char** argv) {
     if (o.kv == "q4") o.kv = "q4_0";
 #if defined(STRATA_KV_FP8)
     // --kv fp8 (lane Q4-KV, kv_fp8.hpp): the INT8 pools' layout with E4M3 bytes; the same process-wide switch every kernel reads
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "fp8") {
-        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, fp8, q4_0 or k8v4\n");
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "fp8" && o.kv != "e8" && o.kv != "e8_asym") {
+        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, fp8, q4_0, k8v4, e8 or e8_asym\n");
         return 2;
     }
     strata::kernels::kv_set_fp8(o.kv == "fp8");
     strata::core::qsa_set_kv_int8(o.kv == "int8" || o.kv == "fp8");
 #else
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
-        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0 or k8v4\n");
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "e8" && o.kv != "e8_asym") {
+        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0, k8v4, e8 or e8_asym\n");
         return 2;
     }
     strata::core::qsa_set_kv_int8(o.kv == "int8");
 #endif
     strata::core::qsa_set_kv_q4(o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
+    strata::core::qsa_set_kv_e8(o.kv == "e8_asym" ? 2 : (o.kv == "e8" ? 1 : 0));   // resident E8 lattice KV (kv_e8.hpp)
+    if (strata::core::qsa_kv_e8() != 0 && o.kv_resident > 0) {
+        std::fprintf(stderr, "strata generate: --kv %s is resident-only (mode 0); disabling --kv-resident\n", o.kv.c_str());
+        o.kv_resident = 0;
+    }
     // STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation --kv q4_0 already uses. Opt-in: first-token KL to
     // fp16 K/V improved on an NVFP4 pack (0.0066 -> 0.0051) but not on IQ2_XS (0.0022 -> 0.0054)
     const char* kv_rot = std::getenv("STRATA_KV_ROT");
@@ -7573,9 +7582,10 @@ int main(int argc, char** argv) {
                 const int64_t r = (std::max(kv_res, strata::core::qsa_kv_resident_min()) + s.page_size - 1) / s.page_size;
                 if (r < pages) mode = 1;
             }
-            const bool q4 = strata::core::qsa_kv_q4();
-            const bool hyb = strata::core::qsa_kv_hybrid();
-            const bool i8 = strata::core::qsa_kv_int8() && !q4;
+            const int e8_mode = strata::core::qsa_kv_e8();
+            const bool q4 = strata::core::qsa_kv_q4() && e8_mode == 0;
+            const bool hyb = strata::core::qsa_kv_hybrid() && e8_mode == 0;
+            const bool i8 = strata::core::qsa_kv_int8() && !q4 && e8_mode == 0;
             std::vector<strata::core::QsaState> qs((size_t) g.n_qsa_layers());
             for (int64_t j = 0; j < g.n_qsa_layers(); ++j) {
                 qs[(size_t) j].max_cells = o.max_context;
@@ -7584,6 +7594,9 @@ int main(int argc, char** argv) {
                 qs[(size_t) j].kv_int8 = i8;
                 qs[(size_t) j].kv_q4 = q4;
                 qs[(size_t) j].kv_hybrid = hyb;
+                qs[(size_t) j].kv_e8 = (e8_mode != 0);
+                qs[(size_t) j].e8_k_bits = (e8_mode != 0) ? 3 : 0;
+                qs[(size_t) j].e8_v_bits = (e8_mode == 2 && j < g.n_qsa_layers() - 2) ? 2 : ((e8_mode != 0) ? 3 : 0);
             }
             strata::core::SessionState ss{};
             ss.max_cells = o.max_context;
