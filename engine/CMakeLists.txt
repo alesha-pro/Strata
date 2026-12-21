@@ -463,6 +463,12 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(stage_reserve_test PRIVATE include)
   add_test(NAME stage_reserve_test COMMAND stage_reserve_test)
 
+  # #14: the opt-in STRATA_CACHE_MIN_SLOTS floor of the auto expert-cache shrink (header-only decision:
+  # the floor vetoes a reserve-driven shrink only while the mandatory tail still fits)
+  add_executable(cache_floor_test tests/program/cache_floor_test.cpp)
+  target_include_directories(cache_floor_test PRIVATE include)
+  add_test(NAME cache_floor_test COMMAND cache_floor_test)
+
   # the layer split's spill walk (header-only arithmetic: who is short, which step comes next)
   add_executable(split_walk_test tests/program/split_walk_test.cpp)
   target_include_directories(split_walk_test PRIVATE include)
