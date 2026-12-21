@@ -10,8 +10,10 @@
 #include <string>
 
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/megakernel.hpp"
+#include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
@@ -54,10 +56,25 @@ bool qsa_block_scores_slot_groups(const QsaScoreGroups&, const float*, const int
     return false;
 }
 
+// The shared verifier tries these CUDA batch kernels before its per-slot path.
+// Metal has its own window implementation. Decline the grouped launches.
+bool gdn_conv_l2_groups(const GdnConvGroups&, const float*, const float*, float*, int, int, float, bool, void*) {
+    return false;
+}
+bool kv_append_q8_groups(const KvQ8Groups&, int, int, const QsaShapes&, void*) {
+    return false;
+}
+bool native_qsa_indexer_append_slots(const QsaIndexerSlots&, int, const float*, float, const QsaShapes&,
+                                     const RopeScaling&, void*) {
+    return false;
+}
+
 }  // namespace strata::kernels
 
 namespace strata::prefill {
 bool Gemm::init(void*, int64_t, std::string&) { return false; }
+// The shared prefill code uses this to retarget a cuBLAS handle.
+bool Gemm::set_stream(void*) { return false; }
 namespace fp4_tc {
 void set_model_has_input_scale(bool) {}
 bool model_has_input_scale() { return true; }
