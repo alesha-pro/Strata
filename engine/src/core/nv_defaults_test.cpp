@@ -44,10 +44,10 @@ int main() {
     unset("STRATA_Q4_OPT");
 #ifdef STRATA_Q4_OPT
     constexpr size_t kSm120Base = 15;
-    constexpr size_t kSm89Base = 21;
+    constexpr size_t kSm89Base4090 = 21;
 #else
     constexpr size_t kSm120Base = 12;
-    constexpr size_t kSm89Base = 17;
+    constexpr size_t kSm89Base4090 = 17;
 #endif
     // GB10 (12.1): the five measured own-stack switches + 0.2.19 bit-exact pipeline/PLE/quant + native sm_121a mxf4nvf4
     {
@@ -134,11 +134,12 @@ int main() {
         CHECK(nv_default_env(12, 0, false).size() == kSm120Base);
         unset("STRATA_SM120_PERF");
     }
-    // sm_89 (RTX 40 / Ada Lovelace): 17 switches (#6462 bit-exact + 0.2.19; L2_PF opt-in per #6431, QFUSE opt-in per #6583) + Q4_OPT bit-exact batch/unroll switches + VERIFY_DEVICE_HITS for > 16 GiB (RTX 4090 24 GB)
+    // sm_89 (RTX 40 / Ada Lovelace): 17 switches (#6462 bit-exact + 0.2.19; L2_PF opt-in per #6431, QFUSE opt-in per #6583)
+    // + Q4_OPT bit-exact batch/unroll switches ONLY on measured 128-SM RTX 4090 + VERIFY_DEVICE_HITS for > 16 GiB
     {
         unset("STRATA_SM89_PERF");
         const auto t = nv_default_env(8, 9, false);
-        CHECK(t.size() == kSm89Base && find(t, "STRATA_HC_UPMIX") && *find(t, "STRATA_HC_UPMIX") == "1");
+        CHECK(t.size() == 17 && find(t, "STRATA_HC_UPMIX") && *find(t, "STRATA_HC_UPMIX") == "1");
         CHECK(find(t, "STRATA_ADAPT_LAG") && *find(t, "STRATA_ADAPT_LAG") == "2");
         CHECK(find(t, "STRATA_ATTN_DAILY") && *find(t, "STRATA_ATTN_DAILY") == "1");
         CHECK(find(t, "STRATA_PREFILL_CPU_SHARE_MAX") && *find(t, "STRATA_PREFILL_CPU_SHARE_MAX") == "6144");
@@ -146,24 +147,33 @@ int main() {
         CHECK(!find(t, "STRATA_L2_PF"));    // #6431: opt-in on sm_89
         CHECK(!find(t, "STRATA_QFUSE"));    // #6583: opt-in alongside GR_UP75 on sm_89
         CHECK(!find(t, "STRATA_HC_Q8"));
-#ifdef STRATA_Q4_OPT
-        CHECK(find(t, "STRATA_SMALL_UNR") && *find(t, "STRATA_SMALL_UNR") == "3");
-        CHECK(find(t, "STRATA_BATCH_SIDE_MIXER") && *find(t, "STRATA_BATCH_SIDE_MIXER") == "1");
-        CHECK(find(t, "STRATA_BATCH_QSA_STREAM_OPT") && *find(t, "STRATA_BATCH_QSA_STREAM_OPT") == "1");
-        CHECK(find(t, "STRATA_BATCH_SLOT_RUNS") && *find(t, "STRATA_BATCH_SLOT_RUNS") == "1");
-#else
+        // Without sm_count == 128 (smaller Ada cards 4060/4070/4080/4090D and 142-SM 6000 Ada), Q4_OPT switches stay off
         CHECK(!find(t, "STRATA_SMALL_UNR") && !find(t, "STRATA_BATCH_SIDE_MIXER") && !find(t, "STRATA_BATCH_QSA_STREAM_OPT") && !find(t, "STRATA_BATCH_SLOT_RUNS"));
+        CHECK(nv_default_env(8, 9, false, 0, 76).size() == 17);
+        CHECK(nv_default_env(8, 9, false, 0, 114).size() == 17);
+        CHECK(nv_default_env(8, 9, false, 0, 142).size() == 17);
+        const auto t4090 = nv_default_env(8, 9, false, 0, 128);
+        CHECK(t4090.size() == kSm89Base4090);
+#ifdef STRATA_Q4_OPT
+        CHECK(find(t4090, "STRATA_SMALL_UNR") && *find(t4090, "STRATA_SMALL_UNR") == "3");
+        CHECK(find(t4090, "STRATA_BATCH_SIDE_MIXER") && *find(t4090, "STRATA_BATCH_SIDE_MIXER") == "1");
+        CHECK(find(t4090, "STRATA_BATCH_QSA_STREAM_OPT") && *find(t4090, "STRATA_BATCH_QSA_STREAM_OPT") == "1");
+        CHECK(find(t4090, "STRATA_BATCH_SLOT_RUNS") && *find(t4090, "STRATA_BATCH_SLOT_RUNS") == "1");
+#else
+        CHECK(!find(t4090, "STRATA_SMALL_UNR") && !find(t4090, "STRATA_BATCH_SIDE_MIXER") && !find(t4090, "STRATA_BATCH_QSA_STREAM_OPT") && !find(t4090, "STRATA_BATCH_SLOT_RUNS"));
 #endif
         CHECK(!find(t, "STRATA_VERIFY_DEVICE_HITS"));
         const auto t12 = nv_default_env(8, 9, false, 12ull << 30);
-        CHECK(t12.size() == kSm89Base + 1 && find(t12, "STRATA_ADAPT_FETCH") && *find(t12, "STRATA_ADAPT_FETCH") == "2");
+        CHECK(t12.size() == 18 && find(t12, "STRATA_ADAPT_FETCH") && *find(t12, "STRATA_ADAPT_FETCH") == "2");
         CHECK(!find(t12, "STRATA_VERIFY_DEVICE_HITS"));
         const auto t24 = nv_default_env(8, 9, false, 24ull << 30);
-        CHECK(t24.size() == kSm89Base + 1 && find(t24, "STRATA_VERIFY_DEVICE_HITS") && *find(t24, "STRATA_VERIFY_DEVICE_HITS") == "1");
+        CHECK(t24.size() == 18 && find(t24, "STRATA_VERIFY_DEVICE_HITS") && *find(t24, "STRATA_VERIFY_DEVICE_HITS") == "1");
         CHECK(!find(t24, "STRATA_ADAPT_FETCH"));
-        CHECK(nv_default_env(8, 9, true).empty());
+        const auto t24_4090 = nv_default_env(8, 9, false, 24ull << 30, 128);
+        CHECK(t24_4090.size() == kSm89Base4090 + 1 && find(t24_4090, "STRATA_VERIFY_DEVICE_HITS") && *find(t24_4090, "STRATA_VERIFY_DEVICE_HITS") == "1");
+        CHECK(nv_default_env(8, 9, true, 0, 128).empty());
         put("STRATA_SM89_PERF", "0");
-        CHECK(nv_default_env(8, 9, false).empty());
+        CHECK(nv_default_env(8, 9, false, 0, 128).empty());
         unset("STRATA_SM89_PERF");
     }
     // sm_70 (Volta): 21 validated bit-exact switches; STRATA_DEFAULTS=026 and STRATA_SM70_PERF=0 leave it out
@@ -233,10 +243,16 @@ int main() {
     CHECK(strata::cc_of(7, 0, true) == 70);
     CHECK(strata::cc_of(8, 6, true) == 86);
     CHECK(strata::cc_of(12, 0, true) == 120);
-    // Qwen4 sm_86 / sm_89 grouped batch & prefill KV-lend gate (RTX 30xx Ampere + RTX 40xx Ada)
-    CHECK(q4_ampere_ada_cc(8, 6));
-    CHECK(q4_ampere_ada_cc(8, 9));
-    CHECK(!q4_ampere_ada_cc(7, 5) && !q4_ampere_ada_cc(8, 0) && !q4_ampere_ada_cc(9, 0) && !q4_ampere_ada_cc(12, 0));
+    // Qwen4 sm_86 / measured 128-SM RTX 4090 gate (excludes smaller Ada cards and 142-SM workstation parts)
+    CHECK(is_rtx4090_card(8, 9, 128));
+    CHECK(!is_rtx4090_card(8, 9, 0) && !is_rtx4090_card(8, 9, 46) && !is_rtx4090_card(8, 9, 76) &&
+          !is_rtx4090_card(8, 9, 80) && !is_rtx4090_card(8, 9, 114) && !is_rtx4090_card(8, 9, 120) &&
+          !is_rtx4090_card(8, 9, 142) && !is_rtx4090_card(8, 6, 128) && !is_rtx4090_card(12, 0, 128));
+    CHECK(q4_sm86_or_rtx4090(8, 6, 82) && q4_sm86_or_rtx4090(8, 6, 68) && q4_sm86_or_rtx4090(8, 9, 128));
+    CHECK(!q4_sm86_or_rtx4090(8, 9, 46) && !q4_sm86_or_rtx4090(8, 9, 76) && !q4_sm86_or_rtx4090(8, 9, 114) &&
+          !q4_sm86_or_rtx4090(8, 9, 142));
+    CHECK(!q4_sm86_or_rtx4090(7, 5, 68) && !q4_sm86_or_rtx4090(8, 0, 108) && !q4_sm86_or_rtx4090(9, 0, 132) &&
+          !q4_sm86_or_rtx4090(12, 0, 170));
     // sm_100 and the older cards get nothing from this file; the sm_86 / sm_60 tables are unchanged by the flag
     CHECK(nv_default_env(10, 0, false).empty());
     CHECK(nv_default_env(7, 5, false).empty());

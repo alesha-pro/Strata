@@ -1,5 +1,6 @@
 #pragma once
 #if !defined(__HIPCC__)
+#include "strata/core/emulate.hpp"
 #include <cuda_runtime.h>
 #include <cstdlib>
 
@@ -20,7 +21,7 @@ inline unsigned w2_3090_mask() {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return 0;
         match = (prop.major == 8 && prop.minor == 6 && prop.multiProcessorCount == 82) ||
-                (prop.major == 8 && prop.minor == 9 && prop.multiProcessorCount >= 120);
+                (!strata::emulated_cc() && prop.major == 8 && prop.minor == 9 && prop.multiProcessorCount == 128);
         last = dev;
     }
     return match ? requested : 0u;

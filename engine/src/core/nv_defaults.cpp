@@ -32,10 +32,10 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
 }
 
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026) {
-    return nv_default_env(major, minor, defaults026, 0);
+    return nv_default_env(major, minor, defaults026, 0, 0);
 }
 
-std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes) {
+std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes, int sm_count) {
     std::vector<std::pair<std::string, std::string>> t;
     const int cc = strata::cc_of(major, minor);
     const int mj = cc / 10, mn = cc % 10;
@@ -115,15 +115,18 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PREFILL_CPU_SHARE_MAX", "6144"},
         };
 #ifdef STRATA_Q4_OPT
-        // Qwen4-35B-A3B (q4_lite build only, RTX 4090 / sm_89): bit-exact unroll + continuous-batching
-        // mixer/QSA/slot-run switches (matching sm_86 and sm_120). STRATA_Q4_OPT=0, STRATA_SM89_PERF=0,
-        // STRATA_DEFAULTS=026, or explicit env vars override these.
-        if (strata::core::q4_opt_enabled()) {
+        // Qwen4-35B-A3B (q4_lite build only, measured 128-SM RTX 4090 only): bit-exact unroll + continuous-batching
+        // mixer/QSA/slot-run switches (matching sm_86 and sm_120). Smaller Ada cards (4060/4070/4080/4090D/laptop)
+        // and workstation parts (RTX 6000 Ada, 142 SMs) keep the 17-entry sm_89 table. STRATA_Q4_OPT=0,
+        // STRATA_SM89_PERF=0, STRATA_DEFAULTS=026, or explicit env vars override these.
+        if (strata::core::q4_opt_enabled() && !strata::emulated_cc() && sm_count == 128) {
             t.push_back({"STRATA_SMALL_UNR", "3"});
             t.push_back({"STRATA_BATCH_SIDE_MIXER", "1"});
             t.push_back({"STRATA_BATCH_QSA_STREAM_OPT", "1"});
             t.push_back({"STRATA_BATCH_SLOT_RUNS", "1"});
         }
+#else
+        (void) sm_count;
 #endif
         if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
@@ -255,12 +258,12 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
     return t;
 }
 
-std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes) {
+std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes, int sm_count) {
     const int cc = strata::cc_of(major, minor);
     const int mj = cc / 10, mn = cc % 10;
     std::vector<std::string> set;
     bool fetch_set = false, split_set = false;
-    for (const auto& kv : nv_default_env(major, minor, strata::qwen_defaults_026(), main_vram_bytes)) {
+    for (const auto& kv : nv_default_env(major, minor, strata::qwen_defaults_026(), main_vram_bytes, sm_count)) {
         if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
 #if defined(_WIN32)
         _putenv_s(kv.first.c_str(), kv.second.c_str());

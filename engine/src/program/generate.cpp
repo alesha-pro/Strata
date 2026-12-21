@@ -4675,14 +4675,24 @@ int main(int argc, char** argv) {
                 // STRATA_ADAPT_FETCH=2 for a card of 16 GiB or less: only a one-card run uses the switch (it is read once per process), so the engine's main card
                 // (STRATA_PRIMARY_DEVICE, as read below) decides; a card's memory is read without making a context on it
                 uint64_t main_vram = 0;
+                int common_sms = 0;
                 {
                     const char* pv = std::getenv("STRATA_PRIMARY_DEVICE");
                     const int pd = pv != nullptr ? std::atoi(pv) : 0;
                     cudaDeviceProp mp{};
-                    if (cudaGetDeviceProperties(&mp, pd > 0 && pd < nd ? pd : 0) == cudaSuccess) main_vram = (uint64_t) mp.totalGlobalMem;
-                    else (void) cudaGetLastError();
+                    if (cudaGetDeviceProperties(&mp, pd > 0 && pd < nd ? pd : 0) == cudaSuccess) {
+                        main_vram = (uint64_t) mp.totalGlobalMem;
+                        common_sms = mp.multiProcessorCount;
+                    } else (void) cudaGetLastError();
+                    for (int d = 0; common_sms > 0 && d < nd; ++d) {
+                        int s = 0;
+                        if (cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, d) != cudaSuccess || s != common_sms) {
+                            common_sms = 0;
+                            (void) cudaGetLastError();
+                        }
+                    }
                 }
-                strata::core::apply_nv_defaults(m0, n0, main_vram);
+                strata::core::apply_nv_defaults(m0, n0, main_vram, common_sms);
                 strata::core::apply_spec_adapt_default(m0, n0);
                 const char* s86 = std::getenv("STRATA_SM86_PERF");
                 cards_sm86 = m0 == 8 && n0 == 6 && !(s86 != nullptr && s86[0] == '0');
@@ -8228,9 +8238,12 @@ int main(int argc, char** argv) {
             const char* kl = std::getenv("STRATA_PREFILL_KV_LEND");
             const bool kl_set = kl != nullptr && kl[0] != '\0';
             if (!on && (!kl_set || kl[0] == '1')) {
-                int dev = -1, major = 0, minor = 0;
-                const bool sm86 = cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                                  cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && strata::core::q4_ampere_ada_cc(major, minor);
+                int dev = -1, major = 0, minor = 0, sms = 0;
+                const bool sm86 = cudaGetDevice(&dev) == cudaSuccess &&
+                                  cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                                  cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                                  cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                                  ((major == 8 && minor == 6) || (!strata::emulated_cc() && strata::core::is_rtx4090_card(major, minor, sms)));
                 (void) cudaGetLastError();
                 // serve too (STRATA_SERVE_KV_LEND=0 keeps serve on its slot loans): a request's prompt buffers go in the K/V cells
                 // past its prompt and answer, as a generate run's do (the serve read's `lend` below)
@@ -8482,9 +8495,12 @@ int main(int argc, char** argv) {
         if (v != nullptr && v[0] == '0') return false;
         // (with --mtp's slot drafts only in their adaptive form, whose rows the lookup's join: orchestrator #610)
         if (o.batch <= 0 || (batch_mtp && batch_mtp_slots <= 0) || batch_df2_wanted || !stages.empty() || o.batch_groups > 1 || multi_gpu) return false;
-        int dev = -1, major = 0, minor = 0;
-        const bool sm86 = cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                          cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && strata::core::q4_ampere_ada_cc(major, minor);
+        int dev = -1, major = 0, minor = 0, sms = 0;
+        const bool sm86 = cudaGetDevice(&dev) == cudaSuccess &&
+                          cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                          cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                          cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                          ((major == 8 && minor == 6) || (!strata::emulated_cc() && strata::core::is_rtx4090_card(major, minor, sms)));
         (void) cudaGetLastError();
         return sm86 && strata::core::q4_opt_enabled() && kBatchWindowMaxT >= 1 + kBlkK + 1;
 #endif
@@ -25611,9 +25627,12 @@ int main(int argc, char** argv) {
             // ignored with one line, and the loan is today's (unset: the same path, byte for byte).
             static const bool lend_free_ok = [] {
                 if (lend_free_mib < 0) return false;
-                int dev = -1, major = 0, minor = 0;
-                const bool sm86 = cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                                  cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && strata::core::q4_ampere_ada_cc(major, minor);
+                int dev = -1, major = 0, minor = 0, sms = 0;
+                const bool sm86 = cudaGetDevice(&dev) == cudaSuccess &&
+                                  cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                                  cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                                  cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                                  ((major == 8 && minor == 6) || (!strata::emulated_cc() && strata::core::is_rtx4090_card(major, minor, sms)));
                 (void) cudaGetLastError();
                 const bool ok = sm86 && strata::core::q4_opt_enabled();
                 if (!ok)

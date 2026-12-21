@@ -3,6 +3,8 @@
 // The pieces below are native_mmvq.cu's, copied so the dense kernels' file is not touched: Q6KBlock, Q6KTraits::load,
 // q6_q8_dot_sc, IlQ6K::apply, native_mmvq_il_kernel's loop and reduction.  The activations come from a 16-column
 // block-major interleaved copy (the same ints and scales as native_q8_1_interleave's copy, 16 to a row).
+#include "strata/core/emulate.hpp"
+#include "strata/core/nv_defaults.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/kernels/vhead_q6k16.hpp"
 #include "strata/kernels/dp4a.hpp"
@@ -319,10 +321,11 @@ bool vhead_q6k16_supported() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
     if (ok[dev] == 0) {
-        int ma = 0, mi = 0;
+        int ma = 0, mi = 0, sms = 0;
         const bool good = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                           cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                          ma == 8 && (mi == 6 || mi == 9) &&
+                          cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                          ((ma == 8 && mi == 6) || (!strata::emulated_cc() && strata::core::is_rtx4090_card(ma, mi, sms))) &&
                           sm86_or_sm89_binary((const void*) il16_q6k_pf_kernel<16, 2, 3>, ma * 10 + mi);   // (its body is sm_86 / sm_89 machine code only)
         if (!good) (void) cudaGetLastError();
         ok[dev] = good ? 1 : -1;

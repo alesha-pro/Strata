@@ -1776,11 +1776,13 @@ bool q8_v70_on() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) { cudaGetLastError(); return false; }
     if (!cap[dev]) {
-        int maj = 0, mnr = 0;
+        int maj = 0, mnr = 0, sms = 0;
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        cap[dev] = !ok ? 1 : (maj == 7 && mnr == 0) ? 2 : (maj == 8 && mnr == 6) ? 3 : (maj == 8 && mnr == 9) ? 4 : 1;
+        cap[dev] = !ok ? 1 : (maj == 7 && mnr == 0) ? 2 : (maj == 8 && mnr == 6) ? 3
+                 : (!strata::emulated_cc() && maj == 8 && mnr == 9 && sms == 128) ? 4 : 1;
         if (cap[dev] != 1) {   // the body is compiled for sm_70 / sm_86 only: the code this card runs must come from that
             // architecture (an sm_80 cubin or compute_80 PTX on a 3090 holds the empty body); ptxVersion is the virtual
             // architecture the card's code was compiled from (binaryVersion would read 86 after a compute_80 JIT)
@@ -4348,8 +4350,9 @@ constexpr IlRows kIlRows_89[] = {
     {14, {{0, 0, 0, 0, 0}, {0, 0, 1, 0, 0}, {0, 0, 0, 1, 1}}},   // Q6_K
     {11, {{0, 0, 1, 0, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}}},   // Q3_K
 };
-// RTX 4090 / RTX 6000 Ada class (sm_89 with 120+ SMs, il_cc key 891): read off mmvq_il_parity --bench --emit-table --rounds 3
+// Measured 128-SM RTX 4090 (sm_89, 128 SMs, il_cc key 891): read off mmvq_il_parity --bench --emit-table --rounds 3
 // on an RTX 4090 (128 SMs); bitwise equal to native_mmvq. STRATA_MMVQ_IL_891=0 falls back to kIlRows_89.
+// Explicit overrides (STRATA_MMVQ_IL_ROWS, STRATA_MMVQ_IL_PF) and narrower opt-in head switches (#43) take precedence.
 constexpr IlRows kIlRows_891[] = {
     {23, {{0, 0, 0, 0, 0}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}}},   // IQ4_XS
     {12, {{0, 0, 4, 2, 2}, {0, 1, 0, 1, 1}, {0, 2, 1, 1, 1}}},   // Q4_K
@@ -4444,7 +4447,7 @@ constexpr Il58Arch kIl58Arch[] = {
     {70, kIlRows58_70, sizeof(kIlRows58_70) / sizeof(IlRows58)},
     {80, kIlRows58_80, sizeof(kIlRows58_80) / sizeof(IlRows58)},
     {861, kIlRows58_861, sizeof(kIlRows58_861) / sizeof(IlRows58)},     // an 8.6 card with 80+ SMs (il_cc)
-    {891, kIlRows58_891, sizeof(kIlRows58_891) / sizeof(IlRows58)},     // an 8.9 card with 120+ SMs (il_cc)
+    {891, kIlRows58_891, sizeof(kIlRows58_891) / sizeof(IlRows58)},     // measured 128-SM RTX 4090 (il_cc)
     {120, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},
     {1201, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},   // a 12.0 card with 80+ SMs (il_cc)
 };
@@ -4483,7 +4486,7 @@ constexpr Il1Arch kIl1Arch[] = {
     {86, kIl1Rows_86, sizeof(kIl1Rows_86) / sizeof(Il1Rows)},
     {861, kIl1Rows_86, sizeof(kIl1Rows_86) / sizeof(Il1Rows)},
     {89, kIl1Rows_89, sizeof(kIl1Rows_89) / sizeof(Il1Rows)},   // Ada: the RTX 4070 and 4080 agree
-    {891, kIl1Rows_89, sizeof(kIl1Rows_89) / sizeof(Il1Rows)},  // RTX 4090 (sm_89, 120+ SMs)
+    {891, kIl1Rows_89, sizeof(kIl1Rows_89) / sizeof(Il1Rows)},  // measured 128-SM RTX 4090 (sm_89, 128 SMs)
 };
 bool il_env_on(const char* name) {
     const char* v = std::getenv(name);
@@ -4509,7 +4512,7 @@ constexpr IlArch kIlArch[] = {
     {86, kIlRows_86, sizeof(kIlRows_86) / sizeof(IlRows)},   // 143-dense: RTX A4000 with the real shapes (Q3_K added)
     {861, kIlRows_861, sizeof(kIlRows_861) / sizeof(IlRows)},   // RTX 3090 / A6000 class (sm_86, 80+ SMs)
     {89, kIlRows_89, sizeof(kIlRows_89) / sizeof(IlRows)},   // Ada: the cells where an RTX 4070 and an RTX 4080 agree
-    {891, kIlRows_891, sizeof(kIlRows_891) / sizeof(IlRows)},   // RTX 4090 / RTX 6000 Ada class (sm_89, 120+ SMs)
+    {891, kIlRows_891, sizeof(kIlRows_891) / sizeof(IlRows)},   // measured 128-SM RTX 4090 (sm_89, 128 SMs)
     // 147-verify: RTX PRO 5000 Blackwell (110 SMs).  Only 12.0 cards with 80+ SMs (il_cc's 1201) take it: the shared table
     // was measured on an RTX 5070 (48 SMs) and stays that card's
     {1201, kIlRows_120, sizeof(kIlRows_120) / sizeof(IlRows)},
@@ -4599,8 +4602,8 @@ int il_cc() {
         if (cc[dev] == 86 && il_env_on("STRATA_MMVQ_IL_861") &&
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms >= 80)
             cc[dev] = 861;
-        if (cc[dev] == 89 && il_env_on("STRATA_MMVQ_IL_891") && il_89_opt_in() &&
-            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms >= 120)
+        if (cc[dev] == 89 && !strata::emulated_cc() && il_env_on("STRATA_MMVQ_IL_891") && il_89_opt_in() &&
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms == 128)
             cc[dev] = 891;
         // STRATA_MMVQ_IL_SM80=0: an sm_80 card takes the shared table as before kIlRows_80 (A/B)
         if (cc[dev] == 80 && !strata::sm80_default_on(std::getenv("STRATA_MMVQ_IL_SM80"), strata::qwen_defaults_026())) cc[dev] = 81;   // =0 or STRATA_DEFAULTS=026

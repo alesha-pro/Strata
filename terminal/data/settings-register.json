@@ -43692,30 +43692,25 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/native_mmvq.cu",
-     "line": 4602,
+     "line": 4605,
      "backend": "cuda-hip",
      "fn": "il_env_on"
     }
    ],
-   "parse": "bool",
+   "parse": "flag",
    "default_state": "on",
-   "code_default": "1",
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/SETTINGS.md:315"
+    "docs/MMVQ_IL_TABLE.md:19"
    ],
-   "first_commit": "ab72e5fc6",
-   "first_date": "2026-12-19",
-   "since": "",
-   "last_commit": "ab72e5fc6",
-   "last_date": "2026-12-19",
    "status": "default",
    "owner": "kernels/cuda",
-   "note": "RTX 4090 (sm_89, 120+ SMs) interleaved MMVQ row table; =0 falls back to kIlRows_89",
+   "note": "the 891 interleaved MMVQ tables for the measured 128-SM RTX 4090 (sm_89, 128 SMs); 0 keeps kIlRows_89 (engine/src/kernels/cuda/native_mmvq.cu:4605)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -75504,5 +75499,6 @@
     "terminal/setup.py": "ap.add_argument(\"--ple\""
    }
   }
- ]
+ ],
+ "count": 1898
 }

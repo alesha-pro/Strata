@@ -1,5 +1,7 @@
 // src/kernels/cuda/qsa_decode_attn.cu - see include/strata/kernels/qsa_decode_attn.hpp.
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/core/emulate.hpp"
+#include "strata/core/nv_defaults.hpp"
 #include "strata/core/q4_opt.hpp"   // dec2: STRATA_ATTN_PF's default
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -1036,13 +1038,15 @@ int attn_pf_mode() {   // 0 off the CUDA sm_86 devices (per device: a layer spli
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return 0; }
     if (ok[dev] == 0) {
-        int ma = 0, mi = 0;
+        int ma = 0, mi = 0, sms = 0;
         const bool good = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                          cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+                          cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                          cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess;
         // (the STRATA_ATTN_PF instances' bodies are sm_86 / sm_89 machine code only: a build without it runs them empty)
         cudaFuncAttributes fa{};
         const int cc = ma * 10 + mi;
-        const bool bin86 = good && ma == 8 && (mi == 6 || mi == 9) &&
+        const bool card_ok = good && ((ma == 8 && mi == 6) || (!strata::emulated_cc() && strata::core::is_rtx4090_card(ma, mi, sms)));
+        const bool bin86 = card_ok &&
                            cudaFuncGetAttributes(&fa, (const void*) attn_chunk_kernel_pre75<1, 8, false, 16>) == cudaSuccess &&
                            fa.binaryVersion == cc && fa.ptxVersion == cc;   // (a compute_80 PTX JIT reports binaryVersion 86 too, with the empty body)
         if (!bin86) (void) cudaGetLastError();

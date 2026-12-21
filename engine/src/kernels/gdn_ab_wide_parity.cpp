@@ -20,10 +20,9 @@ static void ck(cudaError_t e) {
 
 static int child(const char* out_path) {
     const int n = (int) strata::core::kCompiledGeometry.n_embd, hv = (int) strata::core::kCompiledGeometry.ssm_v_heads;
-    const int TMAX = strata::kernels::kVerifyMaxT;
     std::mt19937 r(5);
     std::normal_distribution<float> nd(0.f, 1.f);
-    std::vector<float> x((size_t) TMAX * n), dt((size_t) hv), sa((size_t) hv);
+    std::vector<float> x((size_t) 16 * n), dt((size_t) hv), sa((size_t) hv);
     std::vector<uint16_t> wa((size_t) hv * n), wb((size_t) hv * n);
     for (auto& v : x) v = nd(r);
     for (auto& v : dt) v = nd(r);
@@ -38,15 +37,15 @@ static int child(const char* out_path) {
     ck(cudaMalloc(&dsa, sa.size() * 4)); ck(cudaMemcpy(dsa, sa.data(), sa.size() * 4, cudaMemcpyHostToDevice));
     ck(cudaMalloc(&dwa, wa.size() * 2)); ck(cudaMemcpy(dwa, wa.data(), wa.size() * 2, cudaMemcpyHostToDevice));
     ck(cudaMalloc(&dwb, wb.size() * 2)); ck(cudaMemcpy(dwb, wb.data(), wb.size() * 2, cudaMemcpyHostToDevice));
-    ck(cudaMalloc(&dg, (size_t) TMAX * hv * 4)); ck(cudaMalloc(&db, (size_t) TMAX * hv * 4));
+    ck(cudaMalloc(&dg, (size_t) 16 * hv * 4)); ck(cudaMalloc(&db, (size_t) 16 * hv * 4));
     cudaStream_t st; ck(cudaStreamCreate(&st));
     FILE* f = std::fopen(out_path, "wb");
     if (!f) return 2;
-    for (int T = 1; T <= TMAX; ++T) {
-        ck(cudaMemset(dg, 0, (size_t) TMAX * hv * 4)); ck(cudaMemset(db, 0, (size_t) TMAX * hv * 4));
+    for (int T = 1; T <= strata::kernels::kVerifyMaxT; ++T) {
+        ck(cudaMemset(dg, 0, (size_t) 16 * hv * 4)); ck(cudaMemset(db, 0, (size_t) 16 * hv * 4));
         strata::kernels::gdn_ab_multi(dx, dwa, dwb, ddt, dsa, dg, db, n, hv, T, st);
         ck(cudaStreamSynchronize(st));
-        std::vector<float> g((size_t) TMAX * hv), b((size_t) TMAX * hv);
+        std::vector<float> g((size_t) 16 * hv), b((size_t) 16 * hv);
         ck(cudaMemcpy(g.data(), dg, g.size() * 4, cudaMemcpyDeviceToHost));
         ck(cudaMemcpy(b.data(), db, b.size() * 4, cudaMemcpyDeviceToHost));
         std::fwrite(g.data(), 4, g.size(), f);
