@@ -168,6 +168,7 @@ void print_usage() {
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
         "  --cpu-threads N        AVX2 CPU cold-expert threads (default: auto)\n"
+        "  --cpu-idle-sleep N     The CPU pool sleeps N us between polls once no work came for 20 ms (default: 0 = spins)\n"
         "  --prompt-cache         Serve: a prompt that starts with tokens already read resumes at a checkpoint (--serve)\n"
         "  --prompt-cache-step N  Prompt cache: a checkpoint every N tokens of a reply, on multiples of the chunk (default: 256)\n"
         "  --prompt-cache-coarse N Prompt cache: also one checkpoint per N tokens of the whole sequence (default: 2048)\n"
@@ -487,6 +488,7 @@ int main(int argc, char** argv) {
         else if (a == "--promote") opts.promote_thresh = std::atoi(nx().c_str());
         else if (a == "--overlap") opts.shortcut_overlap = (std::atoi(nx().c_str()) != 0);
         else if (a == "--cpu-threads") opts.cpu_threads = std::atoi(nx().c_str());
+        else if (a == "--cpu-idle-sleep") opts.cpu_idle_sleep_us = std::atoi(nx().c_str());
         else if (a == "--prompt-cache") opts.prompt_cache = true;
         else if (a == "--prompt-cache-step") opts.cache_step = std::atoi(nx().c_str());
         else if (a == "--prompt-cache-coarse") opts.cache_coarse = std::atoi(nx().c_str());

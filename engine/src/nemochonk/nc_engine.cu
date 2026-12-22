@@ -3213,6 +3213,7 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
     if (!opts.quiet && (impl_->stable || q!="bf16")) std::fprintf(stderr,"[wave] quant=%s q8=%d fp8=%d stable=%d\n",
         q.c_str(),impl_->q8_count,impl_->fp8_linear_count,int(impl_->stable));
     impl_->cpu_pool = std::make_unique<CpuMxfp4Pool>(opts.cpu_threads,impl_->stable,opts.cpu_q8);
+    if (opts.cpu_idle_sleep_us > 0) impl_->cpu_pool->set_idle_sleep(opts.cpu_idle_sleep_us);
     reset_state();
 
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

@@ -193,6 +193,10 @@ The cache changes no line of version 1. On version 2 a request that resumed says
 checkpoint to a file. Both are test aids. `terminal/serve/test_nemochonk_protocol.py` reads both versions'
 transcripts with the cache off and on.
 
+`--cpu-idle-sleep N` parks the CPU expert pool: after 20 ms without work its threads sleep N microseconds between
+polls instead of spinning. Measured on 1x RTX 3090 (Windows): idle engine CPU fell from 22.9 cores to 0.85-1.0 with
+`--cpu-idle-sleep 500`, the reply's speed unchanged.
+
 ---
 
 ## Mixed-Precision Safetensors Spec (Flash-422B / Custom Quants)

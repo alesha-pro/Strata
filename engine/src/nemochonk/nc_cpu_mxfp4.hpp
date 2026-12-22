@@ -63,6 +63,10 @@ public:
 
     int num_threads() const { return num_threads_; }
 
+    // --cpu-idle-sleep: with N > 0 a thread that has seen no work for 20 ms sleeps N microseconds between its polls
+    // instead of spinning; the first dispatch after that wakes it within one sleep. 0 (the default): it spins.
+    void set_idle_sleep(int microseconds) { idle_sleep_us_.store(microseconds > 0 ? microseconds : 0, std::memory_order_relaxed); }
+
     // Fast grouped execution (1..8 tokens per expert read): supports MXFP4 + S4_K + S3_K + S2_K!
     // latent_in_all: [n_tokens, latent_dim] FP32
     // out_accum:     [n_tokens, latent_dim] FP32 (caller zeroes before call)
@@ -85,6 +89,8 @@ private:
     void worker_loop(int tid);
     void async_loop();
     void run_single_range(int tid);
+    static int64_t now_ns() noexcept;
+    bool idle_sleep();               // true: this thread slept (no work for 20 ms, and sleeping is on)
 
     int num_threads_ = 1;
     bool stable_ = false;
@@ -96,6 +102,8 @@ private:
     std::atomic<bool> stop_{false};
     std::atomic<uint64_t> epoch_{0};
     std::atomic<int> done_count_{0};
+    std::atomic<int> idle_sleep_us_{0};
+    std::atomic<int64_t> last_work_ns_{0};   // steady_clock nanoseconds of the last dispatch
 
     const CpuExpertGroup* cur_groups_ = nullptr;
     int cur_n_groups_ = 0;

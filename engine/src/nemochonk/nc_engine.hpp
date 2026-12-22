@@ -89,6 +89,7 @@ struct NcEngineOpts {
     bool prompt_cache = false;   // serve: a prompt that starts with tokens the engine has already read resumes at a checkpoint (--prompt-cache)
     int cache_step = 256;        // prompt cache: a recent checkpoint every N tokens read for good, on multiples of the chunk; the newest 16
     int cache_coarse = 2048;     // prompt cache: also one checkpoint per block of N tokens; up to 48 (a new conversation that shares a system prompt)
+    int cpu_idle_sleep_us = 0;   // > 0: the CPU expert pool sleeps N us between polls once no work came for 20 ms (--cpu-idle-sleep)
 
     void resolve_freeze() {
         if (freeze_cache) cache_budget = cache_warm = stage_warm = promote_thresh = 0;
