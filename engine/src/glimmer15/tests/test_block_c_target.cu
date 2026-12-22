@@ -415,6 +415,114 @@ void engine_test() {
     ck(cudaStreamDestroy(s));
     cout<<"GPU synthetic 52 layers PASS"<<endl;
 }
+void fused_cvec_test() {
+    Arena b;
+    unsigned seed=4090;
+    auto rnd=[&](){seed=seed*1664525u+1013904223u;return float(seed>>8)*0x1p-23f-1.f;};
+    vector<B> post_h(hidden),pre_h(hidden);
+    vector<float> dir_h(hidden);
+    double dnorm=0;
+    for(int i=0;i<hidden;i++){
+        post_h[i]=B(rnd()*0.25f);
+        pre_h[i]=B(rnd()*0.25f);
+        dir_h[i]=rnd();
+        dnorm+=double(dir_h[i])*dir_h[i];
+    }
+    double inv_d=1.0/sqrt(dnorm);
+    for(float &v:dir_h) v=float(v*inv_d);
+    auto post=b.put(post_h),pre=b.put(pre_h);
+    auto dir=b.put(dir_h);
+    for(int m:{1,16}) for(bool fin:{false,true}) {
+        vector<B> res_h(m*hidden),br_h(m*hidden);
+        for(auto &v:res_h) v=B(rnd()*2.f);
+        for(auto &v:br_h) v=B(rnd()*2.f);
+        auto res_ref=b.put(res_h),res_fused=b.put(res_h),br=b.put(br_h);
+        auto out_ref=b.alloc<B>(m*hidden),out_fused=b.alloc<B>(m*hidden);
+        Quant z_ref{b.alloc<signed char>(m*hidden),b.alloc<half>(m),b.alloc<int>(m*26),b.alloc<float>(m)};
+        Quant z_fused{b.alloc<signed char>(m*hidden),b.alloc<half>(m),b.alloc<int>(m*26),b.alloc<float>(m)};
+        // Reference: unfused norm (updates res_ref), then project_row via Engine or direct GPU norm+project
+        norm(m,res_ref,br,post,pre,out_ref,z_ref,fin,0);
+        // Compute reference projected residual + norm + quant on CPU from res_ref to verify exact projection semantics
+        auto post_res=readback(res_ref,m*hidden);
+        vector<B> exp_res(m*hidden),exp_out(m*hidden);
+        vector<signed char> exp_a(m*hidden);
+        vector<half> exp_scale(m);
+        vector<int> exp_sum(m*26,0);
+        const float scale=0.85f;
+        for(int r=0;r<m;r++){
+            float dot=0;
+            for(int c=0;c<hidden;c++) dot=fmaf(float(post_res[r*hidden+c]),dir_h[c],dot);
+            float factor=scale*dot;
+            float s2=0;
+            for(int c=0;c<hidden;c++){
+                B x=B(fmaf(-factor,dir_h[c],float(post_res[r*hidden+c])));
+                exp_res[r*hidden+c]=x;
+                s2+=float(x)*float(x);
+            }
+            float inv=1.f/sqrtf(s2/hidden+1e-5f);
+            float amax=0;
+            for(int c=0;c<hidden;c++){
+                float g=float(B(float(pre_h[c])+(fin?0.f:1.f)));
+                B y=B(float(exp_res[r*hidden+c])*inv*g);
+                exp_out[r*hidden+c]=y;
+                amax=max(amax,fabsf(float(y)));
+            }
+            half sc=__float2half_rn(max(amax*(1.f/127.f),0x1p-24f));
+            exp_scale[r]=sc;
+            for(int c=0;c<hidden;c++){
+                int q=min(127,max(-127,int(nearbyintf(float(exp_out[r*hidden+c])/float(sc)))));
+                exp_a[r*hidden+c]=q;
+                exp_sum[r*26+c/256]+=q;
+            }
+        }
+        // Production fused call
+        norm(m,res_fused,br,post,pre,out_fused,z_fused,fin,0,dir,scale);
+        ck(cudaDeviceSynchronize());
+        auto got_res=readback(res_fused,m*hidden);
+        auto got_out=readback(out_fused,m*hidden);
+        auto got_a=readback(z_fused.a,m*hidden);
+        auto got_sc=readback(z_fused.scale,m);
+        // Check within 1 ULP of CPU FP32 reduction order
+        float max_res=0,max_out=0;
+        int max_qa=0;
+        for(int i=0;i<m*hidden;i++){
+            max_res=max(max_res,fabsf(float(got_res[i])-float(exp_res[i])));
+            max_out=max(max_out,fabsf(float(got_out[i])-float(exp_out[i])));
+            max_qa=max(max_qa,abs(int(got_a[i])-int(exp_a[i])));
+        }
+        require(max_res<=0.03125f && max_out<=0.03125f && max_qa<=1,"fused cvec tolerance");
+        require(fabsf(float(got_sc[0])-float(exp_scale[0]))<=0.01f,"fused cvec scale");
+
+        // Live device-pointer toggle inside a single captured CUDA Graph:
+        // scale_dev=0.0f must be bit-exact with stock (no cvec); scale_dev=scale must be bit-exact with fused cvec.
+        auto res_g=b.alloc<B>(m*hidden),out_g=b.alloc<B>(m*hidden);
+        Quant z_g{b.alloc<signed char>(m*hidden),b.alloc<half>(m),b.alloc<int>(m*26),b.alloc<float>(m)};
+        float *scale_dev=b.alloc<float>(1);
+        cudaStream_t gs;
+        ck(cudaStreamCreate(&gs));
+        glimmer::Graph graph;
+        ck(graph.capture(gs,[&](cudaStream_t st){
+            norm(m,res_g,br,post,pre,out_g,z_g,fin,st,dir,0.f,scale_dev);
+            return cudaGetLastError();
+        }));
+        auto stock_res=readback(res_ref,m*hidden),stock_out=readback(out_ref,m*hidden);
+        auto stock_a=readback(z_ref.a,m*hidden);
+        auto fused_sum=readback(z_fused.sum,m*26),stock_sum=readback(z_ref.sum,m*26);
+        for(float live_sc:{0.f,scale,0.f}){
+            ck(cudaMemcpyAsync(res_g,res_h.data(),m*hidden*sizeof(B),cudaMemcpyHostToDevice,gs));
+            ck(cudaMemcpyAsync(scale_dev,&live_sc,sizeof(float),cudaMemcpyHostToDevice,gs));
+            ck(graph.replay(gs));
+            ck(cudaStreamSynchronize(gs));
+            bool on=(live_sc!=0.f);
+            exact(on?"live graph ON res":"live graph OFF res",readback(res_g,m*hidden),on?got_res:stock_res,hidden);
+            exact(on?"live graph ON out":"live graph OFF out",readback(out_g,m*hidden),on?got_out:stock_out,hidden);
+            exact(on?"live graph ON a8":"live graph OFF a8",readback(z_g.a,m*hidden),on?got_a:stock_a,hidden);
+            exact(on?"live graph ON sum":"live graph OFF sum",readback(z_g.sum,m*26),on?fused_sum:stock_sum,26);
+        }
+        ck(cudaStreamDestroy(gs));
+    }
+    cout<<"GPU fused cvec norm PASS"<<endl;
+}
 // Non-aligned causal tail and SWA wrap. Compare every output against
 // independent double-precision attention on the actual stored BF16/Q4 KV.
 void attention_oracle(bool g,int heads,int m,int chunk,int pos=2301){
@@ -533,6 +641,7 @@ int main(int argc,char **argv) try {
     if(argc==2 && string(argv[1])=="--synthetic"){
         init_attention();
         engine_test();
+        fused_cvec_test();
         return failed?1:0;
     }
     require(argc==4,"test_block_c_target FIXTURES RAW_INPUT_DIR --host|--gpu|--bench|--attention");

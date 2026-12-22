@@ -241,15 +241,17 @@ __global__ void packed_vec(Plan p){
 // swizzle, hold four N32 results in registers and exchange only row peaks.
 // The first grid barrier also orders the initialization of group sums.
 constexpr int ffn_ctas=19968/128;
+template<int Steps=4>
 __global__ void __launch_bounds__(128,2) swiglu_quant(Job j,A8 dst,float *peaks){
+    constexpr int ctas=624/Steps;
     __shared__ union {Stage<true,64> pipe[4];unsigned top[16];} sm;
     int tid=threadIdx.x,l=tid%32,r=l/4,t=l%4,warp=tid/32;
     auto gate=j.w[0],up=j.w[1];
-    bf held[4][4]={};
+    bf held[Steps][4]={};
     if(blockIdx.x<16&&tid<78)dst.sums[blockIdx.x*78+tid]=0;
     #pragma unroll 1
-    for(int step=0;step<4;step++){
-        int base=(blockIdx.x+step*ffn_ctas)*4;
+    for(int step=0;step<Steps;step++){
+        int base=(blockIdx.x+step*ctas)*4;
         int tile=base+warp;
         int dots[2][4]={};
         float acc[2][4]={};
@@ -286,8 +288,8 @@ __global__ void __launch_bounds__(128,2) swiglu_quant(Job j,A8 dst,float *peaks)
         for(int z=0;z<4;z++){
             float a=float(j.a.scale[r+z/2*8]);
             #pragma unroll
-            for(int b=0;b<3;b++)held[b][z]=held[b+1][z];
-            held[3][z]=bf(swish(acc[0][z]*a,acc[1][z]*a,j.single_silu));
+            for(int b=0;b<Steps-1;b++)held[b][z]=held[b+1][z];
+            held[Steps-1][z]=bf(swish(acc[0][z]*a,acc[1][z]*a,j.single_silu));
         }
     }
     if(tid<16)sm.top[tid]=0;
@@ -296,7 +298,7 @@ __global__ void __launch_bounds__(128,2) swiglu_quant(Job j,A8 dst,float *peaks)
     for(int h=0;h<2;h++){
         float a=0;
         #pragma unroll
-        for(int i=0;i<4;i++){
+        for(int i=0;i<Steps;i++){
             a=fmaxf(a,fabsf(float(held[i][2*h])));
             a=fmaxf(a,fabsf(float(held[i][2*h+1])));
         }
@@ -305,14 +307,14 @@ __global__ void __launch_bounds__(128,2) swiglu_quant(Job j,A8 dst,float *peaks)
         if(!t)atomicMax(sm.top+r+8*h,__float_as_uint(a));
     }
     __syncthreads();
-    if(tid<16)peaks[tid*ffn_ctas+blockIdx.x]=__uint_as_float(sm.top[tid]);
+    if(tid<16)peaks[tid*ctas+blockIdx.x]=__uint_as_float(sm.top[tid]);
     cooperative_groups::this_grid().sync();
     #pragma unroll
     for(int h=0;h<4;h++){
         int row=warp+4*h;
         float mx=0;
         #pragma unroll
-        for(int i=l;i<ffn_ctas;i+=32)mx=fmaxf(mx,peaks[row*ffn_ctas+i]);
+        for(int i=l;i<ctas;i+=32)mx=fmaxf(mx,peaks[row*ctas+i]);
         unsigned top=__reduce_max_sync(mask,__float_as_uint(mx));
         if(!l)sm.top[row]=top;
     }
@@ -323,8 +325,8 @@ __global__ void __launch_bounds__(128,2) swiglu_quant(Job j,A8 dst,float *peaks)
         half scale=__float2half_rn(fmaxf(__uint_as_float(sm.top[row])*(1.f/127),0x1p-24f));
         if(!blockIdx.x&&!warp&&!t)dst.scale[row]=scale;
         #pragma unroll
-        for(int i=0;i<4;i++){
-            int c=(blockIdx.x+i*ffn_ctas)*32+warp*8+2*t;
+        for(int i=0;i<Steps;i++){
+            int c=(blockIdx.x+i*ctas)*32+warp*8+2*t;
             int a=min(127,max(-127,__float2int_rn(__fdiv_rn(float(held[i][2*h]),float(scale)))));
             int b=min(127,max(-127,__float2int_rn(__fdiv_rn(float(held[i][2*h+1]),float(scale)))));
             *(char2*)(dst.a+row*19968+c)=make_char2(a,b);

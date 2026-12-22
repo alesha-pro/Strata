@@ -56,5 +56,7 @@ void swiglu(int rows,int width,const B *gate,const B *up,B *out,Quant,cudaStream
 // Optional branch. Null post means branch is already normalized (embedding stage).
 // Raw BF16 HF weights. final=true for unshifted final RMS gain.
 void norm(int rows,B *residual,const B *branch,const B *post,const B *pre,
-          B *out,Quant,bool final,cudaStream_t);
+          B *out,Quant,bool final,cudaStream_t,
+          const float *direction=nullptr,float proj_scale=0.f,
+          const float *proj_scale_dev=nullptr);
 }

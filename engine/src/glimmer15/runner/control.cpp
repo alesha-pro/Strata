@@ -99,6 +99,5 @@ void Control::load(const std::string& path,const std::string& strength,const std
         double inv=1/std::sqrt(sum);
         for(int i=0;i<width;i++) v[i]=float(v[i]*inv);
     }
-    if(scale==0) directions.clear();
 }
 }

@@ -8,12 +8,12 @@ namespace glimmer {
 bool parse_request(const std::string& line,int capacity,int vocab,
                    std::vector<int>& ids,int& tokens,Options* options) {
     using json=nlohmann::json;
+    if(options) *options=Options{};
     if(line.size()>size_t(capacity)*16+256) return false;
     auto j=json::parse(line,nullptr,false);
     if(!j.is_object() || (!options && j.size()!=2) || !j.contains("ids") || !j.contains("max_tokens"))
         return false;
     if(options){
-        *options=Options{};
         auto& o=*options;
         for(auto& [key,v]:j.items()){
             if(key=="ids" || key=="max_tokens")continue;
@@ -26,6 +26,15 @@ bool parse_request(const std::string& line,int capacity,int vocab,
             else if(key=="min_p" && v.is_number() && v>=0 && v<=1)o.min_p=v;
             else if(key=="top_k" && v.is_number_unsigned() && v.get<uint64_t>()<=uint64_t(vocab))o.top_k=v;
             else if(key=="seed" && v.is_number_integer())o.rng.seed(v.get<uint64_t>());
+            else if(key=="cvec_scale"){
+                if(v.is_boolean()){
+                    if(!v.get<bool>()) o.cvec_scale=0.f;
+                }else if(v.is_number()){
+                    float sv=v.get<float>();
+                    if(!std::isfinite(sv)) return false;
+                    o.cvec_scale=sv;
+                }else return false;
+            }
             else return false;
         }
         if(o.feedback && !o.stream)return false;

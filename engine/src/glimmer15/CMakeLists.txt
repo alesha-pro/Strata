@@ -30,9 +30,9 @@ if(MODELS)
 endif()
 if(GLIMMER_CUDA)
   find_program(NVCC nvcc REQUIRED)
-  set(CMAKE_CUDA_ARCHITECTURES 86 CACHE STRING "Target GPU")
-  if(NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "86")
-    message(FATAL_ERROR "This backend targets sm_86")
+  set(CMAKE_CUDA_ARCHITECTURES 86 CACHE STRING "Target GPU (86 or 89)")
+  if(NOT (CMAKE_CUDA_ARCHITECTURES STREQUAL "86" OR CMAKE_CUDA_ARCHITECTURES STREQUAL "89"))
+    message(FATAL_ERROR "This backend targets sm_86 or sm_89")
   endif()
   execute_process(COMMAND ${NVCC} --version OUTPUT_VARIABLE version COMMAND_ERROR_IS_FATAL ANY)
   if(NOT version MATCHES "release 13[.]")
@@ -40,7 +40,7 @@ if(GLIMMER_CUDA)
   endif()
   get_filename_component(bin ${NVCC} DIRECTORY)
   file(GLOB attn_headers CONFIGURE_DEPENDS glimmer/kernels/attn*.cuh)
-  set(flags -arch=sm_86 -std=c++17 -I${bin}/../include/cccl -I${CMAKE_CURRENT_SOURCE_DIR} -Xptxas=-v)
+  set(flags -arch=sm_${CMAKE_CUDA_ARCHITECTURES} -std=c++17 -I${bin}/../include/cccl -I${CMAKE_CURRENT_SOURCE_DIR} -Xptxas=-v)
   add_custom_command(OUTPUT runtime.o COMMAND ${NVCC} ${flags} -c ${CMAKE_CURRENT_SOURCE_DIR}/glimmer/runtime/base.cu -o runtime.o
     DEPENDS glimmer/runtime/base.cu glimmer/runtime/graph.cuh glimmer/runtime/transport.cuh glimmer/draft/conv.cuh glimmer/weights/layout.hpp)
   add_custom_command(OUTPUT glimmer_probe COMMAND ${NVCC} ${flags} -L${bin}/../lib ${CMAKE_CURRENT_SOURCE_DIR}/glimmer/runtime/probe.cu -o glimmer_probe
@@ -112,6 +112,10 @@ if(GLIMMER_CUDA)
       linear.o ${c_objects} ${inference_objects} $<TARGET_FILE:glimmer_weights> $<TARGET_FILE:glimmer_host> -lgomp -lcrypto ${lt_link} -o glimmer_runner
     DEPENDS glimmer_host runner/control.hpp runner/request.hpp runner/glimmer_runner.cu runner/prefill_bench.cuh ${pp_headers} glimmer/kernels/linear.cuh glimmer/weights/weights.hpp
       ${de_headers} glimmer/target/target_engine.hpp linear.o ${c_objects} ${inference_objects} glimmer_weights)
-  add_custom_target(runner ALL DEPENDS glimmer_runner tp_probe)
+  add_custom_command(OUTPUT test_prefill_parity
+    COMMAND ${NVCC} ${flags} -O3 -L${bin}/../lib ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prefill_parity.cu
+      linear.o pp_linear.o ${lt_link} -o test_prefill_parity
+    DEPENDS tests/test_prefill_parity.cu ${pp_headers} glimmer/kernels/linear.cuh linear.o pp_linear.o)
+  add_custom_target(runner ALL DEPENDS glimmer_runner tp_probe test_prefill_parity)
   add_dependencies(runner block_b block_c block_de)
 endif()

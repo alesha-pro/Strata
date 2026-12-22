@@ -329,10 +329,20 @@ void attention(Cache c,int m,int chunk,const B *q,const B *gate,B *out,
     static const int override_gqa=getenv("GLIMMER_GQA")?atoi(getenv("GLIMMER_GQA")):0;
     const int pack=override_gqa?override_gqa:(c.global?4:2);
     static const bool ordered=std::getenv("GLIMMER_STRICT_FP32")!=nullptr;
-    // One resident 87 KiB CTA per SM. Once there are more than 82
-    // populated tiles, GQA sharing wins back throughput.
+    // One resident 87 KiB CTA per SM. On SM86 (82 SMs), GQA sharing wins
+    // past 82 tiles. On SM89 (128 SMs, RTX 4090), up to 2 waves (256 tiles,
+    // covering buckets <= 2048) beat GQA sharing by up to 32% on global layers.
     static const int slab=getenv("GLIMMER_SLAB")?atoi(getenv("GLIMMER_SLAB")):-1;
-    const bool few=splits(c,chunk)*c.heads<=82;
+    static const int slab_limit=[]{
+        int dev=0,maj=0,mnr=0,sms=82;
+        if(cudaGetDevice(&dev)==cudaSuccess){
+            cudaDeviceGetAttribute(&maj,cudaDevAttrComputeCapabilityMajor,dev);
+            cudaDeviceGetAttribute(&mnr,cudaDevAttrComputeCapabilityMinor,dev);
+            cudaDeviceGetAttribute(&sms,cudaDevAttrMultiProcessorCount,dev);
+        }
+        return (maj==8&&mnr==9&&sms==128)?2*sms:82;
+    }();
+    const bool few=splits(c,chunk)*c.heads<=slab_limit;
     if((slab>=0?slab:few)&&!ordered&&!override_gqa&&!grouped&&!plain&&m==16&&chunk==256){
         dim3 grid(splits(c,chunk),c.heads);
         (c.global?parallel_slab<true>:parallel_slab<false>)

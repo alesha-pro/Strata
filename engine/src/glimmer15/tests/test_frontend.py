@@ -5,7 +5,36 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from glimmer_serve import ChatFormat, EFFORTS
+from glimmer_serve import ChatFormat, EFFORTS, resolve_cvec_scale, parse_chat_command
+
+
+class LiveCvecTest(unittest.TestCase):
+    def test_resolve_cvec_scale(self):
+        # Default ON when cvec loaded (matches Qwen4 default-on cvec)
+        self.assertEqual(resolve_cvec_scale({}, 1.0, True), 1.0)
+        self.assertEqual(resolve_cvec_scale({"experimental_speed_projection": True}, 1.0, True), 1.0)
+        self.assertEqual(resolve_cvec_scale({"experimental_speed_projection": False}, 1.0, True), 0.0)
+        self.assertEqual(resolve_cvec_scale({"experimental_speed_projection": True}, 0.0, True, 1.0), 1.0)
+        self.assertEqual(resolve_cvec_scale({}, 0.0, True, 1.0), 0.0)
+        self.assertEqual(resolve_cvec_scale({"cvec_scale": 0.5}, 1.0, True), 0.5)
+        self.assertEqual(resolve_cvec_scale({"cvec_scale": 0}, 1.0, True), 0.0)
+        # No cvec loaded: omitted or false is fine (None), explicit true / non-zero errors
+        self.assertIsNone(resolve_cvec_scale({}, 1.0, False))
+        self.assertIsNone(resolve_cvec_scale({"experimental_speed_projection": False}, 1.0, False))
+        with self.assertRaises(ValueError):
+            resolve_cvec_scale({"experimental_speed_projection": True}, 1.0, False)
+        with self.assertRaises(ValueError):
+            resolve_cvec_scale({"cvec_scale": 0.5}, 1.0, False)
+        with self.assertRaises(ValueError):
+            resolve_cvec_scale({"experimental_speed_projection": "yes"}, 1.0, True)
+
+    def test_chat_commands(self):
+        self.assertEqual(parse_chat_command("/uncensored on", 1.0), ("cvec", 1.0))
+        self.assertEqual(parse_chat_command("/uncensored off", 1.0), ("cvec", 0.0))
+        self.assertEqual(parse_chat_command("/uncensored 0.5", 1.0), ("cvec", 0.5))
+        self.assertEqual(parse_chat_command("/uncensored", 1.0), ("status", None))
+        self.assertEqual(parse_chat_command("/clear", 1.0), ("clear", None))
+        self.assertIsNone(parse_chat_command("hello world", 1.0))
 
 
 from glimmer_protocol import Channels, Policy
