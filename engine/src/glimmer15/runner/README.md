@@ -193,3 +193,23 @@ rounds to the BF16 residual format and recomputes the next normalized
 input and quantization before the draft taps or final head. Each rank
 uses the replicated residual after the existing sum. No extra transfer
 is needed. With no vector or zero scale, no projection kernel is captured.
+
+## SM80 build and mapped-host transport checks
+
+The default CUDA target remains SM86. To build for SM80, configure with
+`-DCMAKE_CUDA_ARCHITECTURES=80`; this compiles the existing kernels for that
+architecture without changing their numerical references or tolerances.
+
+On GPUs without peer access, the runner already selects the mapped-host
+transport. The direct-peer `tp_probe 0 1` can report unsupported peer access
+on such hardware; that result does not qualify the mapped-host path.
+Run the existing two-rank mapped-host checks explicitly with:
+
+```sh
+build/test_block_de /tmp/unused /tmp/unused host2
+```
+
+This mode exposes the existing `Bench(2, false).run()` checks, does not open
+model weights, and does not attempt a four-GPU test. The original `tp2`
+mode retains its direct-peer requirement. A passing component test does not
+establish full-model correctness, throughput, or supported context length.

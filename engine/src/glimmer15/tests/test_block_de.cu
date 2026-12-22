@@ -404,6 +404,10 @@ int main(int argc,char** argv){
         Bench(count,true).waves(argv[1]);
         return failures?1:0;
     }
+    if(mode=="host2"){
+        Bench(2,false).run();
+        return failures?1:0;
+    }
     if(mode=="tp2"||mode=="tp4"){
         int count=mode=="tp2"?2:4;
         vector<int> ids{0,1};if(count==4)ids={0,1,2,3};
