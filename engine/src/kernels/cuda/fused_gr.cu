@@ -5036,11 +5036,17 @@ template <int T> static void launch_down_small(const GrMulti& m, float* part, fl
     else gr_down_q8_fast_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
 }
 
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+#include "hc_q8_bigblk.cuh"
+#endif
 template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cudaStream_t st, unsigned long long* stamp_buf,
                                   int stamp_i0) {
     // High-wave coalesced INT8 TC path (default on sm_80+ CUDA; STRATA_HC_Q8_TC=0 disables, =1 uses fast down + TC up,
     // =2 uses TC down (336 CTAs, uint2 coalesced) + TC up (320 CTAs, uint4 coalesced)).
     const int tc_mode = hc_q8_tc_mode();
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    if (tc_mode == 1 && launch_hc_q8_bigblk<T>(m, part, ssg, st, stamp_buf, stamp_i0)) return;   // STRATA_HC_Q8_BIGBLK=1
+#endif
 #if defined(STRATA_Q4_OPT)
     if constexpr (N == 2048 && HC == 4 && LR == 256) {
         static_assert(!(N == 2048 && HC == 4 && LR == 256) ||
@@ -5233,6 +5239,13 @@ static bool gr_fast() {
 #else
 int g_gr_fast = -1;
 #endif
+long long fused_gr_hc_q8_bigblk_reads() {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    return g_hc_q8_bigblk_reads.load();
+#else
+    return 0;
+#endif
+}
 void fused_gr_set_fast(int on) { g_gr_fast = on; }
 
 // STRATA_GR_V3: the stream-split hyper-connection read (gr_down_v3_kernel / gr_up_v3_kernel).  Another summation order than the default
