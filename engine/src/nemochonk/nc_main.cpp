@@ -243,9 +243,35 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     std::printf("READY %d 2\n", opts.max_ctx);
     std::fflush(stdout);
 
+    // Wire protocol.  1 (the default) is this engine's original format - TOK, "PP <tokens> <ms>", a 2-field
+    // DONE - so clients written against it keep working.  2 is what the Python server speaks (T, the 4-field
+    // PP, a 5+-field DONE): the server sends "PROTOCOL 2" after READY and the engine answers "PROTO 2" and
+    // switches.  A server that never sends it leaves the engine on 1.
+    int protocol = 1;
+    auto emit_token = [&protocol](int id) {
+        if (protocol == 1) std::printf("TOK %d\n", id);
+        else                std::printf("T %d\n", id);
+        std::fflush(stdout);
+    };
+    auto emit_pp = [&protocol](size_t total, double ms) {
+        if (protocol == 1) {
+            std::printf("PP %zu %.2f\n", total, ms);
+        } else {
+            double tok_s = ms > 0.0 ? static_cast<double>(total) * 1000.0 / ms : 0.0;
+            std::printf("PP %zu %zu %.0f %.1f\n", total, total, ms, tok_s);
+        }
+        std::fflush(stdout);
+    };
+
     std::string line;
     while (std::getline(std::cin, line)) {
         if (line.empty()) continue;
+        if (protocol == 1 && line == "PROTOCOL 2") {
+            protocol = 2;
+            std::printf("PROTO 2\n");
+            std::fflush(stdout);
+            continue;
+        }
         if (line == "QUIT" || line == "EXIT") break;
         if (line.rfind("GEN ", 0) == 0) {
             std::istringstream iss(line.substr(4));
@@ -282,16 +308,15 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
             auto t1 = std::chrono::steady_clock::now();
             double pp_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            std::printf("PP %zu %.2f\n", ids.size(), pp_ms);
-            std::fflush(stdout);
+            emit_pp(ids.size(), pp_ms);
 
             int gen_cnt = 0;
+            bool hit_eos = false;                     // the end-of-turn token was produced (the finish reason below)
             auto tg0 = std::chrono::steady_clock::now();
             while (gen_cnt < max_new) {
-                std::printf("TOK %d\n", next_id);
-                std::fflush(stdout);
+                emit_token(next_id);
                 gen_cnt++;
-                if (next_id == TekkenTokenizer::ID_EOS) break;
+                if (next_id == TekkenTokenizer::ID_EOS) { hit_eos = true; break; }
                 if (gen_cnt >= max_new) break;
                 if (opts.load_mtp && temp <= 0.0f) {
                     std::vector<int> step_toks;
@@ -304,10 +329,13 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     for (size_t si = 0; si < step_toks.size(); ++si) {
                         int tid = step_toks[si];
                         if (si + 1 < step_toks.size()) {
-                            std::printf("TOK %d\n", tid);
-                            std::fflush(stdout);
+                            emit_token(tid);
                             gen_cnt++;
-                            if (tid == TekkenTokenizer::ID_EOS || gen_cnt >= max_new) { stop = true; break; }
+                            if (tid == TekkenTokenizer::ID_EOS || gen_cnt >= max_new) {
+                                hit_eos = tid == TekkenTokenizer::ID_EOS;
+                                stop = true;
+                                break;
+                            }
                         } else {
                             next_id = tid;
                         }
@@ -325,7 +353,15 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             }
             auto tg1 = std::chrono::steady_clock::now();
             double tg_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
-            std::printf("DONE %d %.2f\n", gen_cnt, tg_ms);
+            if (protocol == 1) {
+                std::printf("DONE %d %.2f\n", gen_cnt, tg_ms);
+            } else {
+                // v2 carries what the server's parser reads: the prompt's token count and both phases' ms, and
+                // how the decode ended.  As in Strata's other engines, the end-of-turn token is "stop" even on
+                // the last token; "length" only when max_new cut the reply; an error before either is "stop" too.
+                const char* finish = (hit_eos || gen_cnt < max_new) ? "stop" : "length";
+                std::printf("DONE %d %zu %.1f %.1f %s\n", gen_cnt, ids.size(), pp_ms, tg_ms, finish);
+            }
             std::fflush(stdout);
         }
     }

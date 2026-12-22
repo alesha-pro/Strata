@@ -123,6 +123,22 @@ Use `--promote 3` (default, async `copy_stream` LRU) for maximum sustained throu
 
 Emits `INFO ...`, `READY <max_ctx> 2`, and accepts `GEN <max_new> [temperature=...] <comma_token_ids>` and `QUIT`.
 
+The wire has two versions. Version 1 is the engine's original format and stays the default, so clients
+written against it keep working. Version 2 is what the Python server and Strata's other engines speak; after
+`READY` the client sends `PROTOCOL 2` on stdin, the engine answers `PROTO 2` on stdout and speaks version 2
+from its next line on. An engine that never gets `PROTOCOL 2` stays on version 1.
+
+| Line | Version 1 (default) | Version 2 |
+| --- | --- | --- |
+| token | `TOK <id>` | `T <id>` |
+| prompt read | `PP <tokens> <ms>` (ms is decimal) | `PP <done> <total> <ms> <tok_s>` |
+| request end | `DONE <generated> <decode_ms>` | `DONE <generated> <prompt_tokens> <pp_ms> <tg_ms> <finish>` |
+
+`finish` is `stop` when the reply ended with the end-of-turn token, and `length` when `max_new` cut it short.
+The end-of-turn token is `stop` even on the last token, as in Strata's other engines. Version 1 has no `finish`;
+the server reads it as `stop`. `terminal/serve/test_nemochonk_protocol.py` reads both versions' transcripts
+through the server's parsers, and the negotiation through a fake engine process.
+
 ---
 
 ## Mixed-Precision Safetensors Spec (Flash-422B / Custom Quants)

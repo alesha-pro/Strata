@@ -831,6 +831,13 @@ def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -
         env.pop("STRATA_BATCH_TELEMETRY", None)
 
 
+def wire_v1(engine) -> bool:
+    """True while `engine` speaks wire protocol version 1 (the Nemochonk engine's original format; StrataEngine.protocol).
+    getattr: the engine's readers are also lent to objects that are no StrataEngine (the tests' stand-ins), which
+    carry no such value - for them, as for every other engine, the wire is the server's own format."""
+    return getattr(engine, "protocol", 2) == 1
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -844,6 +851,10 @@ class StrataEngine:
     gpu_busy = None                      # #1317: () -> bool, "the GPU is working" (the telemetry's reading); a GPU at work is not frozen
     last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
+    protocol = 2                         # the wire protocol the engine speaks: 2 is the server's own (T, the 4-field PP,
+                                         # the 5+-field DONE); a Nemochonk engine starts on 1, its original format, and
+                                         # __init__ asks it to move to 2.  A class value on purpose: an engine built without
+                                         # __init__ (the tests' StrataEngine.__new__) then reads the server's own format
     _ctl_mode = _RequestOwned()          # the request that has the control lines: solo / batch (see _RequestOwned)
     _ctl_result = _RequestOwned()
     _yielded = _RequestOwned()
@@ -1093,6 +1104,20 @@ class StrataEngine:
                 self.info.update(drafting.engine_info(args, start_log_text(log, log_start), drafting.take_note()))
         except Exception:                               # noqa: BLE001 - a note must never stop a start
             pass
+        # Wire protocol negotiation (Nemochonk): its engine's original format is version 1 - TOK, "PP <tokens>
+        # <ms>", a 2-field DONE - and stays the default there, for clients written against it.  Version 2 is
+        # what the server itself parses, so ask a Nemochonk engine to switch: it answers "PROTO 2" (which
+        # _pump reads) and speaks 2 from its next line on.  An engine that does not answer - an older build -
+        # is left on 1 and the parsers read that format.  Before `ended = False`: no request can write GEN
+        # first, and the answer waits in the pipe for _pump to start reading.
+        self.protocol = 2
+        if self.info.get("arch") == "nemochonk" or str(self.info.get("engine", "")).startswith("strata-nemochonk-serve"):
+            self.protocol = 1
+            try:
+                self.proc.stdin.write("PROTOCOL 2\n")
+                self.proc.stdin.flush()
+            except (OSError, AttributeError, ValueError):
+                pass                                    # the pipe is gone: the engine's own lines end the start
         self.ended = False                              # READY: alive from here (restart() set it True, #344)
         self.closing = False                            # #6055: close() is ending this engine (set before its STOP)
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
@@ -1172,6 +1197,10 @@ class StrataEngine:
         log = getattr(self, "log", None)                # retain this process's log across a restart
         line = None
         for line in proc.stdout:
+            if line.strip() == "PROTO 2":                  # the Nemochonk engine took the "PROTOCOL 2" asked at
+                if self.proc is proc:                    # its start: from its next line on it speaks version 2
+                    self.protocol = 2
+                continue
             # stderr already reaches the log; native ERR diagnostics use the protocol pipe.
             if line.startswith("ERR ") and log not in (None, subprocess.DEVNULL):
                 try:
@@ -1438,6 +1467,40 @@ class StrataEngine:
                     self.last[key] = int(value)
                 except ValueError:
                     pass
+
+    def _parse_done_v1(self, line):
+        """The Nemochonk engine's original DONE, wire protocol version 1: "DONE <generated> <decode_ms>".
+        The prompt's numbers come from this request's PP line; the line carries no finish field, so "stop".
+        One that does not read leaves the last figures as they were.  One with version 2's fields is not this
+        format: a Nemochonk engine that speaks version 2 unasked (the first build of that format knows no PROTOCOL
+        line, so it never answers) has its DONE read by the parser made for it."""
+        f = line.split()
+        if len(f) >= 6:
+            try:
+                self._parse_done(line)
+            except (IndexError, ValueError):
+                pass
+            return
+        try:
+            last = {"generated": int(f[1]),
+                    "prompt_tokens": self.progress[0] if self.progress else 0,
+                    "prompt_ms": self.progress_ms or 0.0,
+                    "decode_ms": float(f[2]),
+                    "finish": "stop"}
+        except (IndexError, ValueError):
+            return
+        self.last = last
+
+    @staticmethod
+    def _pp_v1(fields):
+        """Protocol 1's prompt line, "PP <tokens> <ms>" (the whole prompt in one, no tok/s field): (tokens, ms),
+        or None when the line is not one."""
+        if len(fields) < 3 or not fields[1].isdigit():
+            return None
+        try:
+            return int(fields[1]), float(fields[2])
+        except ValueError:
+            return None
 
     @contextlib.contextmanager
     def _exclusive_control(self):
@@ -1796,7 +1859,14 @@ class StrataEngine:
                 raise self._engine_died()
             if not line.startswith(("PP ", "INFO")):
                 btrace("ctl<", self._ctl_mode, line.strip()[:60])
-            if line.startswith("T "):
+            if wire_v1(self) and line.startswith("TOK "):   # protocol 1 (the Nemochonk engine's original format):
+                t = int(line[4:])                       # the token line; that wire carries no logprobs
+                on_token(t)
+                if not stopped and (cancel.is_set() or (stop_when is not None and stop_when())):
+                    send_stop()
+                    stopped = True
+                yield False                              # a token is pending (not a heartbeat)
+            elif line.startswith("T "):
                 t = int(line[2:])
                 if want_lp:
                     # the engine writes the token and its LP line in one flush: the next line is that one, or a
@@ -1817,7 +1887,12 @@ class StrataEngine:
                 yield False                              # a token is pending (not a heartbeat)
             elif line.startswith("PP "):
                 f = line.split()
-                if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
+                v1 = self._pp_v1(f) if wire_v1(self) else None
+                if v1:
+                    self.progress = (v1[0], v1[0])
+                    self.progress_ms = v1[1]
+                    self.prefill_tok_s_mean = v1[0] * 1000.0 / v1[1] if v1[1] > 0 else None
+                elif len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                     self.progress = (int(f[1]), int(f[2]))
                     self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
                     self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
@@ -1833,7 +1908,10 @@ class StrataEngine:
                 except (IndexError, ValueError):
                     pass
             elif line.startswith("DONE"):
-                self._parse_done(line)
+                if wire_v1(self):
+                    self._parse_done_v1(line)
+                else:
+                    self._parse_done(line)
                 self._last_done = line
             elif line.startswith("BADM "):
                 f = line.split()
@@ -1888,7 +1966,10 @@ class StrataEngine:
                 return None
             end = time.monotonic() + wait_s                  # any line is progress
             if line.startswith("DONE"):
-                self._parse_done(line)
+                if wire_v1(self):
+                    self._parse_done_v1(line)
+                else:
+                    self._parse_done(line)
             if line.startswith(until) or line.startswith("ERR"):
                 return line
         return None
@@ -3022,7 +3103,12 @@ class StrataEngine:
                 beat = heard
                 if stall_state:
                     stall_state.clear()
-                if line.startswith("T "):
+                if wire_v1(self) and line.startswith("TOK "):   # protocol 1 (the Nemochonk engine's original
+                    allow = silence                         # format): the token line; that wire carries no logprobs
+                    if cancel.is_set():
+                        return
+                    yield int(line[4:])
+                elif line.startswith("T "):
                     allow = silence
                     if cancel.is_set():
                         return
@@ -3040,7 +3126,16 @@ class StrataEngine:
                     yield t
                 elif line.startswith("PP "):
                     f = line.split()
-                    if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
+                    v1 = self._pp_v1(f) if wire_v1(self) else None
+                    if v1:
+                        self.progress = (v1[0], v1[0])
+                        self.progress_ms = v1[1]
+                        self.prefill_tok_s_mean = v1[0] * 1000.0 / v1[1] if v1[1] > 0 else None
+                        rate, chunk = self.prefill_tok_s_mean or 0.0, v1[0] - read_to
+                        read_to = v1[0]
+                        if silence > 0 and rate > 0 and chunk > 0:   # #481: the next chunk, as long as this one
+                            allow = max(silence, PP_SLACK * chunk / rate)
+                    elif len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                         self.progress = (int(f[1]), int(f[2]))             # prompt progress, one per chunk: also a heartbeat (the
                         self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
                         self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
@@ -3059,7 +3154,10 @@ class StrataEngine:
                 elif line.startswith("STAT "):             # Ling-3.2-Air: the lookahead hit rate, bytes per token, tok/s of the request (ling32_kind.parse_stat)
                     self.stat = ling32_kind.parse_stat(line)
                 elif line.startswith("DONE"):
-                    self._parse_done(line)
+                    if wire_v1(self):
+                        self._parse_done_v1(line)
+                    else:
+                        self._parse_done(line)
                     done = True
                     if self.last.get("finish") == "nonfinite":   # #879
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
@@ -3105,7 +3203,10 @@ class StrataEngine:
                     if line.startswith("STAT "):
                         self.stat = ling32_kind.parse_stat(line)
                     if line.startswith("DONE"):
-                        self._parse_done(line)
+                        if wire_v1(self):
+                            self._parse_done_v1(line)
+                        else:
+                            self._parse_done(line)
                         break
                     if not self.can_stop:
                         heard = time.monotonic()
