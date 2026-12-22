@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Text chat for the packed INT4 target and DFlash-2 assistant."""
 import argparse
+from html import unescape
 import json
 import re
 import subprocess
@@ -34,35 +35,93 @@ class ChatFormat:
         env.globals["raise_exception"] = fail
         self.template = env.from_string(source)
 
-    def encode(self, messages, effort, date=None):
+    def encode(self, messages, effort, date=None, tools=None):
         if effort not in EFFORTS:
             fail("unsupported reasoning_effort")
         if not isinstance(messages, list) or not messages:
             fail("expected nonempty messages")
+        normalized = []
         for message in messages:
-            if (not isinstance(message, dict) or message.get("role") not in
-                    ("system", "developer", "user", "assistant") or
-                    not isinstance(message.get("content"), str)):
-                fail("expected text messages")
+            if not isinstance(message, dict) or message.get("role") not in (
+                "system", "developer", "user", "assistant", "tool"
+            ):
+                fail("unsupported message role")
+            item = dict(message)
+            content = item.get("content")
+            if not isinstance(content, str) and not (
+                item["role"] == "assistant" and content is None and item.get("tool_calls")
+            ):
+                fail("expected text message content")
+            if item.get("tool_calls"):
+                calls = []
+                for call in item["tool_calls"]:
+                    try:
+                        function = dict(call["function"])
+                        arguments = function["arguments"]
+                    except (TypeError, KeyError, ValueError):
+                        fail("invalid assistant tool call")
+                    if isinstance(arguments, str):
+                        arguments = json.loads(arguments)
+                    if not isinstance(arguments, dict):
+                        fail("tool arguments must be an object")
+                    calls.append(dict(call, function=dict(function, arguments=arguments)))
+                item["tool_calls"] = calls
+            normalized.append(item)
         text = self.template.render(
-            messages=[dict(role=m["role"], content=m["content"]) for m in messages],
+            messages=normalized, tools=tools,
             reasoning_effort=effort, add_generation_prompt=True, bos_token=self.bos,
             current_date=date or datetime.now(timezone.utc).date().isoformat())
         return self.tok.encode(text, add_special_tokens=False).ids
 
-    def decode(self, ids):
+    def decode(self, ids, tools=None):
         text = self.tok.decode(ids, skip_special_tokens=False)
         out = {"role": "assistant", "content": ""}
+        schemas = {tool["function"]["name"]: tool["function"].get("parameters", {})
+                   for tool in tools or ()}
         for part in text.split("<|start|>"):
             header, sep, value = part.partition("<|message|>")
-            if not sep:
+            if not sep or not header.startswith("assistant"):
                 continue
             body = re.split(r"<\|(?:eot|eom|end_of_text)\|>", value, maxsplit=1)[0].strip()
             recipient = header.removeprefix("assistant").strip()
-            if recipient == "to=self":
+            if recipient in ("to=self", "to=analysis"):
                 out["reasoning_content"] = body
-            elif recipient in ("to=user", ""):
-                out["content"] = body
+            elif recipient in ("to=user", "to=commentary", ""):
+                out["content"] += ("\n" if out["content"] and body else "") + body
+            elif recipient.startswith("to=") and recipient[3:] in schemas:
+                name = recipient[3:]
+                call = re.fullmatch(
+                    r'<atem:function_calls>\s*<atem:invoke name="([^"]+)">\s*(.*?)\s*'
+                    r'</atem:invoke>\s*</atem:function_calls>', body, re.S,
+                )
+                if not call or unescape(call[1]) != name:
+                    continue
+                parameter = re.compile(r'\s*<atem:parameter name="([^"]+)">(.*?)</atem:parameter>', re.S)
+                cursor = 0
+                arguments = {}
+                fields = schemas[name].get("properties", {})
+                valid = True
+                while cursor < len(call[2]):
+                    match = parameter.match(call[2], cursor)
+                    if not match:
+                        valid = False
+                        break
+                    key = unescape(match[1])
+                    value = match[2]
+                    kind = fields.get(key, {}).get("type")
+                    if kind and kind != "string":
+                        try:
+                            value = json.loads(value)
+                        except ValueError:
+                            valid = False
+                            break
+                    arguments[key] = value
+                    cursor = match.end()
+                if valid:
+                    out.setdefault("tool_calls", []).append(dict(
+                        id="call_" + uuid.uuid4().hex, type="function",
+                        function=dict(name=name, arguments=json.dumps(arguments, ensure_ascii=False)),
+                    ))
         return out
 
 
@@ -106,13 +165,27 @@ class Runner:
         if request.get("model", MODEL) != MODEL:
             fail("unknown model")
         if (request.get("temperature", 0) != 0 or request.get("top_p", 1) != 1 or
-                request.get("stream") or request.get("n", 1) != 1 or request.get("tools")
+                request.get("stream") or request.get("n", 1) != 1
                 or request.get("stop") or request.get("response_format")):
             fail("only greedy, non-streaming, single text completions are supported")
+        tools = request.get("tools") or []
+        choice = request.get("tool_choice", "auto")
+        if choice not in ("auto", "none", None):
+            fail("only auto and none tool_choice are supported")
+        if not isinstance(tools, list):
+            fail("tools must be an array")
+        for tool in tools:
+            if (not isinstance(tool, dict) or tool.get("type") != "function"
+                    or not isinstance(tool.get("function"), dict)
+                    or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(tool["function"].get("name", "")))
+                    or not isinstance(tool["function"].get("parameters", {}), dict)):
+                fail("invalid function tool schema")
+        if choice == "none":
+            tools = []
         limit = request.get("max_completion_tokens", request.get("max_tokens", self.args.max_tokens))
         if type(limit) is not int or not 1 <= limit <= 16384:
             fail("max_tokens must be an integer in [1,16384]")
-        ids = self.format.encode(request.get("messages"), request.get("reasoning_effort", self.args.reasoning_effort))
+        ids = self.format.encode(request.get("messages"), request.get("reasoning_effort", self.args.reasoning_effort), tools=tools)
         if len(ids) + limit + 16 > self.args.capacity:
             fail("prompt and output exceed capacity minus 16 reserved tokens")
         self.proc.stdin.write(json.dumps(dict(ids=ids, max_tokens=limit)) + "\n")
@@ -120,8 +193,10 @@ class Runner:
         if "error" in row:
             fail(row["error"])
         output = row.pop("ids")
-        message = self.format.decode(output)
+        message = self.format.decode(output, tools)
         finish = "stop" if output[-1] in (200001, 200008) else "length"
+        if message.get("tool_calls"):
+            finish = "tool_calls"
         return dict(id="chatcmpl-" + uuid.uuid4().hex, object="chat.completion",
                     created=int(time.time()), model=MODEL,
                     choices=[dict(index=0, message=message, finish_reason=finish)],
