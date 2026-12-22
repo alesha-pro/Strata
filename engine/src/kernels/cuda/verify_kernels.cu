@@ -8,6 +8,7 @@
 #include "strata/kernels/gdn_pairing.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/core/nv_defaults.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/emulate.hpp"
@@ -248,13 +249,14 @@ static bool gdn_ab_wide_on() {   // CUDA sm_86, q4_lite, STRATA_GDN_AB_WIDE != 0
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
     return sm86.get(dev, [](int d) {
-        int ma = 0, mi = 0;
+        int ma = 0, mi = 0, sms = 0;
         if (cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
-            cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, d) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
-        return ma == 8 && mi == 6;
+        return (ma == 8 && mi == 6) || (!strata::emulated_cc() && strata::core::is_rtx4090_card(ma, mi, sms));
     });
 }
 #endif
@@ -1571,13 +1573,14 @@ static bool gdn_split_win_on() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
     return sm86.get(dev, [](int d) {
-        int ma = 0, mi = 0;
+        int ma = 0, mi = 0, sms = 0;
         if (cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
-            cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, d) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
-        return ma == 8 && mi == 6;
+        return (ma == 8 && mi == 6) || (!strata::emulated_cc() && strata::core::is_rtx4090_card(ma, mi, sms));
     });
 }
 #endif
@@ -1643,7 +1646,8 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                     cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
                     cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
                     ((strata::sm120_series() && fa.binaryVersion >= 90 && strata::is_sm120(maj, mnr)) ||
-                     (maj == 8 && mnr == 6 && sm >= 68))) {
+                     (maj == 8 && mnr == 6 && sm >= 68) ||
+                     (!strata::emulated_cc() && strata::core::is_rtx4090_card(maj, mnr, sm)))) {
                     return 2;
                 }
                 (void) cudaGetLastError();
@@ -2967,11 +2971,12 @@ static bool dev_is_sm86() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
     if (ok[dev] == 0) {
-        int ma = 0, mi = 0;
+        int ma = 0, mi = 0, sms = 0;
         const bool good = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                          cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+                          cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                          cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess;
         if (!good) (void) cudaGetLastError();
-        ok[dev] = good && ma == 8 && mi == 6 ? 1 : -1;
+        ok[dev] = good && ((ma == 8 && mi == 6) || (!strata::emulated_cc() && strata::core::is_rtx4090_card(ma, mi, sms))) ? 1 : -1;
     }
     return ok[dev] > 0;
 }

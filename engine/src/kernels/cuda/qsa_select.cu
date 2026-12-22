@@ -2,6 +2,7 @@
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/core/nv_defaults.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/kernels/window_limits.hpp"
@@ -1691,13 +1692,14 @@ bool scores_wide_on() {   // dec2: CUDA sm_86 (STRATA_QSA_SCORES_WIDE=0: off)
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
     return sm86.get(dev, [](int d) {
-        int ma = 0, mi = 0;
+        int ma = 0, mi = 0, sms = 0;
         if (cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
-            cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, d) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
-        return ma == 8 && mi == 6;
+        return (ma == 8 && mi == 6) || (!strata::emulated_cc() && strata::core::is_rtx4090_card(ma, mi, sms));
     });
 }
 #endif

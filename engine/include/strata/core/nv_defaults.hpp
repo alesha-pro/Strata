@@ -36,18 +36,32 @@ constexpr uint64_t kAdaptFetchLowVramBytes = 13ull << 30;
 /// (cudaDeviceProp::totalGlobalMem; 0 = unknown, which is no).  Not about the environment: the off switches are in nv_default_env.
 bool adapt_fetch_default_card(int major, int minor, uint64_t vram_bytes);
 
+/// Whether a CUDA card is the measured 128-SM RTX 4090 class (sm_89, 128 SMs).
+/// Smaller Ada cards (4060/4070/4080/4090D/laptop) and larger workstation parts (RTX 6000 Ada, 142 SMs) return false.
+constexpr bool is_rtx4090_card(int major, int minor, int sm_count) {
+    return major == 8 && minor == 9 && sm_count == 128;
+}
+
+/// Whether a CUDA card is in the Ampere sm_86 or measured 128-SM RTX 4090 (sm_89, 128 SMs) class
+/// for bit-exact Qwen4 (q4_lite) grouped batching, prefill KV lending, and wide-window kernels.
+constexpr bool q4_sm86_or_rtx4090(int major, int minor, int sm_count) {
+    return (major == 8 && minor == 6) || is_rtx4090_card(major, minor, sm_count);
+}
+
 /// The environment settings that are the defaults of a card with compute capability major.minor (raw, as the driver reports it);
 /// empty for every other card and when its off switch is 0.
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor);
 /// The same with the answer of STRATA_DEFAULTS=026 given (the sm_121 table is empty then), so a test can check both without the environment.
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026);
-/// The same for a main card with `main_vram_bytes` of memory: a card of compute capability 12.x with at most kAdaptFetchMaxVramBytes also gets
+/// The same for a main card with `main_vram_bytes` of memory and optional `sm_count` (0 = unknown; 128 unlocks the measured
+/// RTX 4090 Q4_OPT batch/unroll defaults): a card of compute capability 12.x with at most kAdaptFetchMaxVramBytes also gets
 /// STRATA_ADAPT_FETCH=2 (adapt_fetch_default_card).  main_vram_bytes = 0 (the two overloads above) leaves it out.
-std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes);
+std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes, int sm_count = 0);
 
 /// Sets `nv_default_env(major, minor)` in this process's environment where the user has not set the variable, prints one line to
 /// stderr when it set anything, and returns the names it set.  main_vram_bytes: the engine's main card's memory (see nv_default_env); 0 = not given.
-std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes = 0);
+/// sm_count: common multiprocessor count across visible CUDA devices (0 = unknown or mixed).
+std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes = 0, int sm_count = 0);
 /// Whether apply_nv_defaults put STRATA_ADAPT_FETCH in the environment (it was the default, not the user's setting); the engine's lines about the switch say so.
 /// (Inline, so a build that does not link nv_defaults.cpp - Metal, SYCL - still compiles the engine's lines: it reads false there.)
 inline bool& adapt_fetch_default_flag() { static bool v = false; return v; }

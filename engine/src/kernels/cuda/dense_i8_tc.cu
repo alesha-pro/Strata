@@ -12,6 +12,9 @@
 //     64-row x 64-token INT8 Tensor Core tiles reading quantized GGUF weight blocks directly (no global FP16 weight
 //     dequantization round-trip).
 #include "strata/kernels/dense_i8_tc.hpp"
+#include "strata/core/emulate.hpp"
+#include "strata/core/nv_defaults.hpp"
+#include "strata/core/per_device_flag.hpp"
 #include "strata/core/q4_opt.hpp"
 
 #include <cuda_fp16.h>
@@ -1826,6 +1829,27 @@ int current_cc() {
 #endif
 }
 
+bool current_is_rtx4090() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    if (strata::emulated_cc()) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { (void) cudaGetLastError(); return false; }
+    static strata::core::PerDeviceFlag<> rtx4090;
+    return rtx4090.get(dev, [](int d) {
+        int mj = 0, mn = 0, sms = 0;
+        if (cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return strata::core::is_rtx4090_card(mj, mn, sms);
+    });
+#endif
+}
+
 }  // namespace
 
 bool dense_i8_tc_supported() {
@@ -2068,7 +2092,8 @@ static int i8tc_ring_stages(int ggml_type, const void* w, const void* xq, int n_
     int st = g_force_ring >= 0 ? g_force_ring : env;
     if (st == 1) st = ggml_type == kTypeQ8_0 ? 3 : 2;   // 1: each format's faster stage count (RTX 3090, T16)
     if (st == 0 || T <= 8 || T > 16 || (ggml_type != kTypeQ8_0 && ggml_type != kTypeQ5_K) || (n_in % 256) != 0 ||
-        (((uintptr_t) w | (uintptr_t) xq) & 15u) != 0 || !strata::core::q4_opt_enabled() || current_cc() != 86)
+        (((uintptr_t) w | (uintptr_t) xq) & 15u) != 0 || !strata::core::q4_opt_enabled() ||
+        (current_cc() != 86 && !current_is_rtx4090()))
         return 0;
     return ggml_type == kTypeQ8_0 && st > 3 ? 3 : st;
 }
@@ -2308,7 +2333,7 @@ static int i8tc_ringw_pick(int ggml_type, const void* w, const void* xq, int n_i
     static const int env = [] { const char* v = std::getenv("STRATA_I8TC_RINGW"); return v ? std::atoi(v) : -1; }();
     int pick = g_force_ringw >= 0 ? g_force_ringw : env >= 0 ? env : n_out <= 1536 ? 13 : n_out >= 6144 ? 42 : 22;
     if (pick == 0 || (n_in % 256) != 0 || (((uintptr_t) w | (uintptr_t) xq) & 15u) != 0 || !strata::core::q4_opt_enabled() ||
-        current_cc() != 86)
+        (current_cc() != 86 && !current_is_rtx4090()))
         return 0;
     return pick;
 }
@@ -2365,7 +2390,7 @@ void dense_i8_tc_set_decode_ringw(int) {}
 static bool i8tc_pf_on(int ggml_type) {
     if (g_force_pf >= 0) return g_force_pf == 1;
     static const bool off = [] { const char* v = std::getenv("STRATA_I8TC_PF"); return v != nullptr && v[0] == '0'; }();
-    return !off && strata::core::q4_opt_enabled() && current_cc() == 86 &&   // per call: a split may mix cards
+    return !off && strata::core::q4_opt_enabled() && (current_cc() == 86 || current_is_rtx4090()) &&   // per call: a split may mix cards
            (ggml_type == kTypeQ8_0 || ggml_type == kTypeQ5_K);
 }
 

@@ -43685,6 +43685,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MMVQ_IL_891",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 4605,
+     "backend": "cuda-hip",
+     "fn": "il_env_on"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MMVQ_IL_TABLE.md:19"
+   ],
+   "status": "default",
+   "owner": "kernels/cuda",
+   "note": "the 891 interleaved MMVQ tables for the measured 128-SM RTX 4090 (sm_89, 128 SMs); 0 keeps kIlRows_89 (engine/src/kernels/cuda/native_mmvq.cu:4605)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MMVQ_IL_PF",
    "backends": [
     "cuda-hip"
@@ -75469,5 +75499,6 @@
     "terminal/setup.py": "ap.add_argument(\"--ple\""
    }
   }
- ]
+ ],
+ "count": 1898
 }

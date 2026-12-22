@@ -5,6 +5,8 @@
 #define STRATA_VERIFY_HGL 1
 #endif
 #include "strata/core/batch_rows.hpp"
+#include "strata/core/emulate.hpp"
+#include "strata/core/nv_defaults.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -462,13 +464,14 @@ bool batch_gdn_groups_on() { static const bool v = env_nonzero("STRATA_BATCH_GDN
 static bool batch_dev_sm86(int dev) {
     static strata::core::PerDeviceFlag<> sm86;   // per card: a split can put a stage on another architecture
     return sm86.get(dev, [](int d) {
-        int major = 0, minor = 0;
+        int major = 0, minor = 0, sms = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, d) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
-        return major == 8 && minor == 6;
+        return (major == 8 && minor == 6) || (!strata::emulated_cc() && strata::core::is_rtx4090_card(major, minor, sms));
     });
 }
 static int batch_gdn_groups_max(int dev) {
