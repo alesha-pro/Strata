@@ -1366,6 +1366,13 @@ Options that change answers stay separate: `STRATA_SELECT_SIMT=1|2`, `STRATA_PA_
 (Q2_0 pack, 7.5 card only), `STRATA_PF_FUSED_Q2N=1` (the native Q2_0 pack's prompt experts on sm_80+, below) and
 `STRATA_BF16_TC=1` with `STRATA_XN_F16`.
 
+### The Q8_0 hyper-connection read with one large block an SM (`STRATA_HC_Q8_BIGBLK=1`, opt-in, sm_86 with 64 SMs or more)
+
+For a Qwen4 (`q4_lite`) pack whose hyper-connection rows are Q8_0, `STRATA_HC_Q8_BIGBLK=1` runs each decode read of up to 8 tokens
+as 64 large blocks, one an SM, in place of the default's 72 (136 at one or two tokens) and 256 smaller ones. The outputs are the same bytes
+(`hc_q8_bigblk_parity`). It applies to windows whose reads also write the q8_1 image (`STRATA_QFUSE=1`). It was measured on one card,
+an RTX 3080 20 GB (68 SMs). Other cards and `STRATA_HC_Q8_TC=0` or `2` keep their usual read. Unset it or set it to `0` to go back.
+
 ### The native Q2_0 pack's prompt experts on the fused int8 kernels (`STRATA_PF_FUSED_Q2N=1`, opt-in, sm_80+)
 
 A PC whose CPU lacks the AVX-512 set that setup looks for gets the native Q2_0 pack. On a CUDA card of sm_80 or newer its
