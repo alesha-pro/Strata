@@ -1,6 +1,6 @@
 #pragma once
 #include <stdexcept>
-#include "glimmer/kernels/attn_prep.cuh"
+#include "glimmer/kernels/attn_int8.cuh"
 
 namespace glimmer::target {
 constexpr int hidden=6656;
@@ -24,7 +24,7 @@ struct Workspace {
     State *state;
     B *decoded_k=nullptr,*decoded_v=nullptr; // one-layer global KV staging
     int *cursor=nullptr; // committed position + local 128-row slice in wide prefill
-    void *keys[52],*values[52]; // per-layer Cache storage
+    void *keys[52],*values[52]; // per-layer Cache storage, or that of Attention in keys
     B *res,*branch; // [16,H]
     B *x; // [16,max(H,ffn)]
     B *q,*gate,*k,*v; // q,gate [16,heads*128], k,v [16,kv()*128]
@@ -32,6 +32,11 @@ struct Workspace {
     B *taps; // [5,16,H], committed prefix of accepted rows valid until next shadow
     Quant z; // max width as for x, 16 FP32 maxima and FP16 scales
     Partial *partial; // 16*heads*max(splits(local),splits(global))
+    bool wide_kv=false; // global keys and values use KV32x8
+    bool fine=false; // faster M=1 attention whose sums differ from wider batches
+    int cells=0; // records in partial if smaller than that, see attn_waves.cuh
+    int split8=0; // positions per split of global 8-bit attention, 0 for the BF16 kernels
+    bool packed=false; // with split8, 4-bit global keys and values
 };
 enum class Op { qkvg,o,gate_up,down,head };
 // Adapter enqueues only. Input x,z are compact [rows,width]. Write BF16 Q,K,V,
@@ -45,6 +50,8 @@ struct Linear {
     // True when the adapter consumed the partial FP32 row and performed
     // both the TP sum and the normalization directly into res and x.
     virtual bool sum_norm(Op,int,Workspace&,const B*,const B*,Quant,bool,cudaStream_t){return false;}
+    // The same for the last step of attention8, which writes x.
+    virtual bool gather(int,Workspace&,const Means&,cudaStream_t){return false;}
     virtual void maximum(Op,int rows,float*,cudaStream_t)=0;
 };
 class Engine {
@@ -54,7 +61,9 @@ class Engine {
 public:
     Engine(Config,Workspace,Linear&); // initialize outside capture
     // Caller supplies normalized embeddings in res. One shadow at a time.
-    void shadow(int rows,cudaStream_t);
+    // Without output, 8-bit attention stops at the last keys and values:
+    // taps are complete, but res and x are not, and there is no head.
+    void shadow(int rows,cudaStream_t,bool output=true);
     // k = accepted guesses, plus one implicit anchor. Device k for graph replay.
     void commit(const int *k,cudaStream_t);
     void commit(int k,cudaStream_t);

@@ -1,4 +1,5 @@
 #include "norm_internal.cuh"
+#include "float_norm.cuh"
 #include <cstdlib>
 namespace glimmer::target {
 constexpr int H=6656;
@@ -151,10 +152,26 @@ __global__ void activate(int width,const B *gate,const B *up,B *out,Quant z) {
     }
     emit(x,width,out,z,External);
 }
+// Elementwise form when no row maximum is needed.
+template<bool Single> __global__ void silu_product(int count,const B* gate,const B* up,B* out){
+    int i=4*(blockIdx.x*128+threadIdx.x);
+    if(i>=count)return;
+    uint2 g=*reinterpret_cast<const uint2*>(gate+i),u=*reinterpret_cast<const uint2*>(up+i),z;
+    #pragma unroll
+    for(int j=0;j<4;j++){
+        float a=float(reinterpret_cast<const B*>(&g)[j]),b=float(reinterpret_cast<const B*>(&u)[j]);
+        if constexpr(Single)a=a*(1.f/(1.f+expf(-a)));
+        else a=float(B(a/(1.f+expf(-a))));
+        reinterpret_cast<B*>(&z)[j]=B(a*b);
+    }
+    *reinterpret_cast<uint2*>(out+i)=z;
+}
 void norm(int m,B *res,const B *branch,const B *post,const B *pre,B *out,
           Quant z,bool final,cudaStream_t s) {
     static const bool ordered=std::getenv("GLIMMER_STRICT_FP32")!=nullptr;
     if(ordered)residual_norm<true><<<m,512,0,s>>>(res,branch,post,pre,out,z,final);
+    else if(out&&!z.a&&!z.amax&&pre&&(!branch||post))
+        float_norm<<<m,832,0,s>>>(res,branch,post,pre,out,final,Keep{});
     else if(m<=16&&branch&&post&&pre&&z.a&&!z.phase)
         residual_norm<false,true><<<m,512,0,s>>>(res,branch,post,pre,out,z,final);
     else residual_norm<false><<<m,512,0,s>>>(res,branch,post,pre,out,z,final);
@@ -174,7 +191,10 @@ void swiglu(int m,int w,const B *g,const B *u,B *out,Quant z,cudaStream_t s,bool
     // Keep the original two-round result for the legacy CPU fixtures.
     static const char *setting=std::getenv("GLIMMER_SINGLE_SILU");
     static const bool single=!setting||std::atoi(setting)!=0;
-    if(single&&!legacy)activate<39,true,true><<<m,512,0,s>>>(w,g,u,out,z);
+    if(!z.a&&!z.amax){
+        if(single&&!legacy)silu_product<true><<<(m*w+511)/512,128,0,s>>>(m*w,g,u,out);
+        else silu_product<false><<<(m*w+511)/512,128,0,s>>>(m*w,g,u,out);
+    }else if(single&&!legacy)activate<39,true,true><<<m,512,0,s>>>(w,g,u,out,z);
     else activate<39,true><<<m,512,0,s>>>(w,g,u,out,z);
 }
 }

@@ -2,6 +2,7 @@
 #include <math_constants.h>
 #include <cstdlib>
 #include "norm_internal.cuh"
+#include "attn_waves.cuh"
 #include <stdexcept>
 namespace glimmer::target {
 // One CTA per (KV head, split). Each warp owns one Q head across all
@@ -195,10 +196,10 @@ __global__ void ordered_attention(Cache c,int chunk,const B* query,Partial* p){
 }
 // Parallel prefix of maxima, followed by the original ordered FP32
 // recurrence. All 128 columns share one pair of factors per split.
-__global__ void combine(int n,const Partial* p,const B* gate,B* out){
+__global__ void combine(int n,const Partial* p,const B* gate,B* out,int stride){
     __shared__ float prev[4],a[1024],w[1024],den[1024];
     int d=threadIdx.x,idx=blockIdx.x*128+d;
-    p+=blockIdx.x*n;
+    p+=size_t(blockIdx.x)*stride;
     float last=-CUDART_INF_F;
     for(int k=0;k<n;k+=128){
         int i=k+d;
@@ -295,15 +296,17 @@ __global__ void post(B* out,Quant z){
     for(int i=0;i<N;i++)v[i]=out[(blockIdx.x*N+i)*512+threadIdx.x];
     emit(v,N*512,nullptr,z);
 }
+template<int G,bool S> auto pick(const Cache& c){
+    return !c.global?flash<false,G,S,false,false>:c.wide?flash<true,G,S,false,true>:flash<true,G,S,false,false>;
+}
 template<int G,bool S>
 void launch(Cache c,int m,int chunk,const B *q,Partial *p,cudaStream_t stream){
     dim3 grid(splits(c,chunk),c.heads/G,(m+15)/16);
-    if(c.global)flash<true,G,S><<<grid,S?32:G*32,0,stream>>>(c,m,chunk,q,p);
-    else flash<false,G,S><<<grid,S?32:G*32,0,stream>>>(c,m,chunk,q,p);
+    pick<G,S>(c)<<<grid,S?32:G*32,0,stream>>>(c,m,chunk,q,p,nullptr,nullptr);
 }
 constexpr int smem=(16*16+16)*128*2;
 void init_attention() {
-    for(auto f:{parallel_slab<true>,parallel_slab<false>}){
+    for(auto f:{parallel_slab<true,true>,parallel_slab<true,false>,parallel_slab<false,false>}){
         auto e=cudaFuncSetAttribute(f,cudaFuncAttributeMaxDynamicSharedMemorySize,sizeof(SlabTile));
         if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));
     }
@@ -319,7 +322,26 @@ void run(Cache c,int m,int chunk,const B *q,Partial *p,cudaStream_t stream) {
 }
 void attention(Cache c,int m,int chunk,const B *q,const B *gate,B *out,
                Partial *p,Quant z,cudaStream_t stream) {
-    if(m<1 || m>128 || (chunk!=128 && chunk!=256 && chunk!=512 && chunk!=1024)
+    // One query row has no parallelism besides its splits. Spread them over
+    // the SMs, within the limit of the coefficient table in combine(). Packed
+    // weights keep the common splits, so cached and new prompts agree exactly.
+    if(c.fine&&m==1&&chunk>16)
+        for(int k=16;k<=chunk;k*=2)if(splits(c,k)<=1024){chunk=k;break;}
+    if(c.cells&&m>1&&m<=128&&out&&splits(c,chunk)>c.cells/(m*c.heads)){
+        auto turns=waves(c,m,chunk);
+        fold_waves(c,m,chunk,turns,p,stream,[&](Cache v,int count,Partial* dst){
+            dim3 grid(count,c.heads/4,(m+15)/16);
+            pick<4,false>(c)<<<grid,128,0,stream>>>(v,m,chunk,q,dst,nullptr,nullptr);
+        });
+        combine<<<m*c.heads,128,0,stream>>>(turns.merged,p,gate,out,turns.stride);
+        if(z.a||z.amax){
+            if(c.heads==32)post<8><<<m,512,0,stream>>>(out,z);
+            else if(c.heads==16)post<4><<<m,512,0,stream>>>(out,z);
+            else post<2><<<m,512,0,stream>>>(out,z);
+        }
+        return;
+    }
+    if(m<1 || m>128 || (chunk!=16 && chunk!=32 && chunk!=64 && chunk!=128 && chunk!=256 && chunk!=512 && chunk!=1024)
        || (c.heads!=8 && c.heads!=16 && c.heads!=32))
         throw std::invalid_argument("attention geometry");
     static const bool grouped=std::getenv("GLIMMER_LEGACY_ATTENTION")!=nullptr;
@@ -329,13 +351,14 @@ void attention(Cache c,int m,int chunk,const B *q,const B *gate,B *out,
     static const int override_gqa=getenv("GLIMMER_GQA")?atoi(getenv("GLIMMER_GQA")):0;
     const int pack=override_gqa?override_gqa:(c.global?4:2);
     static const bool ordered=std::getenv("GLIMMER_STRICT_FP32")!=nullptr;
+    if(c.wide&&(ordered||grouped||plain))throw std::invalid_argument("diagnostic attention reads 4-bit KV");
     // One resident 87 KiB CTA per SM. Once there are more than 82
     // populated tiles, GQA sharing wins back throughput.
     static const int slab=getenv("GLIMMER_SLAB")?atoi(getenv("GLIMMER_SLAB")):-1;
     const bool few=splits(c,chunk)*c.heads<=82;
     if((slab>=0?slab:few)&&!ordered&&!override_gqa&&!grouped&&!plain&&m==16&&chunk==256){
         dim3 grid(splits(c,chunk),c.heads);
-        (c.global?parallel_slab<true>:parallel_slab<false>)
+        (!c.global?parallel_slab<false,false>:c.wide?parallel_slab<true,true>:parallel_slab<true,false>)
             <<<grid,512,sizeof(SlabTile),stream>>>(c,q,p);
     }else if(ordered){
         dim3 grid(splits(c,chunk),c.heads,m);
@@ -343,7 +366,10 @@ void attention(Cache c,int m,int chunk,const B *q,const B *gate,B *out,
         else ordered_attention<false><<<grid,128,0,stream>>>(c,chunk,q,p);
     }else if(m>16||(!grouped&&!plain)){
         if(m==1){
-            if(c.heads==8)launch<8,true>(c,m,chunk,q,p,stream);
+            // A CTA is one warp here. Share the KV load among all heads of a
+            // group only once the splits alone fill the SMs.
+            if(c.fine&&splits(c,chunk)<=256)launch<4,true>(c,m,chunk,q,p,stream);
+            else if(c.heads==8)launch<8,true>(c,m,chunk,q,p,stream);
             else launch<16,true>(c,m,chunk,q,p,stream);
         }else if(pack==16&&c.heads>=16)launch<16,false>(c,m,chunk,q,p,stream);
         else if(pack==2)launch<2,false>(c,m,chunk,q,p,stream);
@@ -361,7 +387,7 @@ void attention(Cache c,int m,int chunk,const B *q,const B *gate,B *out,
         else if(c.heads==16)fused_gate<16><<<m,512,0,stream>>>(n,p,gate,out,z);
         else fused_gate<8><<<m,256,0,stream>>>(n,p,gate,out,z);
     }else if(out&&n<=1024){
-        combine<<<m*c.heads,128,0,stream>>>(n,p,gate,out);
+        combine<<<m*c.heads,128,0,stream>>>(n,p,gate,out,n);
         if(z.a||z.amax){
             if(c.heads==32)post<8><<<m,512,0,stream>>>(out,z);
             else if(c.heads==16)post<4><<<m,512,0,stream>>>(out,z);

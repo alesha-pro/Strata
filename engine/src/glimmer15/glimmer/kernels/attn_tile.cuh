@@ -1,5 +1,5 @@
 #pragma once
-#include "attn_prep.cuh"
+#include "kv_quant.cuh"
 #include <math_constants.h>
 namespace glimmer::target {
 // M16 flash attention. G heads share a dequantized K/V slab. A warp
@@ -15,19 +15,6 @@ __device__ __forceinline__ void mm(float* o,Word a,Word b,Word c,Word d,Word x,W
         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
         :"+f"(o[0]),"+f"(o[1]),"+f"(o[2]),"+f"(o[3])
         :"r"(a),"r"(b),"r"(c),"r"(d),"r"(x),"r"(y));
-}
-// One load for eight consecutive nibbles, retaining FP32 offset + scale
-// arithmetic before the BF16 conversion (fractional asymmetric offsets).
-__device__ __forceinline__ uint4 dequant(const KV32& a,int part){
-    Word v=reinterpret_cast<const Word*>(a.bits)[part];
-    float off=float(a.offset),scale=float(a.scale);
-    uint4 out;
-    #pragma unroll
-    for(int i=0;i<4;i++){
-        float x=float((v>>(8*i))&15),y=float((v>>(8*i+4))&15);
-        reinterpret_cast<Word*>(&out)[i]=pair((x+off)*scale,(y+off)*scale);
-    }
-    return out;
 }
 // Stage the next local tile while consuming the previous one. Even
 // the tail uses full 16-byte shared writes, with invalid records zeroed.
@@ -45,7 +32,7 @@ __device__ __forceinline__ void stage_local(Cache c,int h,int token,int end,B (*
     }
     asm volatile("cp.async.commit_group;":::"memory");
 }
-template<bool Global,int G,bool Serial,bool Draft=false>
+template<bool Global,int G,bool Serial,bool Draft=false,bool Wide=false>
 __global__ __launch_bounds__(Serial?32:G*32) void flash(Cache c,int rows,int chunk,const B* q,Partial* p,
         const B* nk=nullptr,const B* nv=nullptr){
     constexpr bool pipe=!Global&&!Serial&&!Draft&&G<16;
@@ -55,12 +42,13 @@ __global__ __launch_bounds__(Serial?32:G*32) void flash(Cache c,int rows,int chu
     int h=blockIdx.y*G+threadIdx.x/32,pos=*c.pos+blockIdx.z*16;
     rows=min(rows-int(blockIdx.z)*16,16);
     q+=blockIdx.z*16*c.heads*128;
-    p+=size_t(blockIdx.z)*16*c.heads*gridDim.x;
-    int start=(Global?0:(max(0,pos-2047)/chunk)*chunk)+blockIdx.x*chunk;
+    int records=c.stride?c.stride:gridDim.x;
+    p+=size_t(blockIdx.z)*16*c.heads*records;
+    int start=(Global?0:(max(0,pos-2047)/chunk)*chunk)+(c.first+int(blockIdx.x))*chunk;
     int end=min(pos+rows,start+chunk);
     if(end<=start||(c.error&&*c.error)){
         if(lane<(Serial?G:rows)){
-            auto& dst=p[(Serial?h+lane:lane*c.heads+h)*gridDim.x+blockIdx.x];
+            auto& dst=p[(Serial?h+lane:lane*c.heads+h)*records+blockIdx.x];
             dst.mass=0;
         }
         return;
@@ -68,7 +56,7 @@ __global__ __launch_bounds__(Serial?32:G*32) void flash(Cache c,int rows,int chu
     if constexpr(pipe)stage_local<G>(c,h,start,end,keys[0],vals[0]);
     float acc[16][4]={};
     float peak[2]={-CUDART_INF_F,-CUDART_INF_F},mass[2]={};
-    int ar=Serial?rr:(rr<rows?rr*c.heads:0);
+    int ar=Serial?rr%G:(rr<rows?rr*c.heads:0);
     int br=Serial?((rr+8)%G):(rr+8<rows?(rr+8)*c.heads:0);
     Word qa[8][4];
     #pragma unroll
@@ -102,8 +90,8 @@ __global__ __launch_bounds__(Serial?32:G*32) void flash(Cache c,int rows,int chu
                             k=((const uint4*)(at<pos?c.k:nk))[d/8];
                             v=((const uint4*)(at<pos?c.v:nv))[d/8];
                         }else if constexpr(Global){
-                            k=dequant(((KV32*)c.k)[off/32],(col%32)/8);
-                            v=dequant(((KV32*)c.v)[off/32],(col%32)/8);
+                            k=dequant(c.k,off/32,(col%32)/8,Wide);
+                            v=dequant(c.v,off/32,(col%32)/8,Wide);
                         }else{
                             k=((uint4*)c.k)[off/8];v=((uint4*)c.v)[off/8];
                         }
@@ -175,7 +163,7 @@ __global__ __launch_bounds__(Serial?32:G*32) void flash(Cache c,int rows,int chu
     for(int m=0;m<2;++m){
         int row=rr+8*m;
         if(row>=(Serial?G:rows))continue;
-        auto& dst=p[(Serial?h+row:row*c.heads+h)*gridDim.x+blockIdx.x];
+        auto& dst=p[(Serial?h+row:row*c.heads+h)*records+blockIdx.x];
         if(!t){dst.peak=peak[m];dst.mass=mass[m];}
         #pragma unroll
         for(int j=0;j<16;++j){

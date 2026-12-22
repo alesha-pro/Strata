@@ -250,7 +250,15 @@ cudaError_t propose(const Model& m,const Ops& o,State* s,const B* taps,Cache* c,
         if(rc)return rc;
     }else LINEAR(m.fc,w->taps,w->branch,H,5*H);
     rms<<<M,256,0,st>>>(w->branch,m.hidden_norm,w->ctx);
-    if(!plan.joint){
+    if(!plan.joint&&o.context_kv){
+        B* kv[10];
+        const int size=M*K/m.parts;
+        for(int i=0;i<5;i++){kv[2*i]=w->gate+i*size;kv[2*i+1]=w->up+i*size;}
+        auto rc=o.context_kv(o.user,m,w->ctx,kv,st);
+        if(rc)return rc;
+        for(int i=0;i<5;i++)
+            rope<true><<<dim3(8/m.parts,M),64,0,st>>>(s,kv[2*i],m.layers[i].k_norm,8/m.parts,kv[2*i+1],c+i);
+    }else if(!plan.joint){
         for(int i=0;i<5;i++){
             auto& l=m.layers[i];
             LINEAR(l.k,w->ctx,w->k,K/m.parts,H);

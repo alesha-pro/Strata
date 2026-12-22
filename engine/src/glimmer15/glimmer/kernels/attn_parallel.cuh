@@ -10,7 +10,7 @@ struct SlabTile {
     Word weights[16][8][32];
     float mx[16][16],old[16][16],sum[16][16];
 };
-template<bool Global>
+template<bool Global,bool Wide=false>
 __global__ __launch_bounds__(512) void parallel_slab(Cache c,const B* q,Partial* p){
     extern __shared__ __align__(16) char slab_buffer[];
     SlabTile& s=*(SlabTile*)slab_buffer;
@@ -31,8 +31,8 @@ __global__ __launch_bounds__(512) void parallel_slab(Cache c,const B* q,Partial*
         int idx=c.index(min(base+tok,end-1),h/16)*128+d;
         uint4 key;
         if constexpr(Global){
-            key=dequant(((KV32*)c.k)[idx/32],(d%32)/8);
-            v[j]=dequant(((KV32*)c.v)[idx/32],(d%32)/8);
+            key=dequant(c.k,idx/32,(d%32)/8,Wide);
+            v[j]=dequant(c.v,idx/32,(d%32)/8,Wide);
         }else{
             key=((uint4*)c.k)[idx/8];
             v[j]=((uint4*)c.v)[idx/8];

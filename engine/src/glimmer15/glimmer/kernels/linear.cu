@@ -690,7 +690,29 @@ template<int L> cudaError_t finish_head(Plan p,int blocks,cudaStream_t st){
     return cudaSuccess;
 }
 bool valid_k(int k,int phase){return k>=128&&k<=33280&&k%128==0&&(phase==0||phase==128);}
+template<int L> __global__ void from_logits(Plan p,float *x){
+    __shared__ float tile[16*64];
+    for(int i=threadIdx.x;i<p.job.m*64;i+=128){
+        int col=blockIdx.x*64+i%64,off=(i/64)*p.width+col;
+        float value=col<p.width?logit(x[off],p.job.head):0.f;
+        tile[i]=value;
+        if(p.job.out&&col<p.width)p.job.out[off]=value;
+    }
+    head_epilogue<L>(p,tile);
+}
 } // namespace
+
+cudaError_t reduce_logits(const Job& j,float *x,void *scratch,size_t size,cudaStream_t st){
+    if(j.m>16||!j.top||workspace(j)>size)return cudaErrorInvalidValue;
+    Plan p{};p.job=j;p.width=j.w[0].l.n;p.pool=static_cast<Hit*>(scratch);
+    int blocks=(p.width+63)/64;
+    if(j.head==Head::draft16){
+        from_logits<16><<<blocks,128,0,st>>>(p,x);
+        return finish_head<16>(p,blocks,st);
+    }
+    from_logits<1><<<blocks,128,0,st>>>(p,x);
+    return finish_head<1>(p,blocks,st);
+}
 
 cudaError_t swiglu_a8(const Job& j,A8 dst,float *peaks,cudaStream_t s){
     if(j.m!=16||j.count!=2||!j.swiglu||j.split!=1||!j.a.a||!j.a.sums||!j.a.scale||

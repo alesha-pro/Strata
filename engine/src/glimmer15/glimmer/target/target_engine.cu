@@ -1,5 +1,6 @@
 #include "target_engine.hpp"
 #include <stdexcept>
+#include "glimmer/kernels/attn_int8.cuh"
 #include "glimmer/kernels/norm_internal.cuh"
 namespace glimmer::target {
 void prefill_attention(Cache,int,int,Workspace&,Quant,cudaStream_t);
@@ -68,7 +69,7 @@ __global__ void project_row(B* res,const float* direction,float scale,
     }
     emit(x,hidden,out,z);
 }
-void Engine::shadow(int m,cudaStream_t s) {
+void Engine::shadow(int m,cudaStream_t s,bool output) {
     begin(w.state,m,c.bucket,s);
     w.z.phase=0;
     Quant none{};
@@ -81,19 +82,26 @@ void Engine::shadow(int m,cudaStream_t s) {
     norm(m,w.res,nullptr,nullptr,c.layers[0].input,w.x,c.no_quant?none:w.z,false,s);
     for(int i=0;i<52;i++) {
         auto a=c.layers[i];
-        Cache kv{w.keys[i],w.values[i],&w.state->pos,c.bucket,c.heads,i%4==3,&w.state->error};
+        Cache kv{w.keys[i],w.values[i],&w.state->pos,c.bucket,c.heads,i%4==3,&w.state->error,w.wide_kv,w.cells};
+        kv.fine=w.fine;
         linear.project(Op::qkvg,i,m,hidden,w,s);
         linear.mark("attn");
         bool tp=c.heads<32;
         Quant local{};
         local.amax=w.z.amax;
         Quant z=no_row?none:(tp?local:w.z);
-        if(m>128)prefill_attention(kv,m,c.chunk,w,z,s);
+        bool stop=w.split8&&!output&&i==51;
+        if(w.split8)
+            attention8({w.keys[i],kv.pos,kv.error,c.heads,c.bucket,kv.global?w.split8:256,kv.global,w.packed&&kv.global},
+                       m,w.q,w.k,w.v,w.gate,stop?nullptr:w.x,reinterpret_cast<Mean*>(w.partial),w.cells,s,
+                       [&](const Means& p){return linear.gather(m,w,p,s);});
+        else if(m>128)prefill_attention(kv,m,c.chunk,w,z,s);
         else{
             prepare(kv,m,w.q,w.k,w.v,s);
             attention(kv,m,c.chunk,w.q,w.gate,w.x,w.partial,z,s);
         }
         linear.mark("verify");
+        if(stop)return;
         if(tp&&!no_row) {
             linear.maximum(Op::o,m,w.z.amax,s);
             quantize(m,c.heads*128,w.x,w.z,s);

@@ -24,7 +24,8 @@ public:
     Group(const Group&)=delete;
     Group& operator=(const Group&)=delete;
     ~Group();
-    bool init(const std::vector<int>& devices,bool probe_ok);
+    // With shared, ranks may repeat a device, to test more ranks than GPUs.
+    bool init(const std::vector<int>& devices,bool probe_ok,bool shared=false);
     Rank operator[](int i)const{return ranks[i];}
     bool direct()const{return peer;}
     bool healthy()const; // after synchronizing all streams

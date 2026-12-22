@@ -17,6 +17,18 @@ __device__ void pack(KV32 &dst,float x) {
     if(!(l&1)) dst.bits[l/2]=a|(b<<4);
     if(!l) {dst.scale=s; dst.offset=o;}
 }
+__device__ void pack(KV32x8 &dst,float x) {
+    float lo=x,hi=x;
+    for(int d=16;d;d>>=1) {
+        lo=fminf(lo,__shfl_xor_sync(~0u,lo,d));
+        hi=fmaxf(hi,__shfl_xor_sync(~0u,hi,d));
+    }
+    half s=__float2half_rn(fmaxf((hi>lo?hi-lo:fabsf(hi))*(1.f/255),0x1p-24f));
+    half o=__float2half_rn(__fdiv_rn(lo,float(s)));
+    int l=threadIdx.x%32;
+    dst.bits[l]=min(255,max(0,__float2int_rn(__fdiv_rn(x,float(s))-float(o))));
+    if(!l) {dst.scale=s; dst.offset=o;}
+}
 // Four independent heads per CTA. Fold D=128 in the original 64,32,...,1 order
 // and rotate paired halves from registers without a CTA barrier.
 template<bool Global>
@@ -39,8 +51,14 @@ __global__ void prep(Cache c,B *q,const B *k,const B *v){
             #pragma unroll
             for(int d=16;d;d>>=1)z+=__shfl_xor_sync(~0u,z,d);
             int dst=c.index(t,i)*4+warp;
-            pack(((KV32*)c.k)[dst],float(B(x*(1.f/sqrtf(z*(1.f/128)+1e-5f)))));
-            pack(((KV32*)c.v)[dst],float(v[src]));
+            float key=float(B(x*(1.f/sqrtf(z*(1.f/128)+1e-5f)))),value=float(v[src]);
+            if(c.wide){
+                pack(((KV32x8*)c.k)[dst],key);
+                pack(((KV32x8*)c.v)[dst],value);
+            }else{
+                pack(((KV32*)c.k)[dst],key);
+                pack(((KV32*)c.v)[dst],value);
+            }
             return;
         }
     }

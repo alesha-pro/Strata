@@ -14,6 +14,12 @@ struct alignas(4) KV32 {
     }
 };
 static_assert(sizeof(KV32)==20);
+// The same affine code with 255 steps, for --kv-type int8.
+struct alignas(4) KV32x8 {
+    unsigned char bits[32];
+    half scale, offset;
+};
+static_assert(sizeof(KV32x8)==36);
 // Retain the preceding window while preparing up to 128 causal rows.
 // Callers must size the local cache using this constant, including decode.
 constexpr int ring=2048+128;
@@ -25,6 +31,11 @@ struct Cache {
     int bucket, heads; // local Q count 32,16,8
     bool global;
     const int *error=nullptr; // poisoned graph state: suppress cache access
+    bool wide=false; // global K and V hold KV32x8 instead of KV32
+    int cells=0;  // Partial records in the workspace, 0 when it holds all splits
+    int first=0;  // split index of the first CTA in this wave
+    int stride=0; // records per row and head, 0 for the split count
+    bool fine=false; // M=1 may use shorter splits, which round differently
     __host__ __device__ int kv() const { return heads==32 ? 2 : 1; }
     __host__ __device__ int index(int t,int h) const {
         return (global?t:t%ring)*kv()+h;

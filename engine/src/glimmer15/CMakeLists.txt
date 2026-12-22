@@ -3,6 +3,8 @@ project(strata_glimmer15 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 option(GLIMMER_CUDA "Build CUDA 13 objects without running any CUDA program" ON)
+option(GLIMMER_GGUF "Enable native Glimmer mixed GGUF weights and CUDA kernels" OFF)
+set(GLIMMER_LLAMA_ROOT "" CACHE PATH "llama.cpp checkout for optional ggml parity tests")
 set(MODELS "" CACHE PATH "Root with packed-int4{,-assistant}")
 set(JSON_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
 find_package(OpenSSL REQUIRED)
@@ -61,11 +63,11 @@ endif()
 
 if(GLIMMER_CUDA)
   set(c_objects)
-  foreach(unit kernels/attn_prep kernels/attn_sm86 kernels/norm_quant_sm86 prefill/attention target/target_engine)
+  foreach(unit kernels/attn_prep kernels/attn_int8 kernels/attn_sm86 kernels/norm_quant_sm86 prefill/attention target/target_engine)
     get_filename_component(name ${unit} NAME)
     add_custom_command(OUTPUT ${name}.o
       COMMAND ${NVCC} ${flags} -c ${CMAKE_CURRENT_SOURCE_DIR}/glimmer/${unit}.cu -o ${name}.o
-      DEPENDS glimmer/${unit}.cu ${attn_headers} glimmer/kernels/attn_prep.cuh glimmer/kernels/norm_internal.cuh glimmer/target/target_engine.hpp)
+      DEPENDS glimmer/${unit}.cu ${attn_headers} glimmer/kernels/attn_prep.cuh glimmer/kernels/norm_internal.cuh glimmer/kernels/float_norm.cuh glimmer/kernels/kv_quant.cuh glimmer/target/target_engine.hpp)
     list(APPEND c_objects ${name}.o)
   endforeach()
   add_custom_command(OUTPUT test_block_c_target
@@ -79,7 +81,7 @@ if(GLIMMER_CUDA)
   file(GLOB de_headers CONFIGURE_DEPENDS glimmer/draft/*.hpp glimmer/tp/*.hpp)
   foreach(src glimmer/draft/dflash_engine glimmer/draft/spec_commit glimmer/selector/selector_sm86 glimmer/tp/tp_collectives tests/test_block_de)
     get_filename_component(obj ${src} NAME)
-    add_custom_command(OUTPUT ${obj}.o COMMAND ${NVCC} ${flags} -O3 -I${JSON_INCLUDE} -c ${CMAKE_CURRENT_SOURCE_DIR}/${src}.cu -o ${obj}.o DEPENDS ${src}.cu ${de_headers} ${attn_headers} glimmer/kernels/linear.cuh glimmer/runtime/graph.cuh)
+    add_custom_command(OUTPUT ${obj}.o COMMAND ${NVCC} ${flags} -O3 -I${JSON_INCLUDE} -c ${CMAKE_CURRENT_SOURCE_DIR}/${src}.cu -o ${obj}.o DEPENDS ${src}.cu ${de_headers} ${attn_headers} glimmer/kernels/linear.cuh glimmer/kernels/norm_internal.cuh glimmer/kernels/float_norm.cuh glimmer/runtime/graph.cuh)
     list(APPEND de_objects ${obj}.o)
   endforeach()
   add_custom_command(OUTPUT tp_probe COMMAND ${NVCC} ${flags} -L${bin}/../lib ${CMAKE_CURRENT_SOURCE_DIR}/glimmer/tp/tp_probe.cu -o tp_probe DEPENDS glimmer/tp/tp_probe.cu)
@@ -107,10 +109,38 @@ if(GLIMMER_CUDA)
     DEPENDS glimmer/prefill/transport.cu glimmer/prefill/transport.hpp)
   set(inference_objects ${de_objects} pp_linear.o pp_transport.o)
   list(REMOVE_ITEM inference_objects test_block_de.o)
+  if(GLIMMER_GGUF)
+    target_sources(glimmer_weights PRIVATE glimmer/weights/gguf.cpp glimmer/weights/gguf_tile.cpp)
+    target_compile_definitions(glimmer_weights PRIVATE GLIMMER_GGUF)
+    target_include_directories(glimmer_weights PRIVATE ../../include)
+    set(gguf_flags -DGLIMMER_GGUF -I${CMAKE_CURRENT_SOURCE_DIR}/../../include)
+    add_custom_command(OUTPUT gguf.o
+      COMMAND ${NVCC} ${flags} ${gguf_flags} -O3 --expt-relaxed-constexpr -c ${CMAKE_CURRENT_SOURCE_DIR}/glimmer/kernels/gguf.cu -o gguf.o
+      DEPENDS glimmer/kernels/gguf.cu glimmer/kernels/gguf.cuh glimmer/kernels/gguf_decode.cuh
+              glimmer/kernels/gguf_tile.cuh glimmer/kernels/float_norm.cuh ${attn_headers} glimmer/weights/gguf_tile.hpp
+              glimmer/kernels/linear.cuh glimmer/weights/layout.hpp ../../include/strata/quant/strata-quant-common.h)
+    list(APPEND inference_objects gguf.o)
+    if(GLIMMER_LLAMA_ROOT)
+      set(ggml_bin "${GLIMMER_LLAMA_ROOT}/build/bin")
+      add_custom_command(OUTPUT check_gguf
+        COMMAND ${NVCC} ${flags} -O3 -L${bin}/../lib -I${GLIMMER_LLAMA_ROOT}/ggml/include
+          ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf.cu gguf.o linear.o tp_collectives.o $<TARGET_FILE:glimmer_weights> -lgomp -lcrypto
+          -L${ggml_bin} -Xlinker=-rpath -Xlinker=${ggml_bin} -lggml-base -o check_gguf
+        DEPENDS tests/test_gguf.cu gguf.o linear.o tp_collectives.o glimmer_weights)
+      add_custom_target(gguf_parity ALL DEPENDS check_gguf)
+      add_test(NAME gguf_parity COMMAND ${CMAKE_CURRENT_BINARY_DIR}/check_gguf)
+      add_custom_command(OUTPUT test_attention
+        COMMAND ${NVCC} ${flags} -O3 -Xcompiler=-fopenmp -L${bin}/../lib ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_attention.cu attn_int8.o -lgomp -o test_attention
+        DEPENDS tests/test_attention.cu attn_int8.o)
+      add_dependencies(gguf_parity attention_int8)
+      add_custom_target(attention_int8 DEPENDS test_attention)
+      add_test(NAME attention_int8 COMMAND ${CMAKE_CURRENT_BINARY_DIR}/test_attention)
+    endif()
+  endif()
   add_custom_command(OUTPUT glimmer_runner
-    COMMAND ${NVCC} ${flags} -O3 -Xcompiler=-fopenmp -L${bin}/../lib ${CMAKE_CURRENT_SOURCE_DIR}/runner/glimmer_runner.cu
+    COMMAND ${NVCC} ${flags} ${gguf_flags} -O3 -Xcompiler=-fopenmp -L${bin}/../lib ${CMAKE_CURRENT_SOURCE_DIR}/runner/glimmer_runner.cu
       linear.o ${c_objects} ${inference_objects} $<TARGET_FILE:glimmer_weights> $<TARGET_FILE:glimmer_host> -lgomp -lcrypto ${lt_link} -o glimmer_runner
-    DEPENDS glimmer_host runner/control.hpp runner/request.hpp runner/glimmer_runner.cu runner/prefill_bench.cuh ${pp_headers} glimmer/kernels/linear.cuh glimmer/weights/weights.hpp
+    DEPENDS glimmer_host runner/control.hpp runner/request.hpp runner/glimmer_runner.cu runner/prefill_bench.cuh glimmer/weights/gguf_tile.hpp ${pp_headers} glimmer/kernels/linear.cuh glimmer/weights/weights.hpp
       ${de_headers} glimmer/target/target_engine.hpp linear.o ${c_objects} ${inference_objects} glimmer_weights)
   add_custom_target(runner ALL DEPENDS glimmer_runner tp_probe)
   add_dependencies(runner block_b block_c block_de)

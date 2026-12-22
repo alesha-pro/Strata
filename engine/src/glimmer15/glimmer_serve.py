@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Chat with the packed INT4 target, image encoder and DFlash-2 assistant."""
+"""Chat with a packed INT4 or GGUF target, image encoder and DFlash-2 assistant."""
 import argparse
 import json
 import re
@@ -66,8 +66,12 @@ class Runner:
         self.vision = None
         cmd = [str(args.runner.resolve()), str(args.model_dir), "--serve-stdio",
                "--gpus", str(args.gpus), "--capacity", str(args.capacity)]
-        for flag in ("cvec", "cvec_scale", "cvec_layers"):
-            value = getattr(args, flag)
+        if getattr(args, "gpu_embed", False):
+            cmd.append("--gpu-embed")
+        if getattr(args, "no_draft", False):
+            cmd.append("--no-draft")
+        for flag in ("cvec", "cvec_scale", "cvec_layers", "gguf", "draft_gguf", "kv_type", "vram_budget"):
+            value = getattr(args, flag, None)
             if value is not None:
                 cmd.extend(["--" + flag.replace("_", "-"), str(value)])
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -301,10 +305,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("chat", "serve"))
     parser.add_argument("--model-dir", required=True, type=Path)
+    parser.add_argument("--gguf", type=Path, help="Target GGUF; the tokenizer still comes from --model-dir")
+    parser.add_argument("--draft-gguf", type=Path, help="DFlash-2 Q4_K instead of packed-int4-assistant")
+    parser.add_argument("--no-draft", action="store_true", help="GGUF target alone, saves about 2.2 GiB")
+    parser.add_argument("--kv-type", choices=("q4", "int8", "auto"), help="Global KV cache. int8 by default for GGUF, q4 for packed INT4")
+    parser.add_argument("--vram-budget", help="Fit the KV type and prefill width, for example 12G")
+    parser.add_argument("--gpu-embed", action="store_true", help="Keep GGUF token embeddings on each device")
     parser.add_argument("--runner", type=Path, default=Path("build/glimmer_runner"))
     parser.add_argument("--gpus", type=int, choices=(1, 2, 4), default=1)
     parser.add_argument("--vision-device", choices=("auto", "gpu", "cpu"), default="auto")
-    parser.add_argument("--capacity", "--max-context", type=int, default=12288)
+    parser.add_argument("--capacity", "--max-context", "--max-ctx", type=int, default=12288)
     parser.add_argument("--max-tokens", type=int, default=2048)
     parser.add_argument("--reasoning-effort", choices=EFFORTS, default="low")
     parser.add_argument("--cvec", type=Path)

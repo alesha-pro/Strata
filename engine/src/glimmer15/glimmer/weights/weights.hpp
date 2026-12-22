@@ -17,12 +17,17 @@ struct Matrix {
     const uint8_t* codes;
     const uint8_t* scale;
     const uint8_t* offset;
+    int ggml=0; // 0 is reserved for the original packed layout, never an F32 matrix
+    int bytes256=0;
+    bool interleaved=false;
 };
 class Weights {
     std::vector<std::shared_ptr<const uint8_t>> maps;
     std::map<std::string,Tensor> tensors;
     std::map<std::string,Matrix> linear;
+    void load_gguf(const std::filesystem::path&,bool);
 public:
+    Weights()=default; // target-only plans have no assistant
     // All returned views borrow this mapping. Vision is checked but not exposed.
     explicit Weights(const std::filesystem::path& root,bool assistant);
     const auto& matrices()const{return linear;}

@@ -56,6 +56,8 @@ struct Ops {
     // Fused QKV when context and noise are separate, or gate/up with
     // the two BF16 roundings used by the drafter.
     cudaError_t (*project_pair)(void*,const Layer&,Scratch*,bool qkv,cudaStream_t)=nullptr;
+    // K and V of all five layers from one context, count rows of outputs.
+    cudaError_t (*context_kv)(void*,const Model&,const B* ctx,B*const* out,cudaStream_t)=nullptr;
 };
 void project(const B*,const B*,B*,int,int,cudaStream_t);
 void convolve(const B*,const B*,const B*,B*,int,cudaStream_t);

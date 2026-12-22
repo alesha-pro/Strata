@@ -11,6 +11,7 @@ struct alignas(4) Params {uint16_t scale,offset;};
 static_assert(sizeof(Params)==4);
 struct Layout {
     int n,k,phase; // local logical rows, columns, global k0 mod 256
+    int ggml=0; // nonzero: original GGUF blocks, not the packed layout below
     GLIM_HD int tiles()const{return (n+7)/8;}
     GLIM_HD int groups()const{return (phase+k+255)/256;}
     GLIM_HD size_t bytes()const{return size_t(tiles())*8*k/2;}

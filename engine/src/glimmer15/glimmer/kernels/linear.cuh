@@ -10,6 +10,7 @@ struct Weight {
     Layout l;
     const uint8_t *codes;
     const Params *meta;
+    const float *norm=nullptr; // [N] for GGUF weights, see gguf::Compute::measure
 };
 // All matrices are contiguous, row-major, device resident. Quantize a K-shard
 // with the same global row scale as every other shard (pass fixed_scale).
@@ -51,6 +52,9 @@ struct Job {
 // Workspace in bytes. Allocate with cudaMalloc and keep alive through stream
 // completion. No allocation/synchronization/capture-hostile work in launch().
 size_t workspace(const Job&);
+// Apply the same BF16 rounding, soft cap, tie break and TP candidate order
+// to logits produced by the GGUF projection.
+cudaError_t reduce_logits(const Job&,float*,void*,size_t,cudaStream_t);
 cudaError_t launch(const Job&,void *scratch,size_t bytes,cudaStream_t stream=nullptr);
 // Optional cooperative M16 target path, gate/up [19968,6656], split=1.
 // Inputs and outputs must be disjoint. Supply 16*(19968/128) device floats

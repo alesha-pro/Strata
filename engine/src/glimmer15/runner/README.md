@@ -4,6 +4,64 @@ Build the standalone CMake project one level above this directory. Keep
 `tp_probe` beside `glimmer_runner` for peer access detection. CUDA ordinals
 refer to the devices visible to the process.
 
+## Native mixed GGUF (optional)
+
+Select `-DGLIMMER_GGUF=ON` and use the full Strata tree: the reader and
+quantization tables come from `engine/include/strata`. This backend
+targets the 52-layer Muse Glimmer 1.5 30B GSQ-RCO files and the matching
+Q4_K DFlash-2 draft, not arbitrary GGUF architectures.
+
+```sh
+cmake -S engine/src/glimmer15 -B build -DCMAKE_BUILD_TYPE=Release \
+  -DNVCC="$CUDA_ROOT/bin/nvcc" -DGLIMMER_GGUF=ON
+cmake --build build --target runner -j8
+build/glimmer_runner "$MODEL_ROOT" 1 graph a16 fp32 128 ids.json \
+  --gguf "$TARGET" --draft-gguf "$DRAFT"
+python engine/src/glimmer15/glimmer_serve.py serve --model-dir "$MODEL_ROOT" \
+  --runner build/glimmer_runner --gguf "$TARGET" --draft-gguf "$DRAFT"
+```
+
+The loader reorders each matrix into tiles of 8 rows by 256 columns. The
+codes and their total size do not change. The kernels quantize the BF16
+inputs to 8 bits with one scale per 256 columns, whatever precision the
+plan names. Token embeddings live in mapped pinned host memory by default.
+Each rank has its own copy. Pass `--gpu-embed` to store them on the GPU.
+
+| Option | Effect |
+| --- | --- |
+| `--max-ctx N` | Context up to 262144. The KV cache is allocated in full at startup. |
+| `--kv-type q4`, `int8`, `auto` | Global KV cache. With GGUF weights `int8` (the default) takes 6968 bytes per token on one GPU, and `q4` stores the values in 4 bits, 5512 bytes. Packed INT4 defaults to its own `q4` format, 4160 bytes. |
+| `--vram-budget 12G` | Pick the KV type and prefill width that fit in 96% of the budget on each GPU, or fail before loading. |
+| `--no-draft` | Run the target alone in server mode. |
+
+One RTX 3090 processed 260656 input tokens with IQ3_XXS and no draft in
+11760 MiB of process memory (`--vram-budget 12G`), and with the draft in
+14104 MiB (`--vram-budget 16G`).
+
+Attention multiplies the 8-bit cache with INT8 tensor cores and never expands
+it to BF16. All projection, attention and norm kernels return the same bits
+for a row whatever the number of rows in the launch. Greedy text is therefore
+the same with and without the draft, and a fixed seed repeats whatever the
+state of the prefix cache. Results still depend on the number of GPUs, because
+partial sums are rounded for the exchange.
+
+Omit `--draft-gguf` to use `MODEL_ROOT/packed-int4-assistant` in graph
+mode. A serial-only plan does not load either draft. The HTTP frontend
+uses the official tokenizer, chat template and optional vision tower
+from `MODEL_ROOT/packed-int4`. It does not load a GGUF projector.
+The image path and the control-vector options are unchanged.
+
+For the numerical test, add `-DGLIMMER_LLAMA_ROOT=/path/to/llama.cpp`
+at configure time. This tree must have a matching `build/bin/libggml-base.so`
+with Q2_0 support. Build the `gguf_parity` target and run
+`CUDA_VISIBLE_DEVICES=0 build/check_gguf`. The test compares the 15
+projection formats with ggml at M=1 through 16, 64 and 128, with the
+half-block offset of TP4 down projections. It also runs four ranks on the
+visible devices, which they share if there are fewer: the exchanges and the
+fused norm, and an LM head of four shards with 50512 rows. `test_attention`
+compares 8-bit attention with a double-precision reference. The inference
+binary itself does not link llama.cpp or ggml.
+
 ## Plan mode
 
 Run `build/glimmer_runner MODEL_ROOT PLAN.txt`. Each non-comment line is
@@ -47,13 +105,13 @@ go to stderr. Send a line containing `QUIT` between requests or close stdin to r
 
 Use 1 to 16384 output tokens. Input length plus the output budget plus
 16 speculative slots must fit the configured capacity. Use `--capacity`
-or `--max-context` (32 to 65536, default 12288). Above 32768 the runner uses
+or `--max-context` (32 to 262144, default 12288). Above 32768 the runner uses
 the tiled global attention fallback and checks free VRAM on each device
 before allocating the split workspace. If startup fails, choose a smaller
 capacity. A single RTX 3090 ran a 36864-token input at capacity 65536.
 This checks allocation and execution, not long-context answer quality.
 
-On one rank with the default 512-row prefill and 256-token chunks, global KV
+For packed INT4 on one rank with the default 512-row prefill and 256-token chunks, global KV
 uses 4160 bytes per capacity slot (13 layers, two heads, K and V, 80 bytes
 each). The attention workspace uses 8519680 bytes per split (512 rows, 32
 heads, 520 bytes per partial), with `ceil(max(capacity, 2432) / 256)` splits.

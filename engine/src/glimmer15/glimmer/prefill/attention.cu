@@ -1,6 +1,8 @@
 #include <math_constants.h>
 #include "glimmer/kernels/norm_internal.cuh"
 #include "glimmer/target/target_engine.hpp"
+#include "glimmer/kernels/attn_waves.cuh"
+#include "glimmer/kernels/kv_quant.cuh"
 
 namespace glimmer::target {
 namespace {
@@ -18,24 +20,11 @@ __device__ __forceinline__ void mm(float* o,Word a,Word b,Word c,Word d,Word x,W
         :"+f"(o[0]),"+f"(o[1]),"+f"(o[2]),"+f"(o[3])
         :"r"(a),"r"(b),"r"(c),"r"(d),"r"(x),"r"(y));
 }
-// One load for eight consecutive nibbles, retaining FP32 offset + scale
-// arithmetic before the BF16 conversion (fractional asymmetric offsets).
-__device__ __forceinline__ uint4 dequant(const KV32& a,int part){
-    Word v=reinterpret_cast<const Word*>(a.bits)[part];
-    float off=float(a.offset),scale=float(a.scale);
-    uint4 out;
-    #pragma unroll
-    for(int i=0;i<4;i++){
-        float x=float((v>>(8*i))&15),y=float((v>>(8*i+4))&15);
-        reinterpret_cast<Word*>(&out)[i]=pair((x+off)*scale,(y+off)*scale);
-    }
-    return out;
-}
 __global__ void expand(Cache c,int rows,uint4* k,uint4* v){
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if((c.error&&*c.error)||i>=(*c.pos+rows)*c.kv()*16)return;
-    k[i]=dequant(((KV32*)c.k)[i/4],i%4);
-    v[i]=dequant(((KV32*)c.v)[i/4],i%4);
+    k[i]=dequant(c.k,i/4,i%4,c.wide);
+    v[i]=dequant(c.v,i/4,i%4,c.wide);
 }
 __device__ __forceinline__ void cp(B* dst,const B* src,int count){
     asm volatile("cp.async.cg.shared.global [%0],[%1],16,%2;" ::
@@ -48,13 +37,14 @@ __global__ __launch_bounds__(G*32) void flash(Cache c,int rows,int chunk,const B
     int h=blockIdx.y*G+threadIdx.x/32,pos=*c.pos+blockIdx.z*16;
     rows=min(rows-int(blockIdx.z)*16,16);
     q+=blockIdx.z*16*c.heads*128;
-    p+=size_t(blockIdx.z)*16*c.heads*gridDim.x;
-    int start=(Global?0:(max(0,pos-2047)/chunk)*chunk)+blockIdx.x*chunk;
+    int records=c.stride?c.stride:gridDim.x;
+    p+=size_t(blockIdx.z)*16*c.heads*records;
+    int start=(Global?0:(max(0,pos-2047)/chunk)*chunk)+(c.first+int(blockIdx.x))*chunk;
     int end=min(pos+rows,start+chunk);
     int first=Global?start:max(start,(max(0,pos-2047)/16)*16);
     if(end<=first||(c.error&&*c.error)){
         if(lane<(rows)){
-            auto& dst=p[(lane*c.heads+h)*gridDim.x+blockIdx.x];
+            auto& dst=p[(lane*c.heads+h)*records+blockIdx.x];
             dst.mass=0;
         }
         return;
@@ -145,7 +135,7 @@ __global__ __launch_bounds__(G*32) void flash(Cache c,int rows,int chunk,const B
     for(int m=0;m<2;++m){
         int row=rr+8*m;
         if(row>=(rows))continue;
-        auto& dst=p[(row*c.heads+h)*gridDim.x+blockIdx.x];
+        auto& dst=p[(row*c.heads+h)*records+blockIdx.x];
         if(!t){dst.peak=peak[m];dst.mass=mass[m];}
         #pragma unroll
         for(int j=0;j<16;++j){
@@ -156,10 +146,10 @@ __global__ __launch_bounds__(G*32) void flash(Cache c,int rows,int chunk,const B
 
 // Parallel prefix of maxima, followed by the original ordered FP32
 // recurrence. All 128 columns share one pair of factors per split.
-__global__ void combine(int n,const Partial* p,const B* gate,B* out){
+__global__ void combine(int n,const Partial* p,const B* gate,B* out,int stride){
     __shared__ float prev[4],a[1024],w[1024],den[1024];
     int d=threadIdx.x,idx=blockIdx.x*128+d;
-    p+=blockIdx.x*n;
+    p+=size_t(blockIdx.x)*stride;
     float last=-CUDART_INF_F;
     for(int k=0;k<n;k+=128){
         int i=k+d;
@@ -235,9 +225,21 @@ void prefill_attention(Cache c,int m,int chunk,Workspace& w,Quant z,cudaStream_t
                 expand<<<(c.bucket*c.kv()*16+255)/256,256,0,st>>>(c,stride,(uint4*)w.decoded_k,(uint4*)w.decoded_v);
                 auto view=c;
                 view.k=w.decoded_k;view.v=w.decoded_v;
-                flash<true,4><<<grid,128,0,st>>>(view,stride,chunk,q,w.partial);
+                if(!c.cells)flash<true,4><<<grid,128,0,st>>>(view,stride,chunk,q,w.partial);
+                else for(int j=0;j<stride;j+=128){
+                    // A bounded workspace takes the rows and splits in turns.
+                    int rows=std::min(stride-j,128),at=j*c.heads*128;
+                    offset<<<1,1,0,st>>>(w.cursor,pos,i+j);
+                    view.pos=w.cursor;
+                    int size=chunk;
+                    auto turns=waves(view,rows,size);
+                    fold_waves(view,rows,size,turns,w.partial,st,[&](Cache v,int count,Partial* dst){
+                        flash<true,4><<<dim3(count,c.heads/4,rows/16),128,0,st>>>(v,rows,size,q+at,dst);
+                    });
+                    combine<<<rows*c.heads,128,0,st>>>(turns.merged,w.partial,w.gate+off+at,w.x+off+at,turns.stride);
+                }
             }else flash<false,4><<<grid,128,0,st>>>(c,stride,chunk,q,w.partial);
-            combine<<<stride*c.heads,128,0,st>>>(n,w.partial,w.gate+off,w.x+off);
+            if(!c.global||!c.cells)combine<<<stride*c.heads,128,0,st>>>(n,w.partial,w.gate+off,w.x+off,n);
         }
     }
     if(z.a||z.amax){

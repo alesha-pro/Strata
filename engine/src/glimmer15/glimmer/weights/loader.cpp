@@ -99,6 +99,9 @@ static Schema schema(bool draft,map<string,pair<int,int>>& dims){
     return out;
 }
 Weights::Weights(const filesystem::path& dir,bool draft){
+#ifdef GLIMMER_GGUF
+    if(dir.extension()==".gguf"){load_gguf(dir,draft);return;}
+#endif
     map<string,pair<int,int>> dims;
     auto expected=schema(draft,dims);
     J idx;

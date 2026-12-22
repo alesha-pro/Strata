@@ -1,5 +1,5 @@
 #include "norm_exchange.hpp"
-#include "glimmer/kernels/norm_internal.cuh"
+#include "glimmer/kernels/float_norm.cuh"
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -43,8 +43,8 @@ bool probe(const std::vector<int>& ids,int timeout_ms){
     for(int i=0;i<50&&waitpid(p,nullptr,WNOHANG)==0;i++)usleep(2000);
     return false;
 }
-bool Group::init(const std::vector<int>& ids,bool ok){
-    if(count||!valid(ids))return false;
+bool Group::init(const std::vector<int>& ids,bool ok,bool shared){
+    if(count||(shared?ids.size()!=2&&ids.size()!=4:!valid(ids)))return false;
     count=ids.size();peer=ok;
     for(int i=0;i<count;i++){
         dev[i]=ids[i];
@@ -239,9 +239,10 @@ __device__ __forceinline__ void finish_norm(NormOutput o,const target::B* branch
     }
     target::emit(a,6656,o.out,o.quant);
 }
-template<int N,bool Norm=false>
+// Float also needs one word per thread, and gives the bits of float_norm.
+template<int N,bool Norm=false,bool Float=false>
 __global__ void relay(const __grid_constant__ Rank l,const float* src,float* dst,int words,NormOutput o={}){
-    __shared__ uint4 branch[Norm?832:1];
+    __shared__ uint4 branch[Norm&&!Float?832:1];
     int r=l.id,b=blockIdx.x,t=threadIdx.x;
     int start=words*b/gridDim.x,count=words*(b+1)/gridDim.x-start;
     __shared__ unsigned epoch,bad;
@@ -272,17 +273,23 @@ __global__ void relay(const __grid_constant__ Rank l,const float* src,float* dst
             if(i<count){
                 uint4 v=l.data[r][offset+i];
                 if(h==0&&l.size==4)a[j]=add_wire(a[j],v);
+                else if constexpr(Float)a[j]=add_wire(a[j],v);
                 else if constexpr(Norm)branch[i]=add_wire(a[j],v);
                 else store_sum(dst+8*(start+i),a[j],v);
             }
         }
         __syncthreads();
     }
-    if constexpr(Norm)finish_norm(o,(const target::B*)branch);
+    if constexpr(Float){
+        size_t at=size_t(b)*6656+8*t;
+        *reinterpret_cast<uint4*>(o.out+at)=
+            target::norm_word(reinterpret_cast<uint4*>(o.residual+at),a,o.post,o.pre,o.final);
+    }else if constexpr(Norm)finish_norm(o,(const target::B*)branch);
 }
 cudaError_t sum_norm(Rank l,const float* x,NormOutput o,cudaStream_t st){
     if(!x||!o.residual||!o.pre||!o.post||((uintptr_t)x&15))return cudaErrorInvalidValue;
-    relay<2,true><<<16,512,0,st>>>(l,x,nullptr,panel,o);
+    if(o.quant.a||o.quant.amax)relay<2,true><<<16,512,0,st>>>(l,x,nullptr,panel,o);
+    else relay<1,true,true><<<16,832,0,st>>>(l,x,nullptr,panel,o);
     return cudaGetLastError();
 }
 // Separate epochs and storage for paired draft gathers. All calls on
