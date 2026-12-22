@@ -3,9 +3,12 @@
 (T, the 4-field PP, the 5-field DONE).  After READY the server sends "PROTOCOL 2"; an engine that answers
 "PROTO 2" speaks 2 from its next line on, one that does not (an older build) is left on 1.
 
+The prompt cache (--prompt-cache) is opt-in and changes no line of version 1; on version 2 a request that
+resumed says so (RESUME, three more DONE fields).  Both versions are read with the cache off and on.
+
 Two layers, no GPU:
-- parser tests without a process: generate() and _control() read the engine's lines from a queue, so v1 and v2
-  transcripts can be fed in and what the engine records checked (tokens, progress, prefill rate, last).
+- parser tests without a process: generate() and _control() read the engine's lines from a queue, so transcripts
+  can be fed in and what the engine records checked (tokens, progress, prefill rate, last, reused).
 - handshake tests with a fake engine process: a script that speaks the serve protocol, in a v2-capable mode
   (it answers "PROTOCOL 2"), an old mode (it ignores it and stays on v1) and the first build's mode (it ignores
   it and speaks v2 anyway), behind the real StrataEngine.
@@ -18,6 +21,7 @@ import queue
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -27,20 +31,28 @@ import serve.server as server  # noqa: E402
 from serve.server import StrataEngine  # noqa: E402
 
 
-FAKE_NEMOCHONK = r'''"""A fake Nemochonk engine: INFO, READY, then one exchange per GEN line."""
+FAKE_NEMOCHONK = r'''"""A fake Nemochonk engine: INFO, READY, then one exchange per GEN line.  With --prompt-cache among its
+arguments it resumes a prompt that starts with tokens it read before (a checkpoint every 4 tokens: the rule of
+the real one in miniature) and says on stderr what it resumed; without the flag every prompt is read in full."""
 import sys, threading
 
 mode = sys.argv[sys.argv.index("--mode") + 1] if "--mode" in sys.argv else "old"
 stdin_log = sys.argv[sys.argv.index("--stdin-log") + 1] if "--stdin-log" in sys.argv else None
+cache = "--prompt-cache" in sys.argv
 first_v2 = mode == "v2always"       # the first build that spoke v2: that format unasked (no PROTOCOL line), ms as whole numbers
 
 protocol = 2 if first_v2 else 1
 lock = threading.Lock()
+fed = []                                   # every token read for good, as the real engine notes them
 
 def emit(line):
     with lock:
         sys.stdout.write(line + "\n")
         sys.stdout.flush()
+
+def note(text):
+    sys.stderr.write(text + "\n")
+    sys.stderr.flush()
 
 print("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=40 "
       "vocab=131072 chunk=1024 vram_experts=172/512 mtp=0")
@@ -54,28 +66,49 @@ for raw in sys.stdin:
     if line == "PROTOCOL 2" and mode == "v2capable":
         protocol = 2
         emit("PROTO 2")
+    elif line == "FORGET" and cache:
+        fed = []
+        note("FORGOT")
     elif line.startswith("GEN "):
         f = line.split()
         n = int(f[1])
-        ids = [x for x in f[2].split(",") if x] if len(f) > 2 else []
+        ids = [int(x) for x in f[2].split(",") if x] if len(f) > 2 else []
+        reuse = 0
+        if cache:
+            common = 0
+            while common < len(ids) and common < len(fed) and ids[common] == fed[common]:
+                common += 1
+            limit = min(common, len(ids) - 1)      # the last token is always read again: its logits start the reply
+            reuse = limit // 4 * 4
+        note(f"RESUME {reuse}")
+        reply = [100 + i for i in range(n)]
         if protocol == 1:
             emit(f"PP {len(ids)} 50.00")
-            for i in range(n):
-                emit(f"TOK {100 + i}")
+            for t in reply:
+                emit(f"TOK {t}")
             emit(f"DONE {n} 12.34")
         elif first_v2:
             emit(f"PP {len(ids)} 50")
-            for i in range(n):
-                emit(f"T {100 + i}")
+            for t in reply:
+                emit(f"T {t}")
             emit(f"DONE {n} {len(ids)} 50 12 stop")
         else:
+            if reuse > 0:
+                emit(f"RESUME {reuse}")
             emit(f"PP {len(ids)} {len(ids)} 50.0 200.0")
-            for i in range(n):
-                emit(f"T {100 + i}")
-            emit(f"DONE {n} {len(ids)} 50.0 12.3 stop")
+            for t in reply:
+                emit(f"T {t}")
+            tail = f" 5 7 {reuse}" if cache else ""
+            emit(f"DONE {n} {len(ids)} 50.0 12.3 stop{tail}")
+        fed = ids + reply
     elif line in ("STOP", "QUIT"):
         break
 '''
+
+P1 = list(range(1, 13))                       # a prompt of 12 tokens
+REPLY = [100, 101, 102]                       # what the fake answers (max_new 3)
+P2 = P1 + REPLY + [7, 8, 9]                   # the same conversation one turn later: 15 tokens in common with P1's
+RESUMED = 12                                  # ... and the fake's checkpoints sit every 4 tokens: 12 of them are reused
 
 
 class _FakeProc:
@@ -266,31 +299,67 @@ class ProtocolParserTest(unittest.TestCase):
         self.assertEqual((s.progress, s.prefill_tok_s_mean), ((10, 10), 200.0))
 
 
-class FakeNemochonkTest(unittest.TestCase):
-    """The real StrataEngine over a fake engine process: the handshake at its start, and one request each way."""
+class PromptCacheTranscriptTest(unittest.TestCase):
+    """The same request, resumed, on both versions: what the server records from each transcript."""
 
-    def start(self, mode):
+    def test_v2_with_the_cache_a_resumed_request_is_read(self):
+        e = engine_without_process(2)
+        feed(e, f"RESUME {RESUMED}", "PP 18 18 20.0 300.0", "T 100", "T 101", "T 102",
+             f"DONE 3 18 20.0 12.3 stop 5 7 {RESUMED}")
+        self.assertEqual(tokens(e, ids=P2), REPLY)
+        self.assertEqual(e.reused, RESUMED)
+        self.assertEqual(e.last, {"generated": 3, "prompt_tokens": 18, "prompt_ms": 20.0, "decode_ms": 12.3,
+                                  "finish": "stop", "drafts_accepted": 5, "drafts_offered": 7, "reused": RESUMED})
+
+    def test_v1_with_the_cache_the_lines_are_those_without_it(self):
+        """Version 1 has no RESUME and no cache fields: a resumed request reads exactly like a full one."""
+        e = engine_without_process(1)
+        feed(e, "PP 18 20.00", "TOK 100", "TOK 101", "TOK 102", "DONE 3 12.34")
+        self.assertEqual(tokens(e, ids=P2), REPLY)
+        self.assertEqual(e.reused, 0)
+        self.assertEqual(e.last, {"generated": 3, "prompt_tokens": 18, "prompt_ms": 20.0,
+                                  "decode_ms": 12.34, "finish": "stop"})
+
+
+class _OverAFakeEngine:
+    """Starts the real StrataEngine over the fake engine process (the test classes below share this)."""
+
+    def start(self, mode, *extra):
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_nemochonk.py"
         script.write_text(FAKE_NEMOCHONK, encoding="utf-8")
         self.stdin_log = Path(self.tmp.name) / "stdin.log"
+        self.engine_log = Path(self.tmp.name) / "engine.log"     # the fake's stderr: what it says it resumed
         real = server.subprocess.Popen
-        args = ["--mode", mode, "--stdin-log", str(self.stdin_log)]
+        args = ["--mode", mode, "--stdin-log", str(self.stdin_log), *extra]
         # as the suite's other real-start tests: nothing is said about the start, and no engine left by an earlier
         # run is looked for (that would end a real one serving on this machine)
         with mock.patch.object(server.subprocess, "Popen",
                                lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)), \
                 mock.patch.object(server, "narrate_start", lambda *a, **k: None), \
                 mock.patch.object(server, "end_leftover_engines", lambda *a, **k: None):
-            self.e = StrataEngine("strata", args)
+            self.e = StrataEngine("strata", args, log=str(self.engine_log))
         self.addCleanup(self.e.unload)
 
     def tearDown(self):
         self.tmp.cleanup()
 
+    def engine_said(self, text, wait=5.0):
+        """True when the fake's stderr holds `text` by now (its notes travel their own pipe: they can be a moment late)."""
+        end = time.monotonic() + wait
+        while time.monotonic() < end:
+            if self.engine_log.exists() and text in self.engine_log.read_text(encoding="utf-8", errors="replace"):
+                return True
+            time.sleep(0.05)
+        return False
+
+
+class FakeNemochonkTest(_OverAFakeEngine, unittest.TestCase):
+    """The handshake at the engine's start, and one request each way."""
+
     def test_the_v2_capable_engine_switches_and_answers(self):
         self.start("v2capable")
-        got = tokens(self.e)                           # the request's own lines only reach it after the pump
+        got = tokens(self.e, ids=P1[:3])               # the request's own lines only reach it after the pump
         self.assertEqual(got, [100, 101, 102])         # read the "PROTO 2" answer: protocol is 2 by now
         self.assertEqual(self.e.protocol, 2)
         self.assertEqual(self.e.last, {"generated": 3, "prompt_tokens": 3, "prompt_ms": 50.0,
@@ -300,7 +369,7 @@ class FakeNemochonkTest(unittest.TestCase):
 
     def test_the_server_asked_for_version_2(self):
         self.start("v2capable")
-        tokens(self.e)
+        tokens(self.e, ids=P1[:3])
         asked = self.stdin_log.read_text(encoding="utf-8").split("\n")
         self.assertEqual(asked[0], "PROTOCOL 2")       # the first thing the server writes after READY
         self.assertTrue(asked[1].startswith("GEN "))   # ... and the request comes after it
@@ -310,7 +379,7 @@ class FakeNemochonkTest(unittest.TestCase):
         format, and the server's v1 parsers read it."""
         self.start("old")
         self.assertEqual(self.e.protocol, 1)
-        self.assertEqual(tokens(self.e), [100, 101, 102])
+        self.assertEqual(tokens(self.e, ids=P1[:3]), [100, 101, 102])
         self.assertEqual(self.e.last, {"generated": 3, "prompt_tokens": 3, "prompt_ms": 50.0,
                                        "decode_ms": 12.34, "finish": "stop"})
         self.assertEqual(self.e.progress, (3, 3))
@@ -322,11 +391,52 @@ class FakeNemochonkTest(unittest.TestCase):
         made for that format."""
         self.start("v2always")
         self.assertEqual(self.e.protocol, 1)
-        self.assertEqual(tokens(self.e), [100, 101, 102])
+        self.assertEqual(tokens(self.e, ids=P1[:3]), REPLY)
         self.assertEqual(self.e.last, {"generated": 3, "prompt_tokens": 3, "prompt_ms": 50.0,
                                        "decode_ms": 12.0, "finish": "stop"})
         self.assertEqual(self.e.progress, (3, 3))
         self.assertAlmostEqual(self.e.prefill_tok_s_mean, 60.0)     # 3 tokens in 50 ms
+
+
+class FakeNemochonkPromptCacheTest(_OverAFakeEngine, unittest.TestCase):
+    """The same two requests on one engine, with --prompt-cache off and on, on both versions."""
+
+    def test_v2_with_the_cache_on(self):
+        self.start("v2capable", "--prompt-cache")
+        self.assertEqual(tokens(self.e, ids=P1), REPLY)              # a cold prompt: read in full, nothing said
+        self.assertEqual((self.e.reused, self.e.last["reused"]), (0, 0))
+        self.assertEqual(self.e.last["drafts_accepted"], 5)          # the cache's DONE fields are there from the start
+        self.assertEqual(tokens(self.e, ids=P2), REPLY)              # one turn later: resumed, and the wire says so
+        self.assertEqual((self.e.reused, self.e.last["reused"]), (RESUMED, RESUMED))
+        self.assertEqual((self.e.last["drafts_accepted"], self.e.last["drafts_offered"]), (5, 7))
+        self.assertEqual(self.e.last["prompt_tokens"], len(P2))      # the whole prompt is still what gets counted
+
+    def test_v2_with_the_cache_off(self):
+        self.start("v2capable")
+        tokens(self.e, ids=P1)
+        self.assertEqual(tokens(self.e, ids=P2), REPLY)
+        self.assertEqual(self.e.reused, 0)
+        self.assertNotIn("reused", self.e.last)                      # a 5-field DONE: no cache fields without the flag
+
+    def test_v1_with_the_cache_on(self):
+        """The engine resumes (its own log says so) and not one line of version 1 changes."""
+        self.start("old", "--prompt-cache")
+        tokens(self.e, ids=P1)
+        self.assertEqual(tokens(self.e, ids=P2), REPLY)
+        self.assertTrue(self.engine_said(f"RESUME {RESUMED}"))
+        self.assertEqual(self.e.protocol, 1)
+        self.assertEqual(self.e.reused, 0)                           # no RESUME on this wire
+        self.assertEqual(self.e.last, {"generated": 3, "prompt_tokens": len(P2), "prompt_ms": 50.0,
+                                       "decode_ms": 12.34, "finish": "stop"})
+
+    def test_forget_is_the_engines_own_and_answers_nothing(self):
+        self.start("v2capable", "--prompt-cache")
+        tokens(self.e, ids=P1)
+        self.e._send("FORGET")
+        self.assertTrue(self.engine_said("FORGOT"))
+        self.assertEqual(tokens(self.e, ids=P2), REPLY)
+        self.assertEqual(self.e.reused, 0)                           # what was read is gone: the prompt is read in full
+        self.assertEqual(self.e.last["reused"], 0)
 
 
 if __name__ == "__main__":

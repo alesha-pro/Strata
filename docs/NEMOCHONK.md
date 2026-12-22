@@ -170,6 +170,29 @@ digits, whitespace runs, combining marks, control bytes and chat prompts with sp
 `server.py` as a whole (160,682 tokens). `terminal/tools/test_tekken_tokenizer.py` keeps those ids as its test (it needs the real file in
 `TEKKEN_JSON`), and `terminal/serve/test_tekken_tokenizer.py` covers the server's start.
 
+### Serving flags
+
+All of these are opt-in; without them the serve loop behaves as before (the `RESUME` line and the extra `DONE`
+fields exist only with `--prompt-cache` on).
+
+`--prompt-cache` keeps checkpoints of the sequence state for prompt tokens read for good: every GDP block's conv
+and SSM state, the trunk's last hidden row and the draft's position. A prompt that starts with tokens the engine
+has already read resumes at the newest checkpoint inside that common prefix and reads only the rest. Checkpoints
+sit on multiples of `--chunk`, so a resumed read keeps the chunk boundaries of a full read. `--prompt-cache-step N`
+(default 256) is how often a recent checkpoint is taken; `--prompt-cache-coarse N` (default 2048) is the block of
+a coarse one, for a new conversation that shares a system prompt.
+
+The cache changes no line of version 1. On version 2 a request that resumed says so:
+
+| Line | Version 1 | Version 2 |
+| --- | --- | --- |
+| resumed | no line | `RESUME <reused>` before `PP` |
+| request end | `DONE <generated> <decode_ms>` | `DONE <generated> <prompt_tokens> <pp_ms> <tg_ms> <finish> <drafts_accepted> <drafts_offered> <reused>` |
+
+`FORGET` makes the engine forget what it read (its expert placement stays), and `NC_CACHE_DUMP=DIR` writes every
+checkpoint to a file. Both are test aids. `terminal/serve/test_nemochonk_protocol.py` reads both versions'
+transcripts with the cache off and on.
+
 ---
 
 ## Mixed-Precision Safetensors Spec (Flash-422B / Custom Quants)
