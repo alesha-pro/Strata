@@ -228,6 +228,16 @@ struct MoeLayerWeights {
     uint64_t lru_clock = 0;
     std::unique_ptr<live::Policy> adaptive;
 
+    // Exclusive tiers: which arena slice currently holds each expert's host
+    // copy — itself, or the slice inherited from the expert that replaced it
+    // in VRAM. -1 = resident with no host copy.
+    std::vector<int> home;
+    const uint8_t* home_w1_p(int e) const { return host_arena.get() + slices[(size_t)home[(size_t)e]].w1_off; }
+    const uint8_t* home_w1_s(int e) const { return host_arena.get() + slices[(size_t)home[(size_t)e]].s1_off; }
+    const uint8_t* home_w2_p(int e) const { return host_arena.get() + slices[(size_t)home[(size_t)e]].w2_off; }
+    const uint8_t* home_w2_s(int e) const { return host_arena.get() + slices[(size_t)home[(size_t)e]].s2_off; }
+    uint8_t* home_w1_dst(int e) { return host_arena.get() + slices[(size_t)home[(size_t)e]].w1_off; }
+
     // Async g.copy_stream LRU promotion state (zero g.stream stall!)
     bool promo_in_flight = false;
     int  promo_cand = -1;
@@ -709,6 +719,8 @@ struct NcEngine::Impl {
     bool q8all=false, replicated=false;
     int stage_min=0, stage_warm=0;
     int cache_warm=0, cache_budget=0;
+    bool no_host_pin=false;
+    bool exclusive_tiers=false;
     bool prefill=false;
     live::Round admissions;
     bool split_fast=false;
@@ -1222,12 +1234,14 @@ struct NcEngine::Impl {
 
         // Size host RAM arena ONLY for experts that need a host copy!
         size_t cur_off = 0;
+        m.home.assign((size_t)E, -1);
         for (int e = 0; e < E; ++e) {
             auto& sl = m.slices[(size_t)e];
-            if (in_peer[(size_t)e] || (in_vram[(size_t)e] && skip_host_for_vram)) {
+            if (in_peer[(size_t)e] || (in_vram[(size_t)e] && (skip_host_for_vram || (exclusive_tiers && sl.fmt == ExpertFmt::MXFP4)))) {
                 sl.w1_off = sl.s1_off = sl.w2_off = sl.s2_off = 0;
                 continue;
             }
+            m.home[(size_t)e] = e;
             if (sl.fmt == ExpertFmt::MXFP4) {
                 sl.w1_off = cur_off;
                 sl.s1_off = sl.w1_off + eb.w1_packed;
@@ -1253,7 +1267,7 @@ struct NcEngine::Impl {
         for (int t = 0; t < n_thr; ++t) {
             threads.emplace_back([&, t]() {
                 for (int e = t; e < E; e += n_thr) {
-                    if (in_peer[(size_t)e] || (in_vram[(size_t)e] && skip_host_for_vram)) continue;
+                    if (in_peer[(size_t)e] || (in_vram[(size_t)e] && (skip_host_for_vram || (exclusive_tiers && m.slices[(size_t)e].fmt == ExpertFmt::MXFP4)))) continue;
                     std::string ep = m.ckpt_prefix + ".experts." + std::to_string(e);
                     const auto& sl = m.slices[(size_t)e];
                     std::string lerr;
@@ -1286,14 +1300,14 @@ struct NcEngine::Impl {
         for (auto& th : threads) th.join();
         for (const auto& te : terrs) if (!te.empty()) { err = te; return false; }
 
-        if((stage_min || (cache_budget && m.adaptive)) && cur_off){
+        if((stage_min || (cache_budget && m.adaptive)) && cur_off && !no_host_pin){
             NC_CUDA_CHECK(cudaHostRegister(m.host_arena.get(),cur_off,cudaHostRegisterPortable));
             m.registered=true;
         }
         // Upload VRAM-resident MXFP4 experts (either from host_arena or directly via tiny staging buffer!)
         if (m.vram_slots > 0) {
             cudaSetDevice(g.dev_id);
-            if (!skip_host_for_vram) {
+            if (!skip_host_for_vram && !exclusive_tiers) {
                 for (int s = 0; s < m.vram_slots; ++s) {
                     int e = mxfp4_ids[(size_t)s];
                     NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base(s, eb), m.host_w1_p(e), eb.total(), cudaMemcpyHostToDevice));
@@ -1570,7 +1584,7 @@ struct NcEngine::Impl {
             for(int j=0;j<n;j++){
                 int e=cold[i+j];
                 map.slot[e]=j;
-                cudaMemcpyAsync(g.slab[b]+j*eb.total(),m.host_w1_p(e),eb.total(),
+                cudaMemcpyAsync(g.slab[b]+j*eb.total(),m.home_w1_p(e),eb.total(),
                                 cudaMemcpyHostToDevice,g.copy_stream);
             }
             cudaEventRecord(g.ready[b],g.copy_stream);
@@ -1582,6 +1596,15 @@ struct NcEngine::Impl {
                 if(cache_warm ? m.adaptive->warm_score(e)<=m.adaptive->warm_score(old)+1
                               : counts[e]<=counts[old]) break;
                 int slot=m.expert_to_slot[old];
+                // Exclusive tiers: capture the victim into the admitted expert's
+                // arena slice (its RAM copy is no longer needed), then swap homes.
+                if(exclusive_tiers && m.slices[(size_t)old].fmt==ExpertFmt::MXFP4 && m.home[(size_t)e]>=0){
+                    int dst_home=m.home[(size_t)e];
+                    cudaMemcpyAsync(m.host_arena.get()+m.slices[(size_t)dst_home].w1_off,m.gpu_slot_base(slot,eb),eb.total(),
+                                    cudaMemcpyDeviceToHost,g.stream);
+                    m.home[(size_t)old]=dst_home;
+                    m.home[(size_t)e]=-1;
+                }
                 live::warm(m.gpu_slot_base(slot,eb),g.slab[b]+j*eb.total(),eb.total(),g.stream,
                            old,e,m.expert_to_slot,m.slot_to_expert);
                 changed=true;
@@ -1667,10 +1690,24 @@ struct NcEngine::Impl {
                 auto* policy=m.adaptive.get();
                 bool changed=false;
                 if(policy){
+                    int admitted=policy->pending;
                     if(policy->poll(m.promo_ev,m.expert_to_slot,m.slot_to_expert)){
                         changed=true;
                         ++stats.lru_promotions;
                         ++stats.cache_commits;
+                        // Exclusive tiers: the orphaned spare slot still holds the victim's
+                        // weights. Capture them into the admitted expert's slice (its RAM
+                        // copy is no longer needed) before anything re-reads the victim.
+                        if (exclusive_tiers && policy->spare_data >= 0 && admitted >= 0 &&
+                            m.home[(size_t)admitted] >= 0 &&
+                            m.slices[(size_t)policy->spare_data].fmt == ExpertFmt::MXFP4) {
+                            cudaMemcpyAsync(m.home_w1_dst(admitted),
+                                            m.gpu_slot_base(policy->spare, eb), eb.total(),
+                                            cudaMemcpyDeviceToHost, g.copy_stream);
+                            live::check(cudaStreamSynchronize(g.copy_stream));
+                            m.home[(size_t)policy->spare_data] = m.home[(size_t)admitted];
+                            m.home[(size_t)admitted] = -1;
+                        }
                     }
                     if(prefill ? cache_warm : cache_budget)
                         policy->observe(g.h_topk_ids,T*K,T,prefill);
@@ -1712,8 +1749,8 @@ struct NcEngine::Impl {
                         auto& b=cpu_buckets[e];
                         for(size_t i=0;i<b.size();i+=8){
                             CpuExpertGroup cg;
-                            cg.w1_packed=m.host_w1_p(e); cg.w1_scale=m.host_w1_s(e);
-                            cg.w2_packed=m.host_w2_p(e); cg.w2_scale=m.host_w2_s(e);
+                            cg.w1_packed=m.home_w1_p(e); cg.w1_scale=m.home_w1_s(e);
+                            cg.w2_packed=m.home_w2_p(e); cg.w2_scale=m.home_w2_s(e);
                             cg.count=std::min<size_t>(8,b.size()-i);
                             for(int j=0;j<cg.count;j++){
                                 cg.token_idx[j]=b[i+j].first;
@@ -1727,6 +1764,7 @@ struct NcEngine::Impl {
                     if(!packed)live::check(cudaStreamSynchronize(g.stream));
                     std::memset(g.h_latent_cpu,0,T*L*sizeof(float));
                     if(overlap_cpu){
+                        if(exclusive_tiers)live::check(cudaStreamSynchronize(g.stream));
                         cpu_pool->start_groups_async(plan.cpu_groups.data(),plan.cpu_groups.size(),
                             packed?g.route_host->latent:g.h_latent_in,g.h_latent_cpu,T,L,
                             cfg.expert_hidden_dim,cfg.clamp_scale);
@@ -1737,7 +1775,7 @@ struct NcEngine::Impl {
                     if(admit){
                         int e=policy->choose(active,count);
                         if(e>=0 && policy->victim(m.slot_to_expert,e)>=0){
-                            policy->submit(e,m.gpu_slot_base(policy->spare,eb),m.host_w1_p(e),
+                            policy->submit(e,m.gpu_slot_base(policy->spare,eb),m.home_w1_p(e),
                                            eb.total(),g.copy_stream,m.promo_ev);
                             --admissions.left;
                             ++stats.cache_submits;
@@ -2110,7 +2148,17 @@ struct NcEngine::Impl {
                         int old_e = m.slot_to_expert[(size_t)victim_slot];
                         if (old_e >= 0) m.expert_to_slot[(size_t)old_e] = -1;
                         m.slot_to_expert[(size_t)victim_slot] = -1;
-                        std::memcpy(g.h_promo_ring[ri], m.host_w1_p(cand), eb.total());
+                        // Exclusive tiers: write the victim into the candidate's arena slice
+                        // (its RAM copy is no longer needed) before the promotion H2D
+                        // overwrites the slot; same stream, so order is guaranteed.
+                        if (old_e >= 0 && exclusive_tiers && m.slices[(size_t)old_e].fmt == ExpertFmt::MXFP4 && m.home[(size_t)cand] >= 0) {
+                            int dst_home = m.home[(size_t)cand];
+                            cudaMemcpyAsync(m.host_arena.get() + m.slices[(size_t)dst_home].w1_off, m.gpu_slot_base(victim_slot, eb), eb.total(),
+                                            cudaMemcpyDeviceToHost, g.copy_stream);
+                            m.home[(size_t)old_e] = dst_home;
+                            m.home[(size_t)cand] = -1;
+                        }
+                        std::memcpy(g.h_promo_ring[ri], m.home_w1_p(cand), eb.total());
                         cudaMemcpyAsync(m.gpu_slot_base(victim_slot, eb),
                                         g.h_promo_ring[ri], eb.total(),
                                         cudaMemcpyHostToDevice, g.copy_stream);
@@ -2303,6 +2351,8 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
     impl_->stage_warm=opts_.stage_warm;
     impl_->cache_warm=opts_.cache_warm;
     impl_->cache_budget=opts_.cache_budget;
+    impl_->no_host_pin=opts_.no_host_pin;
+    impl_->exclusive_tiers=opts_.exclusive_tiers;
     impl_->admissions={};
     impl_->prefill=false;
     impl_->split_fast = rank<0 && opts.split_fast;

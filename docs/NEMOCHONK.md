@@ -197,6 +197,20 @@ transcripts with the cache off and on.
 polls instead of spinning. Measured on 1x RTX 3090 (Windows): idle engine CPU fell from 22.9 cores to 0.85-1.0 with
 `--cpu-idle-sleep 500`, the reply's speed unchanged.
 
+`--no-host-pin` leaves the expert host arena pageable instead of pinning it (`cudaHostRegister`), which the split
+preset does once `--stage-min` or `--cache-budget` is on. The pin is one call on the whole arena, and it has a
+ceiling: measured on a 64 GiB PC (Windows, RTX 3090), a 31.10 GiB block registers and a 31.20 GiB one fails with
+`out of memory` while 50 GiB of RAM are free. So at `--fixed-slots 160` (a 31.78 GiB arena) the split preset with
+`--stage-min 128` does not load without the flag and loads with it. At `--fixed-slots 180` (29.97 GiB, which pins)
+the greedy replies to four prompts are token for token the same pinned and pageable.
+
+`--exclusive-tiers` keeps no host copy for experts resident in VRAM: an eviction writes the victim back to host RAM,
+and the arena slice it frees is reused. Measured on 1x RTX 3090 (Windows), the split preset with
+`--stage-min 128 --cache-warm 64 --cache-budget 16` at `--fixed-slots 160`, both runs with `--no-host-pin`: the
+engine's host arena is 46.22 GiB without the flag and 31.78 GiB with it, and the greedy replies to four prompts are
+token for token the same (two runs each). The replies took 2.9-4.2 s without the flag and 2.8-5.0 s with it: about
+the same on two prompts and 15-35% longer on the two that answer the 188-token prompt.
+
 ---
 
 ## Mixed-Precision Safetensors Spec (Flash-422B / Custom Quants)

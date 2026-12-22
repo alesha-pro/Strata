@@ -58,6 +58,8 @@ struct NcEngineOpts {
     int cache_warm = 0;     // cumulative prompt heat, D2D limit per staged layer/chunk
     int cache_budget = 0;   // async admissions per Base or draft+verify step, 0 disables
     bool freeze_cache = false; // override all promotion paths, not prefill arithmetic
+    bool no_host_pin = false;  // skip cudaHostRegister of the expert host arena (pageable H2D)
+    bool exclusive_tiers = false; // VRAM residents keep no host copy; eviction writes victims back to RAM
     bool cpu_q8 = false;
     std::string expert_profile, route_trace;
     int fixed_slots = -1;

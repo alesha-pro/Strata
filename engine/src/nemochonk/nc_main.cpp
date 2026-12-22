@@ -128,6 +128,8 @@ void print_usage() {
         "  --cache-warm N         Live D2D swaps/layer/chunk (requires --stage-min; default 0)\n"
         "  --cache-budget N       Live async swaps per decode step (0..28; default 0)\n"
         "  --freeze-cache         Disable all promotions, including --stage-warm and --promote\n"
+        "  --no-host-pin          Leave the expert host arena pageable instead of pinning it\n"
+        "  --exclusive-tiers      VRAM residents keep no host copy; eviction writes them back to RAM\n"
         "  --cpu-q8               AVX2 Q8 activations for split CPU experts\n"
         "  --expert-profile FILE  Static counts, one layer prefix and 512 counts per line\n"
         "  --route-trace FILE     Record nonresident layer top-k IDs\n"
@@ -440,6 +442,8 @@ int main(int argc, char** argv) {
         else if (a == "--cache-warm") opts.cache_warm = std::stoi(nx());
         else if (a == "--cache-budget") opts.cache_budget = std::stoi(nx());
         else if (a == "--freeze-cache") opts.freeze_cache = true;
+        else if (a == "--no-host-pin") opts.no_host_pin = true;
+        else if (a == "--exclusive-tiers") opts.exclusive_tiers = true;
         else if (a == "--cpu-q8") opts.cpu_q8 = true;
         else if (a == "--expert-profile") opts.expert_profile = nx();
         else if (a == "--route-trace") opts.route_trace = nx();
