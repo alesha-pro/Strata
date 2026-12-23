@@ -6,6 +6,10 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/sm120_series.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/dflash2_ada_q4.hpp"
+#include "strata/core/q4_opt.hpp"
+#endif
 #include "s26_tsum.cuh"
 
 #if !defined(__HIPCC__)
@@ -1680,6 +1684,34 @@ bool df2_current_dev(int& dev) {
     return true;
 }
 
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_GPU_METAL)
+strata::core::Df2Q4Table df2_q4_table() {
+    static const bool ada = [] {
+        const char* v = std::getenv("STRATA_DF2_ADA_Q4");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    static const bool ampere = [] {
+        const char* v = std::getenv("STRATA_DF2_3080_Q4");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    using Table = strata::core::Df2Q4Table;
+    if ((!ada && !ampere) || !strata::core::q4_opt_enabled() || strata::emulated_cc()) return Table::standard;
+    int dev;
+    if (!df2_current_dev(dev)) return Table::standard;
+    // The same thread can alternate between devices. Cache only successful queries.
+    static thread_local int last = -1;
+    static thread_local Table card = Table::standard;
+    if (dev != last) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) { (void) cudaGetLastError(); return Table::standard; }
+        card = strata::core::df2_q4_device(p.major, p.minor, p.multiProcessorCount);
+        last = dev;
+    }
+    if ((card == Table::rtx4090 && ada) || (card == Table::rtx3080 && ampere)) return card;
+    return Table::standard;
+}
+#endif
+
 bool df2_dev_is_sm80_plus(int dev) {
     static strata::core::PerDeviceFlag<> sm80_dev;
     return sm80_dev.get(dev, [](int d) {
@@ -1958,7 +1990,13 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
 #endif
     if (mats[0].q4) {   // the Q4_0 pack: 4 warps a block when the rows allow, else 2; the rows-a-warp variants (bitwise the same results) by matrix size
         static const int tune4 = [] { const char* e = std::getenv("STRATA_DF2_GEMM4"); return e ? std::atoi(e) : 0; }();   // 0: the table; 1: 8 rows a warp as before; 10 and up: that variant for every matrix (bench / A/B)
-        int v4 = g_gemm_variant != 0 ? g_gemm_variant : tune4 >= 10 ? tune4 : tune4 != 0 ? 1 : DF2_Q4_AUTO(rows);
+        int v4 = g_gemm_variant != 0 ? g_gemm_variant : tune4 >= 10 ? tune4 : tune4 != 0 ? 1 : 0;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
+        if (v4 == 0)
+            v4 = strata::core::df2_q4_variant(df2_q4_table(), n_in, ncols, mats[0].n_out,
+                                               n > 1 ? mats[1].n_out : -1, n > 2 ? mats[2].n_out : -1);
+#endif
+        if (v4 == 0) v4 = DF2_Q4_AUTO(rows);
 #define DF2_ROWS4_CASE(V, W, R, U) case V: gemm4_rows_kernel<W, R, U><<<(rows / 8) * (8 / R) / W, W * 32, 0, st>>>(segs, xqp, xd, n_in, ncols); break;
         switch (v4) {
             DF2_ROWS4_CASE(10, 4, 4, 2)
