@@ -24,6 +24,7 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/head_mmvq.hpp"
 #include "w2_3090.cuh"
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/dp4a.hpp"
@@ -36,6 +37,7 @@
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/q4_opt.hpp"
+#include "strata/core/per_device_flag.hpp"
 #include "s26_tsum.cuh"
 #if !defined(__HIPCC__)
 #include "q8_1_il.cuh"
@@ -2629,6 +2631,7 @@ __global__ void native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w
     }
 }
 
+int g_tune_rows = 0;   // native_mmvq_il_tune (tests, benchmarks): rows a warp for every shape (0: the table)
 int g_il_pf = -1;   // native_mmvq_il_pf (tests, benchmarks): the variant for every launch; -1: STRATA_MMVQ_IL_PF
 int il_pf_env() {
     static const int env = [] { const char* v = std::getenv("STRATA_MMVQ_IL_PF"); return v ? std::atoi(v) : 0; }();
@@ -2636,15 +2639,43 @@ int il_pf_env() {
 }
 int il_pf_table(int type, int ncols, int n_out);   // the sm_80 table below: pf << 4 | rows, 0 = today's kernel and table
 int il_pf_86_q4(int type, int ncols, int n_out);   // the sm_86 Qwen4 cells below (default with the Qwen4 path; =0 off)
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+bool ampere_q6_head_enabled() {
+    static const bool enabled = [] {
+        const char* wide = std::getenv("STRATA_MMVQ_IL_WIDE");
+        if (wide && wide[0] == '0') return false;
+        const char* v = std::getenv("STRATA_3080_HEAD_IL");
+        return v && v[0] == '1' && v[1] == '\0' && !strata::emulated_cc();
+    }();
+    if (!enabled || g_tune_rows != 0) return false;
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    static strata::core::PerDeviceFlag<> match;
+    return match.get(device, [](int d) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, d) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        return ampere_q6_head_device(p.major, p.minor, p.multiProcessorCount);
+    });
+}
+#endif
+
 // the variant of one launch (g_il_pf, else STRATA_MMVQ_IL_PF: 0 / unset today's kernel, 1 the measured table, 2-6 that
 // variant for every type and shape), and with the table its rows a warp (0: the rows table's)
-int il_pf_for(int type, int ncols, int n_out, int* rows) {
+int il_pf_for(int type, int n_in, int ncols, int n_out, int* rows) {
     *rows = 0;
     if (g_il_pf >= 0) return g_il_pf;
     static const bool env_set = std::getenv("STRATA_MMVQ_IL_PF") != nullptr;
     if (!env_set) {   // unset: the sm_86 Qwen4 cells (0 elsewhere: today's kernel)
         const int t = il_pf_86_q4(type, ncols, n_out);
         *rows = t & 15;
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        if (t == 0x02) {  // existing Q4 path, variant 0, two rows per warp
+            const int pf = ampere_q6_head_prefetch(type, n_in, n_out, ncols);
+            if (pf && ampere_q6_head_enabled()) return pf;
+        }
+#else
+        (void) n_in;
+#endif
         return t >> 4;
     }
     const int env = il_pf_env();
@@ -2774,7 +2805,7 @@ void launch_il(const void* weights, const void* x_il, float* y, int n_in, int n_
 template <typename I>
 void launch_il_rows(int r, const void* weights, const void* x_il, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     int pf_rows = 0;
-    const int pf = il_pf_for(I::F::TYPE, ncols, n_out, &pf_rows);
+    const int pf = il_pf_for(I::F::TYPE, n_in, ncols, n_out, &pf_rows);
     if (pf_rows != 0) r = pf_rows;   // the pf table measured its rows with its kernel
     if (ncols > 4 && r == 4) r = 2;   // 5..8 columns: 1 or 2 rows a warp
     switch (r) {
@@ -4650,7 +4681,6 @@ int il_pf_86_q4(int type, int ncols, int n_out) {
         if (t.type == type) return t.v[ncols - 2][cls];
     return 0;
 }
-int g_tune_rows = 0;   // native_mmvq_il_tune (tests, benchmarks): rows a warp for every shape (0: the table)
 }  // namespace
 void native_mmvq_il_tune(int rows) { g_tune_rows = rows; }
 void native_mmvq_il_pf(int pf) { g_il_pf = pf; }
@@ -4689,25 +4719,22 @@ bool il_arch_ok() {
 }
 }  // namespace
 
+static bool prefer_dense_i8_tc(int type, int ncols, int n_out) {
+    return g_tune_rows == 0 && n_out >= 1024 && ncols >= dense_i8_tc_min_t() &&
+           dense_i8_tc_type_ok(type) && dense_i8_tc_decode_enabled();
+}
+
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
     if (ncols < 1 || ncols > 8 || !g_multi_exact || !il_arch_ok()) return false;
     // When coalesced INT8 Tensor Core dense GEMM covers this shape (T >= min_t, n_out >= 1024), decline native_mmvq_il
     // so callers skip the redundant q8_1_interleave launch and dispatch straight into dense_i8_tc_mmvq via native_mmvq.
-    if (g_tune_rows == 0 && n_out >= 1024 && ncols >= dense_i8_tc_min_t() &&
-        dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
-        return false;
-    }
+    if (prefer_dense_i8_tc(ggml_type, ncols, n_out)) return false;
     return (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out)) != 0 &&
            (ggml_type == 23 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 11);
 }
 
-void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
-                    int n_out, int ncols, void* stream) {
-    if (!native_mmvq_il_supported(ggml_type, ncols, n_out)) {
-        native_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
-        return;
-    }
-    const int r = g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out);
+static void launch_interleaved_rows(int r, int ggml_type, const void* weights, const void* x_q8_1,
+                                    const void* x_il, float* y, int n_in, int n_out, int ncols, void* stream) {
     strata::dispatch::kernel(strata::dispatch::kDense, 10 + r, ggml_type, n_in, n_out, ncols);   // BW-MEASURE: the interleaved MMVQ, r rows a warp
     validate_shape(n_in, ncols, QK);
     validate_pointer(weights);
@@ -4724,6 +4751,59 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
     case 11: launch_il_rows<IlQ3K>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
     }
     launch_check();
+}
+
+void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
+                    int n_out, int ncols, void* stream) {
+    if (!native_mmvq_il_supported(ggml_type, ncols, n_out)) {
+        native_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
+        return;
+    }
+    const int r = g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out);
+    launch_interleaved_rows(r, ggml_type, weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream);
+}
+
+static int ada_q6_head_rows(int type, int n_in, int n_out, int ncols) {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
+    static const bool enabled = [] {
+        const char* value = std::getenv("STRATA_SM89_Q6_HEAD_IL");
+        return value && value[0] == '1' && value[1] == '\0' && strata::core::q4_opt_enabled() &&
+               !strata::emulated_cc() && il_89_opt_in() && il_env_on("STRATA_MMVQ_IL_WIDE");
+    }();
+    if (!enabled || !g_multi_exact || g_tune_rows != 0) return 0;
+    const int rows = ada_q6_head_shape_rows(type, n_in, n_out, ncols);
+    if (!rows || prefer_dense_i8_tc(type, ncols, n_out)) return 0;
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess) return 0;
+    static thread_local int last_device = -1;
+    static thread_local bool supported = false;
+    if (device != last_device) {
+        int major = 0, minor = 0, sms = 0;
+        supported = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) == cudaSuccess &&
+                    major == 8 && minor == 9 && sms == 128;
+        last_device = device;
+    }
+    if (supported) return rows;
+#else
+    (void) type; (void) n_in; (void) n_out; (void) ncols;
+#endif
+    return 0;
+}
+
+void native_head_mmvq(int type, const void* weights, const void* x_q8_1, void* x_il, float* y,
+                      int n_in, int n_out, int ncols, bool allow_il, void* stream) {
+    if (allow_il) {
+        const int rows = ada_q6_head_rows(type, n_in, n_out, ncols);
+        if (rows || native_mmvq_il_supported(type, ncols, n_out)) {
+            if (ncols >= 2) native_q8_1_interleave(x_q8_1, x_il, n_in, ncols, stream);
+            if (rows) launch_interleaved_rows(rows, type, weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream);
+            else native_mmvq_il(type, weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream);
+            return;
+        }
+    }
+    native_mmvq(type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
 #else  // HIP: no interleaved path

@@ -65,6 +65,7 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/head_mmvq.hpp"
 #include "strata/kernels/megakernel.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
 #include "strata/kernels/vhead_q6k16.hpp"
@@ -3998,20 +3999,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         const int CT = std::min(HT - c0, kFusedGrMaxT);
                         const uint8_t* xc = xq_ + (size_t) c0 * (N / 32) * 36;
                         float* const hc = hl + (size_t) c0 * (size_t) n_vocab_;
-                        if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), CT, (int) n_vocab_)) {
-                            if (CT >= 2) strata::kernels::native_q8_1_interleave(xc, xil_, (int) N, CT, cs);
-                            strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xc, xil_, hc, (int) N,
-                                                            (int) n_vocab_, CT, cs);
-                        } else {
-                            native_mmvq(head_->type(), head_->weights(), xc, hc, (int) N, (int) n_vocab_, CT, cs);
-                        }
+                        strata::kernels::native_head_mmvq(head_->type(), head_->weights(), xc, xil_, hc, (int) N,
+                                                          (int) n_vocab_, CT, g_mmvq_il(), cs);
                     }
-                } else if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
-                    if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs);
-                    strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,
-                                                    (int) n_vocab_, (int) HT, cs);
                 } else {
-                    native_mmvq(head_->type(), head_->weights(), xq_, hl, (int) N, (int) n_vocab_, HT, cs);
+                    strata::kernels::native_head_mmvq(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,
+                                                      (int) n_vocab_, (int) HT, g_mmvq_il(), cs);
                 }
             } catch (const std::exception& e) {
                 err = std::string("verify head: ") + e.what();
