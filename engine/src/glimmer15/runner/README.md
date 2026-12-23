@@ -202,7 +202,7 @@ it to `glimmer_serve.py` or `glimmer_runner`. The number must be a positive
 multiple of 64. Use `--kv-type q4` to reduce RAM and GPU memory further; Q4
 changes values, while keys remain INT8. The option is off by default. Local KV,
 model weights and the draft model stay on the GPU. CUDA Graph uses the same
-stable allocations. No separate VRAM staging buffers are allocated.
+stable allocations. Without `--kv-stage`, no separate VRAM staging buffer is allocated.
 
 For example, add `--max-ctx 262144 --kv-type q4 --kv-offload 32768` to a
 working GGUF server command. The runner reports the pinned KV allocation;
@@ -217,3 +217,25 @@ not establish 128K/256K retrieval quality, peak memory, cancellation behavior,
 or long-context performance. Do not raise client limits or replace a working
 server until those are measured on the intended system. Remove the option to
 return to GPU-only KV.
+
+For experimental staging, also pass `--kv-stage prefill` or `--kv-stage all`.
+The latter stages for decode as well. A single shared GPU buffer holds one
+layer of offloaded KV; its size is reported and included in `--vram-budget`.
+At Q4, 32K on GPU and a 128K allocation, this buffer uses about 40 MiB; at
+256K it uses about 93 MiB. Staging copies only live blocks, preserves split
+order and requires `--kv-offload`. Both modes remain opt-in.
+
+One A/B test on an RTX 3060, IQ2_S GGUF, Q4 KV, DFlash, no control vector,
+prefill width 256, and a 130,198-token cold prompt measured 310 to 643 prefill
+tokens/s and 46.6 to 52.0 decode tokens/s with `--kv-stage all`. Both runs
+produced the same tokens, including on a repeated prompt using prefix cache.
+VRAM was 11,539 versus 11,581 MiB in sampled `nvidia-smi` readings.
+
+In another test on the same GPU and model, a 255,198-token prompt reused
+65,164 cached tokens. Prefill of the remaining tokens took 1,517 seconds
+without staging and 402 seconds with staging, both with width 256. Decode was
+26.0 and 27.5 tokens/s, respectively. The generated tokens matched. A later
+repeat with 255,197 cached tokens returned all three test facts in the final
+answer. With staging, sampled VRAM was 11,633 MiB. This width was forced
+without `--vram-budget`; its conservative estimate rejects it at 12G. These
+are single runs of synthetic prompts, not general performance guarantees.

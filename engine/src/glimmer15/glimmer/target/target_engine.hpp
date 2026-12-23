@@ -39,6 +39,8 @@ struct Workspace {
     bool packed=false; // with split8, 4-bit global keys and values
     void* offloaded[52]{}; // mapped pinned global KV, when enabled
     int gpu_kv_positions=0;
+    void* stage_kv=nullptr; // optional shared one-layer staging buffer
+    int stage_min_rows=0;
 };
 enum class Op { qkvg,o,gate_up,down,head };
 // Adapter enqueues only. Input x,z are compact [rows,width]. Write BF16 Q,K,V,

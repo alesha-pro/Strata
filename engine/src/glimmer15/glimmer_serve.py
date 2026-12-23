@@ -70,7 +70,7 @@ class Runner:
             cmd.append("--gpu-embed")
         if getattr(args, "no_draft", False):
             cmd.append("--no-draft")
-        for flag in ("cvec", "cvec_scale", "cvec_layers", "gguf", "draft_gguf", "kv_type", "vram_budget", "kv_offload"):
+        for flag in ("cvec", "cvec_scale", "cvec_layers", "gguf", "draft_gguf", "kv_type", "vram_budget", "kv_offload", "kv_stage"):
             value = getattr(args, flag, None)
             if value is not None:
                 cmd.extend(["--" + flag.replace("_", "-"), str(value)])
@@ -309,6 +309,7 @@ def main():
     parser.add_argument("--draft-gguf", type=Path, help="DFlash-2 Q4_K instead of packed-int4-assistant")
     parser.add_argument("--no-draft", action="store_true", help="GGUF target alone, saves about 2.2 GiB")
     parser.add_argument("--kv-type", choices=("q4", "int8", "auto"), help="Global KV cache. int8 by default for GGUF, q4 for packed INT4")
+    parser.add_argument("--kv-stage", choices=("prefill", "all"), help="Experimental GPU staging for offloaded KV")
     parser.add_argument("--kv-offload", type=int, help="Experimental: keep this many global KV positions on GPU, rest in pinned RAM (multiple of 64)")
     parser.add_argument("--vram-budget", help="Fit the KV type and prefill width, for example 12G")
     parser.add_argument("--gpu-embed", action="store_true", help="Keep GGUF token embeddings on each device")

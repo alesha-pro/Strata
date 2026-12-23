@@ -20,7 +20,7 @@ struct Rig {
     B *dq,*dk,*dv,*dg,*out;
     int *pos,*error;
     char* kv;
-    char *host=nullptr,*mapped=nullptr;
+    char *host=nullptr,*mapped=nullptr,*staging=nullptr;
     int gpu_positions=0;
     Mean* sums;
     static constexpr int cells=(48<<20)/sizeof(Mean);
@@ -47,12 +47,12 @@ struct Rig {
             check(cudaHostGetDevicePointer(&mapped,host,0));
         }
     }
-    ~Rig(){for(void* p:{(void*)dq,(void*)dk,(void*)dv,(void*)dg,(void*)out,(void*)pos,(void*)error,(void*)sums,(void*)kv})cudaFree(p);if(host)cudaFreeHost(host);}
+    ~Rig(){for(void* p:{(void*)dq,(void*)dk,(void*)dv,(void*)dg,(void*)out,(void*)pos,(void*)error,(void*)sums,(void*)kv})cudaFree(p);if(staging)cudaFree(staging);if(host)cudaFreeHost(host);}
     Attention view(){
         int unit=256;
         if(global)while(unit*128<capacity)unit*=2;
         Attention a{kv,pos,error,heads,capacity,unit,global,packed};
-        a.host_kv=mapped;a.gpu_positions=gpu_positions;return a;
+        a.host_kv=mapped;a.gpu_positions=gpu_positions;a.staging=staging;return a;
     }
     // Queries may come from other rows than the keys.
     void step(int at,int m,int query=-1){
@@ -148,36 +148,68 @@ struct Rig {
 int main(int c,char** v)try{
     if(c>1 && !std::strcmp(v[1],"offload")){
         for(bool packed:{false,true}){
-            Rig gpu(32,true,192,packed),host(32,true,192,packed,64);
+            Rig gpu(32,true,192,packed),host(32,true,192,packed,64),staged(32,true,192,packed,64);
+            staged.staging=device<char>(size_t((192-64)/32)*staged.groups*staged.block());
             size_t row=32*128;
             auto compare=[&](int at,int width){
-                gpu.step(at,width);host.step(at,width);
-                std::vector<B> a(width*row),b(width*row);
+                gpu.step(at,width);host.step(at,width);staged.step(at,width);
+                std::vector<B> a(width*row),b(width*row),c(width*row);
                 check(cudaMemcpy(a.data(),gpu.out,a.size()*sizeof(B),cudaMemcpyDeviceToHost));
                 check(cudaMemcpy(b.data(),host.out,b.size()*sizeof(B),cudaMemcpyDeviceToHost));
+                check(cudaMemcpy(c.data(),staged.out,c.size()*sizeof(B),cudaMemcpyDeviceToHost));
                 if(std::memcmp(a.data(),b.data(),a.size()*sizeof(B)))throw std::runtime_error("offloaded attention differs");
+                if(std::memcmp(a.data(),c.data(),a.size()*sizeof(B)))throw std::runtime_error("staged attention differs");
             };
             compare(0,64);compare(64,64);compare(128,16);
             // Rejected rows are overwritten after a partial speculative commit.
             compare(133,16);compare(149,16);
             // Replay the same attention graph with a dynamically updated position.
-            cudaGraph_t graph;cudaGraphExec_t exec;cudaStream_t st;
-            check(cudaStreamCreate(&st));
-            check(cudaStreamBeginCapture(st,cudaStreamCaptureModeGlobal));
-            attention8(host.view(),1,host.dq,host.dk,host.dv,host.dg,host.out,host.sums,Rig::cells,st);
-            check(cudaStreamEndCapture(st,&graph));check(cudaGraphInstantiate(&exec,graph,nullptr,nullptr,0));
-            for(int at:{63,64,65,159}){
-                gpu.step(at,1);host.step(at,1);
-                // step quantizes q in place; reload input before replay.
-                check(cudaMemcpy(host.dq,&host.q[size_t(at)*row],row*sizeof(B),cudaMemcpyHostToDevice));
-                check(cudaGraphLaunch(exec,st));check(cudaStreamSynchronize(st));
-                std::vector<B> a(row),b(row);
-                check(cudaMemcpy(a.data(),gpu.out,row*sizeof(B),cudaMemcpyDeviceToHost));
-                check(cudaMemcpy(b.data(),host.out,row*sizeof(B),cudaMemcpyDeviceToHost));
-                if(std::memcmp(a.data(),b.data(),row*sizeof(B)))throw std::runtime_error("offloaded graph differs");
+            for(Rig* target:{&host,&staged}){
+                cudaGraph_t graph;cudaGraphExec_t exec;cudaStream_t st;
+                check(cudaStreamCreate(&st));
+                check(cudaStreamBeginCapture(st,cudaStreamCaptureModeGlobal));
+                attention8(target->view(),1,target->dq,target->dk,target->dv,target->dg,target->out,target->sums,Rig::cells,st);
+                check(cudaStreamEndCapture(st,&graph));check(cudaGraphInstantiate(&exec,graph,nullptr,nullptr,0));
+                for(int at:{63,64,65,159}){
+                    gpu.step(at,1);target->step(at,1);
+                    // step quantizes q in place; reload input before replay.
+                    check(cudaMemcpy(target->dq,&target->q[size_t(at)*row],row*sizeof(B),cudaMemcpyHostToDevice));
+                    check(cudaGraphLaunch(exec,st));check(cudaStreamSynchronize(st));
+                    std::vector<B> a(row),b(row);
+                    check(cudaMemcpy(a.data(),gpu.out,row*sizeof(B),cudaMemcpyDeviceToHost));
+                    check(cudaMemcpy(b.data(),target->out,row*sizeof(B),cudaMemcpyDeviceToHost));
+                    if(std::memcmp(a.data(),b.data(),row*sizeof(B)))throw std::runtime_error("offloaded graph differs");
+                }
+                cudaGraphExecDestroy(exec);cudaGraphDestroy(graph);cudaStreamDestroy(st);
             }
-            cudaGraphExecDestroy(exec);cudaGraphDestroy(graph);cudaStreamDestroy(st);
             std::printf("offload parity %s passed\n",packed?"q4":"int8");
+        }
+        return 0;
+    }
+    if(c>1 && !std::strcmp(v[1],"offload-bench")){
+        const int n=131072,keep=32768,at=100000;
+        for(int rows:{16,256}){
+            Rig a(32,true,4096,true);cudaFree(a.kv);
+            a.capacity=n;a.gpu_positions=keep;
+            a.kv=device<char>(size_t(keep/32)*a.groups*a.block());
+            size_t bytes=size_t((n-keep)/32)*a.groups*a.block();
+            check(cudaHostAlloc(&a.host,bytes,cudaHostAllocMapped));std::memset(a.host,0,bytes);
+            check(cudaHostGetDevicePointer(&a.mapped,a.host,0));
+            char* stage=device<char>(bytes);
+            a.step(0,rows);check(cudaMemcpy(a.pos,&at,4,cudaMemcpyHostToDevice));
+            cudaStream_t st;check(cudaStreamCreate(&st));
+            cudaEvent_t x,y;check(cudaEventCreate(&x));check(cudaEventCreate(&y));
+            for(bool staging:{false,true}){
+                a.staging=staging?stage:nullptr;
+                for(int i=0;i<5;i++)attention8(a.view(),rows,a.dq,a.dk,a.dv,a.dg,a.out,a.sums,Rig::cells,st);
+                check(cudaStreamSynchronize(st));
+                check(cudaEventRecord(x,st));
+                for(int i=0;i<10;i++)attention8(a.view(),rows,a.dq,a.dk,a.dv,a.dg,a.out,a.sums,Rig::cells,st);
+                check(cudaEventRecord(y,st));check(cudaEventSynchronize(y));float ms;
+                check(cudaEventElapsedTime(&ms,x,y));
+                std::printf("offload-bench rows=%d position=%d staged=%d ms=%.3f\n",rows,at,int(staging),ms/10);
+            }
+            a.staging=nullptr;cudaFree(stage);cudaEventDestroy(x);cudaEventDestroy(y);cudaStreamDestroy(st);
         }
         return 0;
     }

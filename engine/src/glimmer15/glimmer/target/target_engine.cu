@@ -94,6 +94,7 @@ void Engine::shadow(int m,cudaStream_t s,bool output) {
         if(w.split8){
             Attention a{w.keys[i],kv.pos,kv.error,c.heads,c.bucket,kv.global?w.split8:256,kv.global,w.packed&&kv.global};
             a.host_kv=w.offloaded[i];a.gpu_positions=w.gpu_kv_positions;
+            if(w.stage_min_rows&&m>=w.stage_min_rows)a.staging=w.stage_kv;
             attention8(a,m,w.q,w.k,w.v,w.gate,stop?nullptr:w.x,reinterpret_cast<Mean*>(w.partial),w.cells,s,
                        [&](const Means& p){return linear.gather(m,w,p,s);});
         }else if(m>128)prefill_attention(kv,m,c.chunk,w,z,s);

@@ -39,6 +39,7 @@ struct Attention {
     int first=0;          // first split of this launch
     void* host_kv=nullptr; // mapped pinned storage after gpu_positions
     int gpu_positions=0; // 64-position aligned boundary
+    void* staging=nullptr; // optional GPU copy of live host_kv
     __host__ __device__ int groups()const{return heads==32?2:1;}
     __host__ __device__ int size()const{return heads/groups();}
     __host__ __device__ int splits()const{
