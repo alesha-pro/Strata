@@ -111,7 +111,7 @@ template<bool Packed> __global__ void encode(Attention a,B* q,const B* k,const B
         if(!l)out.scale=scale*0.12751743f;
         return;
     }
-    auto& out=static_cast<std::conditional_t<Packed,KVPacked,KVBlock>*>(a.kv)[a.block(t,g)];
+    auto& out=*a.ptr<std::conditional_t<Packed,KVPacked,KVBlock>>(t,g);
     int s=t%32;
     #pragma unroll
     for(int j=0;j<4;j++){
@@ -204,7 +204,7 @@ template<bool Packed> __global__ __launch_bounds__(32*crowd,2) void attend(Atten
     }
     auto fetch=[&](int at,int k){
         for(int b=0;b<2;b++){
-            auto src=reinterpret_cast<const uint4*>(static_cast<const Block*>(a.kv)+a.block(at+32*b,g));
+            auto src=reinterpret_cast<const uint4*>(a.ptr<const Block>(at+32*b,g));
             uint4* dst;
             if constexpr(Packed)dst=reinterpret_cast<uint4*>(compact+b);
             else dst=reinterpret_cast<uint4*>(&stage[k][b]);
