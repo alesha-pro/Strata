@@ -37,12 +37,20 @@ struct Attention {
     bool global;
     bool packed=false;    // KVPacked
     int first=0;          // first split of this launch
+    void* host_kv=nullptr; // mapped pinned storage after gpu_positions
+    int gpu_positions=0; // 64-position aligned boundary
+    void* staging=nullptr; // optional GPU copy of live host_kv
     __host__ __device__ int groups()const{return heads==32?2:1;}
     __host__ __device__ int size()const{return heads/groups();}
     __host__ __device__ int splits()const{
         return global?(capacity+split-1)/split:window/split+2;
     }
     __host__ __device__ int block(int t,int g)const{return (global?t:t%ring8)/32*groups()+g;}
+    template<class T> __device__ T* ptr(int t,int g)const{
+        return host_kv && t>=gpu_positions
+            ? static_cast<T*>(host_kv)+(t-gpu_positions)/32*groups()+g
+            : static_cast<T*>(kv)+block(t,g);
+    }
 };
 // Sum of the probabilities of a split and the mean of its values, in the
 // order of mean_index().

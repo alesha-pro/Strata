@@ -129,14 +129,17 @@ if(GLIMMER_CUDA)
         DEPENDS tests/test_gguf.cu gguf.o linear.o tp_collectives.o glimmer_weights)
       add_custom_target(gguf_parity ALL DEPENDS check_gguf)
       add_test(NAME gguf_parity COMMAND ${CMAKE_CURRENT_BINARY_DIR}/check_gguf)
-      add_custom_command(OUTPUT test_attention
-        COMMAND ${NVCC} ${flags} -O3 -Xcompiler=-fopenmp -L${bin}/../lib ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_attention.cu attn_int8.o -lgomp -o test_attention
-        DEPENDS tests/test_attention.cu attn_int8.o)
-      add_dependencies(gguf_parity attention_int8)
-      add_custom_target(attention_int8 DEPENDS test_attention)
-      add_test(NAME attention_int8 COMMAND ${CMAKE_CURRENT_BINARY_DIR}/test_attention)
     endif()
   endif()
+  add_custom_command(OUTPUT test_attention
+    COMMAND ${NVCC} ${flags} -O3 -Xcompiler=-fopenmp -L${bin}/../lib ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_attention.cu attn_int8.o -lgomp -o test_attention
+    DEPENDS tests/test_attention.cu attn_int8.o)
+  add_custom_target(attention_int8 ALL DEPENDS test_attention)
+  if(TARGET gguf_parity)
+    add_dependencies(gguf_parity attention_int8)
+  endif()
+  add_test(NAME attention_int8 COMMAND ${CMAKE_CURRENT_BINARY_DIR}/test_attention)
+  add_test(NAME attention_offload COMMAND ${CMAKE_CURRENT_BINARY_DIR}/test_attention offload)
   add_custom_command(OUTPUT glimmer_runner
     COMMAND ${NVCC} ${flags} ${gguf_flags} -O3 -Xcompiler=-fopenmp -L${bin}/../lib ${CMAKE_CURRENT_SOURCE_DIR}/runner/glimmer_runner.cu
       linear.o ${c_objects} ${inference_objects} $<TARGET_FILE:glimmer_weights> $<TARGET_FILE:glimmer_host> -lgomp -lcrypto ${lt_link} -o glimmer_runner

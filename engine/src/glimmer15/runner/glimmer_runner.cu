@@ -168,6 +168,14 @@ struct Arena {
     std::unique_ptr<gguf::Compute> native;
 #endif
     void *pinned=nullptr;
+    vector<void*> host_allocations;
+    void* mapped(size_t bytes){
+        void *host=nullptr,*device=nullptr;
+        CU(cudaHostAlloc(&host,bytes,cudaHostAllocMapped|cudaHostAllocPortable));
+        host_allocations.push_back(host);
+        CU(cudaHostGetDevicePointer(&device,host,0));
+        return device;
+    }
     size_t bytes=0;
     template<class T> T *alloc(size_t n,const T *src=nullptr){
         T *q=nullptr;CU(cudaMalloc(&q,n*sizeof(T)));ptr.push_back(q);
@@ -221,7 +229,7 @@ struct Arena {
         CU(cudaHostGetDevicePointer(&device,pinned,0));
         return {{a.n,a.k,0,30},device,nullptr};
     }
-    ~Arena(){for(auto p:ptr)cudaFree(p);if(pinned)cudaFreeHost(pinned);}
+    ~Arena(){for(auto p:ptr)cudaFree(p);for(auto p:host_allocations)cudaFreeHost(p);if(pinned)cudaFreeHost(pinned);}
 };
 struct Mesh {
     int nr,na;
@@ -398,6 +406,24 @@ struct Rank: t::Linear {
         // Four-bit global KV costs more accuracy than the IQ weights' own
         // arithmetic. GGUF runs default to 8 bits, --kv-type q4 packs the values.
         w.wide_kv=getenv("GLIMMER_KV")?string(getenv("GLIMMER_KV"))=="int8":tiles;
+        int gpu_kv=env("GLIMMER_KV_GPU_POSITIONS",0);
+        require(!gpu_kv||(tiles&&n==1&&gpu_kv>=64&&gpu_kv%64==0),
+                "KV offload requires GGUF, one GPU, and a 64-aligned GPU capacity");
+        w.gpu_kv_positions=gpu_kv;
+        w.stage_min_rows=env("GLIMMER_KV_STAGE_MIN_ROWS",0);
+        require(w.stage_min_rows>=0&&(!w.stage_min_rows||gpu_kv),"KV staging requires KV offload");
+        if(gpu_kv){
+            size_t positions=(capacity+63)/64*64;
+            size_t remote=positions>size_t(gpu_kv)?positions-gpu_kv:0;
+            size_t host_bytes=13*remote/32*(kv/128)*(w.wide_kv?sizeof(t::KVBlock):sizeof(t::KVPacked));
+            cerr<<"experimental mapped KV offload: GPU positions "<<gpu_kv
+                <<", pinned KV "<<host_bytes<<" bytes (excluding snapshots)\n";
+            if(w.stage_min_rows&&remote){
+                size_t stage_bytes=host_bytes/13;
+                w.stage_kv=mem.alloc<char>(stage_bytes);
+                cerr<<"experimental KV staging: "<<stage_bytes<<" GPU bytes, minimum rows "<<w.stage_min_rows<<"\n";
+            }
+        }
         if(tiles){
             w.packed=!w.wide_kv;
             w.split8=256;
@@ -442,8 +468,13 @@ struct Rank: t::Linear {
             cfg.layers[j]={norm("input"),norm("post_attention"),norm("pre_feedforward"),norm("post_feedforward")};
             if(w.split8){
                 int positions=j%4==3?(capacity+63)/64*64:t::ring8;
-                size_t blocks=size_t(positions/32)*(kv/128);
+                int on_gpu=j%4==3&&gpu_kv?std::min(positions,gpu_kv):positions;
+                size_t blocks=size_t(on_gpu/32)*(kv/128);
                 w.keys[j]=j%4==3&&w.packed?(void*)mem.alloc<t::KVPacked>(blocks):mem.alloc<t::KVBlock>(blocks);
+                if(on_gpu<positions){
+                    size_t host_blocks=size_t((positions-on_gpu)/32)*(kv/128);
+                    w.offloaded[j]=mem.mapped(host_blocks*(w.packed?sizeof(t::KVPacked):sizeof(t::KVBlock)));
+                }
                 continue;
             }
             size_t bytes=(j%4==3?size_t(capacity)*(w.wide_kv?144:80):t::ring*256)*kv/128;
@@ -1255,22 +1286,35 @@ void fit_memory(const Weights& wt,const Weights& dr,int devices,int capacity,con
     }
     const bool draft=!dr.matrices().empty(),forced=getenv("GLIMMER_KV")&&string(getenv("GLIMMER_KV"))!="auto";
     auto need=[&](bool wide,int batch){
-        double kv=double(capacity)*(wide?6968:5512)+39.*t::ring8*536;
+        int gpu_kv=env("GLIMMER_KV_GPU_POSITIONS",0);
+        int positions=(capacity+63)/64*64;
+        double kv=double(gpu_kv?std::min(positions,gpu_kv):capacity)*(wide?6968:5512)+39.*t::ring8*536;
+        if(gpu_kv&&env("GLIMMER_KV_STAGE_MIN_ROWS",0))
+            kv+=double(std::max(0,positions-gpu_kv))*(wide?536:424);
         double rows=double(batch)*(2.*(2*H+3*I+2*4096+2*256+5*H)+(draft?10.*H:0)+(devices>1?8.*H:0));
         double fixed=(24+48+16+14)*1048576.+(draft?48.*1048576:0);
         return ((weights+kv)/devices+rows+fixed)/1048576+(draft?755:685);
     };
+    int requested=env("GLIMMER_PREFILL",0);
+    require(!requested||requested==16||requested==64||requested==128||requested==256||requested==512,
+            "invalid prefill width");
+    // Widths below 128 are estimated conservatively as 128. When a width is
+    // forced, never estimate a smaller one and then allocate the forced one.
+    int estimate_width=requested?std::max(128,requested):0;
     for(int batch:{512,256,128})for(bool wide:{true,false}){
+        if(estimate_width&&batch!=estimate_width)continue;
         if(forced&&wide!=(string(getenv("GLIMMER_KV"))=="int8"))continue;
         if(need(wide,batch)>usable)continue;
         setenv("GLIMMER_KV",wide?"int8":"q4",1);
         setenv("GLIMMER_PREFILL",std::to_string(batch).c_str(),0);
         cerr<<"vram budget "<<int(budget)<<" MiB: context "<<capacity<<", global KV "<<(wide?"int8":"q4")
-            <<", prefill "<<batch<<", estimated "<<int(need(wide,batch))<<" MiB\n";
+            <<", prefill "<<(requested?requested:batch)<<", estimated "<<int(need(wide,batch))<<" MiB\n";
         return;
     }
-    throw std::runtime_error("needs about "+std::to_string(int(need(false,128)))+" MiB per GPU for context "+
-                             std::to_string(capacity)+", lower --max-ctx or use a smaller quantization");
+    bool minimum_wide=forced&&string(getenv("GLIMMER_KV"))=="int8";
+    throw std::runtime_error("needs about "+std::to_string(int(need(minimum_wide,estimate_width?estimate_width:128)))+
+                             " MiB per GPU for context "+std::to_string(capacity)+
+                             ", lower --max-ctx or use a smaller quantization");
 }
 #endif
 int main(int argc,char** argv){
@@ -1298,6 +1342,17 @@ int main(int argc,char** argv){
                 string kind=argv[i];
                 require(kind=="q4"||kind=="int8"||kind=="auto","--kv-type is q4, int8 or auto");
                 setenv("GLIMMER_KV",kind.c_str(),1);
+            }else if(key=="--kv-offload"){
+                require(++i<argc,"missing --kv-offload value");
+                size_t used=0;int positions=std::stoi(argv[i],&used);
+                require(used==strlen(argv[i])&&positions>=64&&positions%64==0,
+                        "--kv-offload takes a positive 64-aligned GPU position count");
+                setenv("GLIMMER_KV_GPU_POSITIONS",std::to_string(positions).c_str(),1);
+            }else if(key=="--kv-stage"){
+                require(++i<argc,"missing --kv-stage value");
+                string mode=argv[i];
+                require(mode=="prefill"||mode=="all","--kv-stage is prefill or all");
+                setenv("GLIMMER_KV_STAGE_MIN_ROWS",mode=="all"?"1":"32",1);
             }else if(key=="--vram-budget"){
                 require(++i<argc,"missing --vram-budget value");
                 size_t used=0;
@@ -1323,7 +1378,7 @@ int main(int argc,char** argv){
         if(serve?argc!=2:(argc!=3&&argc!=8)){
             cerr<<"glimmer_runner MODEL_ROOT PLAN.txt | MODEL_ROOT 1|2|4|hybrid serial|graph|eager a8|mix|qad|a16 fp32|bf16 TOKENS IDS.json\n"
                 <<"glimmer_runner MODEL_ROOT --serve-stdio [--gpus 1|2|4] [--capacity N]\n"
-                <<"GGUF: --gguf FILE [--draft-gguf FILE | --no-draft] [--max-ctx N] [--kv-type q4|int8|auto] [--vram-budget 12G]\n"
+                <<"GGUF: --gguf FILE [--draft-gguf FILE | --no-draft] [--max-ctx N] [--kv-type q4|int8|auto] [--vram-budget 12G] [--kv-offload GPU_POSITIONS] [--kv-stage prefill|all]\n"
                 <<"Options: [--cvec FILE.gguf] [--cvec-scale S] [--cvec-layers FIRST:LAST]\n";
             return 2;
         }
@@ -1349,6 +1404,13 @@ int main(int argc,char** argv){
         require(serve||!tests.empty(),"no tests");
         for(auto& t:tests){t.load();cap=std::max(cap,int(t.ids.size())+t.tokens+16);}
         double started=now();
+        require(!env("GLIMMER_KV_STAGE_MIN_ROWS",0)||env("GLIMMER_KV_GPU_POSITIONS",0),
+                "KV staging requires KV offload");
+        if(env("GLIMMER_KV_GPU_POSITIONS",0)){
+            require(!gguf_path.empty() && (!serve || devices==1) &&
+                    std::all_of(tests.begin(),tests.end(),[](const Case& t){return t.topology=="1";}),
+                    "KV offload requires GGUF and one GPU");
+        }
         bool need_draft=(serve&&!no_draft)||std::any_of(tests.begin(),tests.end(),[](const Case& t){
             return t.mode!="serial"&&!getenv("GLIMMER_TEACHER");
         });

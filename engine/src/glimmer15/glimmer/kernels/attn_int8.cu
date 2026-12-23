@@ -111,7 +111,7 @@ template<bool Packed> __global__ void encode(Attention a,B* q,const B* k,const B
         if(!l)out.scale=scale*0.12751743f;
         return;
     }
-    auto& out=static_cast<std::conditional_t<Packed,KVPacked,KVBlock>*>(a.kv)[a.block(t,g)];
+    auto& out=*a.ptr<std::conditional_t<Packed,KVPacked,KVBlock>>(t,g);
     int s=t%32;
     #pragma unroll
     for(int j=0;j<4;j++){
@@ -204,7 +204,7 @@ template<bool Packed> __global__ __launch_bounds__(32*crowd,2) void attend(Atten
     }
     auto fetch=[&](int at,int k){
         for(int b=0;b<2;b++){
-            auto src=reinterpret_cast<const uint4*>(static_cast<const Block*>(a.kv)+a.block(at+32*b,g));
+            auto src=reinterpret_cast<const uint4*>(a.ptr<const Block>(at+32*b,g));
             uint4* dst;
             if constexpr(Packed)dst=reinterpret_cast<uint4*>(compact+b);
             else dst=reinterpret_cast<uint4*>(&stage[k][b]);
@@ -350,6 +350,18 @@ template<bool Packed> __global__ __launch_bounds__(32*crowd,2) void attend(Atten
         }
     }
 }
+// Stage only live host blocks. The grid and addresses are fixed for graph
+// capture; position and the number of blocks are read at replay time.
+template<class Block> __global__ void stage_host(Attention a,int rows){
+    if(*a.error)return;
+    int end=min((a.capacity+63)/64*64,(*a.pos+rows+63)/64*64);
+    size_t positions=size_t(max(0,end-a.gpu_positions));
+    size_t words=positions/32*a.groups()*(sizeof(Block)/sizeof(uint4));
+    const auto src=static_cast<const uint4*>(a.host_kv);
+    auto dst=static_cast<uint4*>(a.staging);
+    for(size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<words;i+=size_t(gridDim.x)*blockDim.x)
+        dst[i]=src[i];
+}
 __global__ void gather(int n,int stride,bool first,Mean* p){
     int d=threadIdx.x;
     p+=size_t(blockIdx.x)*stride;
@@ -375,6 +387,11 @@ void attention8(Attention a,int rows,B* q,const B* k,const B* v,const B* gate,B*
     if(a.packed)encode<true><<<vectors4,128,0,st>>>(a,q,k,v);
     else encode<false><<<vectors4,128,0,st>>>(a,q,k,v);
     if(!out)return check(cudaGetLastError());
+    if(a.host_kv&&a.staging&&a.capacity>a.gpu_positions){
+        if(a.packed)stage_host<KVPacked><<<1024,256,0,st>>>(a,rows);
+        else stage_host<KVBlock><<<1024,256,0,st>>>(a,rows);
+        a.host_kv=a.staging;
+    }
     int warps=std::min((count+15)/16,crowd),teams=(count+16*warps-1)/(16*warps),n=a.splits();
     if(a.packed)warps=std::max(warps,4);
     auto launch=[&](int splits,int stride,Mean* to){
