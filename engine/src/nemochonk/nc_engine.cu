@@ -2,6 +2,7 @@
 // Supports Mistral 5 NemoChonk-Nano-95B AND NemoChonk-Flash-422B (BF16 + FP8-E4M3 block-32 dense,
 // MXFP4 + Strata S4_K/S3_K/S2_K routed experts, GDP, DSA MQA, Wide Residual, MTP).
 #include "nc_engine.hpp"
+#include <cstdlib>
 #include "nc_split_policy.hpp"
 #include "nc_live_cache.hpp"
 #include "nc_dense_lowbit_sm86.cuh"
@@ -26,6 +27,7 @@
 #include <chrono>
 #include <cmath>
 #include <cfloat>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -335,6 +337,9 @@ struct GpuCtx {
     cudaEvent_t ready[2]{}, used[2]{};
     cudaEvent_t consumed = nullptr;
     int* live_pos = nullptr;
+    int* draft_input = nullptr;
+    cudaGraphExec_t draft_exec[6]={};
+    uint64_t draft_launches[6]={};
     cudaEvent_t handoff = nullptr;
     int sm_version = 80;
     bool has_bf16_tc = true;
@@ -438,6 +443,8 @@ struct GpuCtx {
     float*         d_readout_logit = nullptr;
     __nv_bfloat16* d_final_norm_w = nullptr;
     NcLinearWeight output_w;
+    NcLinearWeight frspec_w;
+    int32_t* frspec_ids = nullptr;
     __nv_bfloat16* d_final_h = nullptr;
     __nv_bfloat16* d_saved_last_h = nullptr;
     __nv_bfloat16* d_mtp_concat = nullptr;
@@ -478,6 +485,14 @@ struct GpuCtx {
         if(hot_start)cudaEventDestroy(hot_start);
         if(hot_end)cudaEventDestroy(hot_end);
         for(auto& s:segments)if(s.second)cudaGraphExecDestroy(s.second);
+        for (int i=0;i<6;++i) if (draft_exec[i]) {
+            std::fprintf(stderr,"STRATA_NANO_DRAFT_GRAPH_COUNT slot=%d launches=%llu\n",
+                         i,(unsigned long long)draft_launches[i]);
+            cudaGraphExecDestroy(draft_exec[i]);
+            draft_exec[i]=nullptr;
+            draft_launches[i]=0;
+        }
+        if (draft_input) {cudaFreeHost(draft_input);draft_input=nullptr;}
         for (void* p : allocs) cudaFree(p);
         allocs.clear();
         auto free_host = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
@@ -495,6 +510,112 @@ struct GpuCtx {
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
     }
 };
+
+// D1. Activate only on split Nano. The full target projection never changes.
+namespace nano_frspec {
+
+static bool read_map(const char* path, std::vector<int32_t>& ids, std::string& err) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) {
+        err = "cannot open STRATA_NANO_DRAFT_MAP";
+        return false;
+    }
+    const std::streamoff bytes = in.tellg();
+    if (bytes != 16384 * 4 && bytes != 32768 * 4 && bytes != 65536 * 4) {
+        err = "STRATA_NANO_DRAFT_MAP needs 16K, 32K or 64K little-endian int32 IDs";
+        return false;
+    }
+    ids.resize(size_t(bytes) / sizeof(int32_t));
+    in.seekg(0);
+    if (!in.read(reinterpret_cast<char*>(ids.data()), bytes) || in.peek() != EOF) {
+        err = "error reading STRATA_NANO_DRAFT_MAP";
+        return false;
+    }
+    // Ascending rows keep the original smallest-token-ID tie break.
+    int32_t previous = -1;
+    for (int32_t id : ids) {
+        if (id <= previous || id >= 262144) {
+            err = "draft IDs must be strictly increasing and in [0,262144)";
+            return false;
+        }
+        previous = id;
+    }
+    return true;
+}
+
+static __global__ void gather_rows(const int32_t* ids, const unsigned char* src,
+                                   unsigned char* dst, int row_bytes) {
+    const size_t row = blockIdx.x;
+    const size_t source_row = ids[row];
+    for (int byte = threadIdx.x; byte < row_bytes; byte += blockDim.x)
+        dst[row * row_bytes + byte] = src[source_row * row_bytes + byte];
+}
+
+static __global__ void restore_id(const int32_t* ids, int32_t* result) {
+    result[0] = ids[result[0]];  // result[1] may hold the draft probability.
+}
+
+// Reuse the stream's activation workspace and exact encoded weight bits.
+// All allocations belong to GpuCtx and are released by its free_all().
+static bool gather_head(GpuCtx& g, int rows, std::string& err) {
+    const auto& src = g.output_w;
+    auto& dst = g.frspec_w;
+    dst = src;
+    dst.N = rows;
+    const int k = src.K;
+    const size_t n = size_t(rows) * k;
+    auto copy_plane = [&](const void* from, void* to, int row_bytes) {
+        gather_rows<<<rows, 256, 0, g.stream>>>(g.frspec_ids,
+            static_cast<const unsigned char*>(from), static_cast<unsigned char*>(to), row_bytes);
+    };
+    if (src.q8 && src.scale && (src.bits == 8 || (src.bits == 6 && src.act))) {
+        dst.q8 = g.dev_alloc<int8_t>(n / 8 * src.bits, err);
+        if (!dst.q8) return false;
+        dst.scale = g.dev_alloc<__half>(n / 32, err);
+        if (!dst.scale) return false;
+        if (src.bits == 6) {
+            // Q6_B32 has one global 4-bit plane, followed by a 2-bit
+            // plane. Each plane starts at its own matrix-dependent offset.
+            copy_plane(src.q8, dst.q8, k / 2);
+            copy_plane(src.q8 + size_t(src.N) * k / 2, dst.q8 + n / 2, k / 4);
+        } else {
+            copy_plane(src.q8, dst.q8, k);
+        }
+        copy_plane(src.scale, dst.scale, (k / 32) * sizeof(__half));
+    } else if (src.bf16 && !src.is_fp8 && !src.q8) {
+        dst.bf16 = g.dev_alloc<__nv_bfloat16>(n, err);
+        if (!dst.bf16) return false;
+        copy_plane(src.bf16, dst.bf16, k * sizeof(__nv_bfloat16));
+    } else {
+        err = "draft map requires a BF16, Q8 or Q6 Nano output head";
+        return false;
+    }
+    NC_CUDA_CHECK(cudaGetLastError());
+    NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+    return true;
+}
+
+static bool prepare(GpuCtx& g, const std::vector<int32_t>& ids, std::string& err) {
+    const auto& src = g.output_w;
+    if (src.N != 262144 || src.K != 3072 || src.tp || ids.empty()) {
+        err = "draft map requires the full unsharded Nano target head";
+        return false;
+    }
+    const size_t before = g.allocated;
+    g.frspec_ids = g.dev_alloc<int32_t>(ids.size(), err);
+    if (!g.frspec_ids) return false;
+    NC_CUDA_CHECK(cudaMemcpyAsync(g.frspec_ids, ids.data(), ids.size() * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, g.stream));
+    NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+    if (!gather_head(g, int(ids.size()), err)) return false;
+    std::fprintf(stderr,
+                 "STRATA_NANO_DRAFT_MAP_ACTIVE rows=%zu target=%d k=%d format=%s bytes=%zu\n",
+                 ids.size(), src.N, src.K, src.q8 ? (src.bits == 6 ? "q6" : "q8") : "bf16",
+                 size_t(g.allocated - before));
+    return true;
+}
+
+}  // namespace nano_frspec
 
 struct PeerCtx {
     int dev_id = -1;
@@ -696,8 +817,13 @@ struct NcEngine::Impl {
     int capacity = 0;
     bool capturing_step = false;
     int* host_pos = nullptr;
-    cudaGraphExec_t steps[6]={};
-    uint64_t replays[6]={};
+    // Nano G1/G2 replay slots. 0..2 are ordinary decode, 3..5 verify width 4.
+    // Widths 1..3 have separate dense-small, dense and sparse attention graphs.
+    cudaGraphExec_t steps[15]={};
+    uint64_t replays[15]={};
+    cudaGraphExec_t rollbacks[3]={};
+    uint64_t restores[3]={};
+    bool widths_enabled=false, restores_enabled=false;
     bool verify_ready=false;
     bool stable = false, quant_a = false, quant_b = false, quant_c = false;
     int q8_count = 0, low_count = 0;
@@ -710,6 +836,8 @@ struct NcEngine::Impl {
     bool prefill=false;
     live::Round admissions;
     bool split_fast=false;
+    bool nano_kv_only=false;
+    bool kv_seen[2]={};
     std::map<std::string,std::vector<uint64_t>> profile;
     std::ofstream trace;
     int rank=-1;
@@ -1264,9 +1392,9 @@ struct NcEngine::Impl {
                         }
                     } else if (sl.fmt == ExpertFmt::MXFP4) {
                         if (!st.read_named_raw(ep + ".w1.weight",       m.host_arena.get() + sl.w1_off, eb.w1_packed, lerr) ||
-                            !st.read_named_raw(ep + ".w1.weight_scale", m.host_arena.get() + sl.s1_off, eb.w1_scale,  lerr) ||
+                            !st.read_expert_scale(ep + ".w1.weight_scale", m.host_arena.get() + sl.s1_off, eb.w1_scale,  lerr) ||
                             !st.read_named_raw(ep + ".w2.weight",       m.host_arena.get() + sl.w2_off, eb.w2_packed, lerr) ||
-                            !st.read_named_raw(ep + ".w2.weight_scale", m.host_arena.get() + sl.s2_off, eb.w2_scale,  lerr)) {
+                            !st.read_expert_scale(ep + ".w2.weight_scale", m.host_arena.get() + sl.s2_off, eb.w2_scale,  lerr)) {
                             terrs[(size_t)t] = lerr; return;
                         }
                     } else {
@@ -1321,9 +1449,9 @@ struct NcEngine::Impl {
                             } else {
                                 std::string ep = m.ckpt_prefix + ".experts." + std::to_string(e);
                                 if (!st.read_named_raw(ep + ".w1.weight",       dst,                                           eb.w1_packed, lerr) ||
-                                    !st.read_named_raw(ep + ".w1.weight_scale", dst + eb.w1_packed,                            eb.w1_scale,  lerr) ||
+                                    !st.read_expert_scale(ep + ".w1.weight_scale", dst + eb.w1_packed,                            eb.w1_scale,  lerr) ||
                                     !st.read_named_raw(ep + ".w2.weight",       dst + eb.w1_packed + eb.w1_scale,              eb.w2_packed, lerr) ||
-                                    !st.read_named_raw(ep + ".w2.weight_scale", dst + eb.w1_packed + eb.w1_scale + eb.w2_packed, eb.w2_scale, lerr)) {
+                                    !st.read_expert_scale(ep + ".w2.weight_scale", dst + eb.w1_packed + eb.w1_scale + eb.w2_packed, eb.w2_scale, lerr)) {
                                     berrs[(size_t)j] = lerr;
                                 }
                             }
@@ -1363,9 +1491,9 @@ struct NcEngine::Impl {
                         } else {
                             std::string ep = m.ckpt_prefix + ".experts." + std::to_string(e);
                             if (!st.read_named_raw(ep + ".w1.weight",       dst,                                           eb.w1_packed, lerr) ||
-                                !st.read_named_raw(ep + ".w1.weight_scale", dst + eb.w1_packed,                            eb.w1_scale,  lerr) ||
+                                !st.read_expert_scale(ep + ".w1.weight_scale", dst + eb.w1_packed,                            eb.w1_scale,  lerr) ||
                                 !st.read_named_raw(ep + ".w2.weight",       dst + eb.w1_packed + eb.w1_scale,              eb.w2_packed, lerr) ||
-                                !st.read_named_raw(ep + ".w2.weight_scale", dst + eb.w1_packed + eb.w1_scale + eb.w2_packed, eb.w2_scale, lerr)) {
+                                !st.read_expert_scale(ep + ".w2.weight_scale", dst + eb.w1_packed + eb.w1_scale + eb.w2_packed, eb.w2_scale, lerr)) {
                                 berrs[(size_t)j] = lerr;
                             }
                         }
@@ -2160,6 +2288,17 @@ struct NcEngine::Impl {
 
         cudaMemcpyAsync(gl.d_mtp_res, gl.d_mtp_x, (size_t)T * H * 2, cudaMemcpyDeviceToDevice, gl.stream);
         nc_rmsnorm_bf16(gl.d_mtp_x, m.attn_norm, gl.d_normed, T, H, cfg.norm_eps, gl.stream);
+        // G6. The only state consumed by future calls when out_h is null
+        // is the draft KV/index cache. This matches the TP4 catch-up path.
+        if (nano_kv_only && !out_h) {
+            run_dsa_mixer(gl, m.dsa, m.cache, cfg, gl.d_normed, nullptr, m.pos, T, true);
+            m.pos += T;
+            if (!kv_seen[T == 1]) {
+                std::fprintf(stderr,"STRATA_NANO_KV_APPEND T=%d\n",T);
+                kv_seen[T == 1]=true;
+            }
+            return;
+        }
 
         MoeDispatchPlan plan;
         const bool has_sc = (m.moe.shortcut_pre_norm != nullptr) && cfg.mtp_shortcut_moe;
@@ -2262,11 +2401,18 @@ void NcEngine::unload() {
     }
     if (impl_->host_pos) {
         cudaSetDevice(impl_->gpus.front().dev_id);
-        for(int i=0;i<6;++i) if(impl_->steps[i]) {
+        for(int i=0;i<15;++i) if(impl_->steps[i]) {
             std::fprintf(stderr,"[wave] graph slot %d launches %llu\n",i,
                 (unsigned long long)impl_->replays[i]);
             cudaGraphExecDestroy(impl_->steps[i]);
             impl_->steps[i]=nullptr; impl_->replays[i]=0;
+        }
+        for (int i=0; i<3; ++i) if (impl_->rollbacks[i]) {
+            std::fprintf(stderr,"STRATA_NANO_RESTORE accepted=%d launches=%llu\n",
+                         i, (unsigned long long)impl_->restores[i]);
+            cudaGraphExecDestroy(impl_->rollbacks[i]);
+            impl_->rollbacks[i]=nullptr;
+            impl_->restores[i]=0;
         }
         cudaFreeHost(impl_->host_pos); impl_->host_pos=nullptr;
     }
@@ -2304,6 +2450,22 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
     impl_->admissions={};
     impl_->prefill=false;
     impl_->split_fast = rank<0 && opts.split_fast;
+    impl_->widths_enabled = impl_->split_fast && opts_.graphs &&
+        std::getenv("STRATA_NANO_WIDTHS") && std::string(std::getenv("STRATA_NANO_WIDTHS"))=="1";
+    impl_->restores_enabled = impl_->split_fast && opts_.graphs &&
+        std::getenv("STRATA_NANO_RESTORE") && std::string(std::getenv("STRATA_NANO_RESTORE"))=="1";
+    if (impl_->widths_enabled || impl_->restores_enabled)
+        std::fprintf(stderr,"STRATA_NANO_GRAPH_OPTIONS widths=%d restore=%d\n",
+            int(impl_->widths_enabled),int(impl_->restores_enabled));
+    std::vector<int32_t> frspec_ids;
+    const char* frspec_path = std::getenv("STRATA_NANO_DRAFT_MAP");
+    if (frspec_path && *frspec_path) {
+        if (!impl_->split_fast || !opts.load_mtp) {
+            err = "STRATA_NANO_DRAFT_MAP needs --placement split --split-fast --mtp 1";
+            return false;
+        }
+        if (!nano_frspec::read_map(frspec_path, frspec_ids, err)) return false;
+    }
     if((opts.mtp_floor!=0 || opts.reclaim_prefill || opts.route_packet || opts.split_profile ||
         opts.split_segments || opts.draft_slots!=-1 || opts.last_slots!=-1) && !impl_->split_fast){
         err="split tuning requires --split-fast on split placement";return false;
@@ -2940,6 +3102,11 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
             placement_.mtp_loaded = true;
             gl.draft_bytes=gl.allocated-gl.block_bytes-gl.scratch-gl.head_bytes;
         }
+        if (!frspec_ids.empty()) {
+            if (!impl_->mtp.loaded) { err = "draft map requested but MTP is unavailable"; return false; }
+            if (!nano_frspec::prepare(gl, frspec_ids, err)) return false;
+            gl.draft_bytes=gl.allocated-gl.block_bytes-gl.scratch-gl.head_bytes;
+        }
 
         size_t fb1 = 0;
         cudaMemGetInfo(&fb1, &tb);
@@ -3199,6 +3366,28 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
             NC_CUDA_CHECK(cudaMemcpy(g.table,impl_->tok_embeddings.get(),emb_elems*2,cudaMemcpyHostToDevice));
         }
     }
+    if (const char* enable=std::getenv("STRATA_NANO_DRAFT_GRAPH");
+            enable && std::strcmp(enable,"1")==0) {
+        auto& draft_gpu=impl_->gpus.back();
+        if (!opts_.graphs || !impl_->split_fast || !impl_->mtp.loaded || n_gpus!=1 ||
+            opts_.peer_device>=0 || !draft_gpu.table || !draft_gpu.token_ids || !draft_gpu.live_pos ||
+            impl_->mtp.moe.device_map || impl_->mtp.moe.vram_slots!=cfg_.num_experts ||
+            placement_.total_vram_experts!=placement_.total_moe_experts) {
+            err="STRATA_NANO_DRAFT_GRAPH=1 requires --graphs --split-fast --mtp 1 on one fully resident GPU";
+            return false;
+        }
+        NC_CUDA_CHECK(cudaMallocHost(&draft_gpu.draft_input,2*sizeof(int)));
+    }
+    if (const char* enable=std::getenv("STRATA_NANO_KV_ONLY");
+            enable && std::strcmp(enable,"1")==0) {
+        if (!impl_->split_fast || n_gpus!=1 || opts_.peer_device>=0 ||
+            !impl_->mtp.loaded || !impl_->gpus.back().table ||
+            placement_.total_vram_experts!=placement_.total_moe_experts) {
+            err="STRATA_NANO_KV_ONLY=1 requires resident single GPU split-fast MTP";
+            return false;
+        }
+        impl_->nano_kv_only=true;
+    }
     int expected_low=impl_->low_bits?224+64*int(impl_->low_trunk)+int(impl_->low_head):0;
     if(impl_->low_count!=expected_low){
         err="unexpected low-bit matrix count "+std::to_string(impl_->low_count);return false;
@@ -3301,13 +3490,14 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
 
         auto& g0=impl_->gpus.front();
         auto& gl=impl_->gpus.back();
-        bool verify=impl_->record_gdp_hist && T==4;
+        const bool extra = impl_->widths_enabled && n_gpus==1 && T>=1 && T<=3;
+        bool verify=impl_->record_gdp_hist && (T==4 || extra);
         // A one-row adaptive verifier records GDP history and must not
         // replay the ordinary one-row graph (which also updates draft state).
         bool graph=opts_.graphs && !do_dump && ((T==1 && !impl_->record_gdp_hist) || verify) &&
                    !(cur_pos_+1<128 && cur_pos_+T>=128) &&
                    !(cur_pos_<cfg_.dsa_topk && cur_pos_+T>cfg_.dsa_topk);
-        int slot=(verify?3:0)+(cur_pos_+chunk>cfg_.dsa_topk?2:(cur_pos_+chunk>=128?1:0));
+        int slot=(verify?(T==4?3:3+3*T):0)+(cur_pos_+chunk>cfg_.dsa_topk?2:(cur_pos_+chunk>=128?1:0));
         auto& executable=impl_->steps[slot];
         if(!pipe)for(int t=0;t<chunk;t++){
             int tid=token_ids[done+t];
@@ -3607,6 +3797,69 @@ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_
     return step_split(last_token,depth,out_tokens,err,nullptr);
 }
 
+// Nano G5 draft graph. The token and MTP position are pinned per GPU.
+// Input hidden is d_saved_last_h for the first step, then d_final_h in place.
+template<class EngineImpl, class Enqueue>
+static bool nano_draft_replay(EngineImpl& engine, GpuCtx& gl, const NcConfig& cfg,
+                              int token, bool first, NcStats& stats, std::string& err,
+                              Enqueue&& enqueue) {
+    if (!gl.draft_input) {
+        enqueue(stats);
+        return true;
+    }
+    const int at=engine.mtp.pos;
+    // DSA selects its sparse branch on the host. Keep the same attention
+    // boundaries as the verifier, using the draft's own current position.
+    const int regime=at>=cfg.dsa_topk ? 2 : (at>=127 ? 1 : 0);
+    const int slot=(first ? 0 : 3)+regime;
+    auto& graph=gl.draft_exec[slot];
+    gl.draft_input[0]=(token>=0 && token<cfg.vocab_size) ? token : 0;
+    gl.draft_input[1]=at;
+    if (!graph) {
+        if (engine.pipe_ids || engine.capturing_step) {
+            err="unexpected nested draft graph capture";
+            return false;
+        }
+        NC_CUDA_CHECK(cudaStreamBeginCapture(gl.stream,cudaStreamCaptureModeThreadLocal));
+        // run_mtp_batch reads the ID from pipe_ids and the DSA kernels
+        // read live_pos when capturing_step is set. Neither may point at
+        // a variable on the stack. Never return before ending capture.
+        const auto pos_rc=cudaMemcpyAsync(gl.live_pos,gl.draft_input+1,sizeof(int),
+                                          cudaMemcpyHostToDevice,gl.stream);
+        if (pos_rc==cudaSuccess) {
+            engine.capturing_step=true;
+            engine.pipe_ids=gl.draft_input;
+            NcStats scratch{};
+            enqueue(scratch);
+            engine.pipe_ids=nullptr;
+            engine.capturing_step=false;
+            engine.mtp.pos=at;
+        }
+        cudaGraph_t dag=nullptr;
+        const auto end_rc=cudaStreamEndCapture(gl.stream,&dag);
+        if (pos_rc!=cudaSuccess || end_rc!=cudaSuccess) {
+            if (dag) cudaGraphDestroy(dag);
+            NC_CUDA_CHECK(pos_rc);
+            NC_CUDA_CHECK(end_rc);
+        }
+        const auto rc=cudaGraphInstantiate(&graph,dag,nullptr,nullptr,0);
+        cudaGraphDestroy(dag);
+        NC_CUDA_CHECK(rc);
+    }
+    NC_CUDA_CHECK(cudaGraphLaunch(graph,gl.stream));
+    // Capturing enqueues no real work. Count exactly one resident MoE
+    // evaluation per launch, including the first launch after capture.
+    ++engine.mtp.pos;
+    ++stats.draft_calls;
+    stats.draft_lookups+=cfg.num_experts_per_tok;
+    stats.total_expert_lookups+=cfg.num_experts_per_tok;
+    stats.vram_expert_hits+=cfg.num_experts_per_tok;
+    if (++gl.draft_launches[slot]==2)
+        std::fprintf(stderr,"STRATA_NANO_DRAFT_GRAPH_REPLAY slot=%d pos=%d first=%d\n",
+                     slot,at,int(first));
+    return true;
+}
+
 bool NcEngine::step_split(int last_token,int depth,std::vector<int>& out_tokens,
                           std::string& err,std::vector<float>* first_logits) {
     if (!impl_->mtp.loaded || depth <= 0 || (impl_->split_fast && cur_pos_>=opts_.max_ctx-1)) {
@@ -3639,16 +3892,22 @@ bool NcEngine::step_split(int last_token,int depth,std::vector<int>& out_tokens,
 
     for (int d = 0; d < depth; ++d) {
         if (m.pos >= opts_.max_ctx) break;
-        impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
-                            opts_.shortcut_overlap, opts_.promote_thresh, stats_);
+        if (!nano_draft_replay(*impl_,gl,cfg_,cur_tok,d==0,stats_,err,[&](NcStats& counters) {
+            impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
+                                opts_.shortcut_overlap, opts_.promote_thresh, counters);
+            const auto& draft_w = gl.frspec_ids ? gl.frspec_w : gl.output_w;
+            nc_linear_f32(gl.cublas, gl.d_final_h, draft_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream);
+            nc_argmax_f32(gl.d_logits, draft_w.N, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            if(opts_.mtp_floor>0){
+                // Probability is conditional on the same shortlist used by argmax.
+                draft_sum<<<32,256,0,gl.stream>>>(gl.d_logits,draft_w.N,gl.d_argmax_val);
+                draft_probability<<<1,32,0,gl.stream>>>(gl.d_argmax_val,gl.d_argmax_id);
+            }
+            if (gl.frspec_ids)
+                nano_frspec::restore_id<<<1,1,0,gl.stream>>>(gl.frspec_ids, gl.d_argmax_id);
+        })) return false;
         cur_h = gl.d_final_h;
-        nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream);
-        nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
         int pair[2]={};
-        if(opts_.mtp_floor>0){
-            draft_sum<<<32,256,0,gl.stream>>>(gl.d_logits,cfg_.vocab_size,gl.d_argmax_val);
-            draft_probability<<<1,32,0,gl.stream>>>(gl.d_argmax_val,gl.d_argmax_id);
-        }
         NC_CUDA_CHECK(cudaMemcpyAsync(pair,gl.d_argmax_id,opts_.mtp_floor>0?sizeof(pair):sizeof(int),
                                       cudaMemcpyDeviceToHost,gl.stream));
         NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
@@ -3737,20 +3996,43 @@ bool NcEngine::step_split(int last_token,int depth,std::vector<int>& out_tokens,
 
     // 4. ZERO-REPLAY on-device GDP state rollback to exact index `accepted` (10 microseconds D2D!)
     if (accepted < (int)draft_ids.size()) {
-        const size_t q_sz = (size_t)cfg_.gdp_q_dim() * 3;
-        const size_t k_sz = (size_t)cfg_.gdp_k_dim() * 3;
-        const size_t v_sz = (size_t)cfg_.gdp_v_dim() * 3;
-        const size_t s_sz = (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim;
-        for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
-            const auto& bw = impl_->blocks[(size_t)b];
-            if (bw.spec.mixer != MixerKind::GDP) continue;
-            auto& g = impl_->gpus[(size_t)bw.gpu_slot];
-            cudaSetDevice(g.dev_id);
-            auto& gs = impl_->gdp_states[(size_t)bw.spec.gdp_idx];
-            cudaMemcpyAsync(gs.q_conv, gs.q_conv_hist + (size_t)accepted * q_sz, q_sz * 2, cudaMemcpyDeviceToDevice, g.stream);
-            cudaMemcpyAsync(gs.k_conv, gs.k_conv_hist + (size_t)accepted * k_sz, k_sz * 2, cudaMemcpyDeviceToDevice, g.stream);
-            cudaMemcpyAsync(gs.v_conv, gs.v_conv_hist + (size_t)accepted * v_sz, v_sz * 2, cudaMemcpyDeviceToDevice, g.stream);
-            cudaMemcpyAsync(gs.ssm,    gs.ssm_hist    + (size_t)accepted * s_sz, s_sz * 4, cudaMemcpyDeviceToDevice, g.stream);
+        // On rejection the source slice is fixed by accepted and every
+        // destination belongs to the same resident, single-rank engine.
+        const bool roll = impl_->restores_enabled && impl_->gpus.size()==1 &&
+                          accepted>=0 && accepted<3;
+        const int idx = roll ? accepted : 0;
+        auto& saved = impl_->rollbacks[idx];
+        if (roll && !saved) {
+            NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+            NC_CUDA_CHECK(cudaStreamBeginCapture(gl.stream, cudaStreamCaptureModeThreadLocal));
+        }
+        if (!roll || !saved) {
+            const size_t q_sz = (size_t)cfg_.gdp_q_dim() * 3;
+            const size_t k_sz = (size_t)cfg_.gdp_k_dim() * 3;
+            const size_t v_sz = (size_t)cfg_.gdp_v_dim() * 3;
+            const size_t s_sz = (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim;
+            for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
+                const auto& bw = impl_->blocks[(size_t)b];
+                if (bw.spec.mixer != MixerKind::GDP) continue;
+                auto& g = impl_->gpus[(size_t)bw.gpu_slot];
+                cudaSetDevice(g.dev_id);
+                auto& gs = impl_->gdp_states[(size_t)bw.spec.gdp_idx];
+                cudaMemcpyAsync(gs.q_conv, gs.q_conv_hist + (size_t)accepted * q_sz, q_sz * 2, cudaMemcpyDeviceToDevice, g.stream);
+                cudaMemcpyAsync(gs.k_conv, gs.k_conv_hist + (size_t)accepted * k_sz, k_sz * 2, cudaMemcpyDeviceToDevice, g.stream);
+                cudaMemcpyAsync(gs.v_conv, gs.v_conv_hist + (size_t)accepted * v_sz, v_sz * 2, cudaMemcpyDeviceToDevice, g.stream);
+                cudaMemcpyAsync(gs.ssm,    gs.ssm_hist    + (size_t)accepted * s_sz, s_sz * 4, cudaMemcpyDeviceToDevice, g.stream);
+            }
+        }
+        if (roll) {
+            if (!saved) {
+                cudaGraph_t graph = nullptr;
+                NC_CUDA_CHECK(cudaStreamEndCapture(gl.stream, &graph));
+                const cudaError_t rc = cudaGraphInstantiate(&saved, graph, nullptr, nullptr, 0);
+                cudaGraphDestroy(graph);
+                NC_CUDA_CHECK(rc);
+            }
+            NC_CUDA_CHECK(cudaGraphLaunch(saved, gl.stream));
+            ++impl_->restores[idx];
         }
         if (opts_.graphs) {
             auto& root=impl_->gpus.front();
@@ -3774,7 +4056,7 @@ bool NcEngine::step_split(int last_token,int depth,std::vector<int>& out_tokens,
         m.pos = saved_mtp_pos + std::max(accepted,1);
         if (m.pos < opts_.max_ctx && accepted > 0) {
             impl_->run_mtp_step(gl, cfg_, draft_ids.back(), gl.d_final_h + (size_t)(accepted - 1) * H,
-                                gl.d_mtp_x, impl_->split_fast && opts_.shortcut_overlap, 0, stats_);
+                                impl_->nano_kv_only ? nullptr : gl.d_mtp_x, impl_->split_fast && opts_.shortcut_overlap, 0, stats_);
         }
         // d_saved_last_h already points to gl.d_final_h[accepted] (last row of verify_in)!
     }

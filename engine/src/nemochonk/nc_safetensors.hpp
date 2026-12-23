@@ -120,6 +120,8 @@ struct SafetensorsDir {
             auto& loc=item.second;
             auto has=[&](const char* s){return name.find(s)!=std::string::npos;};
             int axis=-1;
+            // Primitive NVFP4 uses one FP32 multiplier per matrix, shared by all ranks.
+            if (has(".experts.") && has(".weight_scale_2")) continue;
             if(name=="output.weight")axis=0;
             if(has(".attention.") && !has(".indexer.")){
                 if(has(".wo."))axis=1;
@@ -193,6 +195,60 @@ struct SafetensorsDir {
         }
         if (!read_into(*loc, dst, expected_bytes, err)) {
             err = name + ": " + err;
+            return false;
+        }
+        return true;
+    }
+
+    // Nano's Primitive repack stores a repeated pair of E4M3 scales per 32 values.
+    // Convert at load time only. Generic NVFP4 and rounding are not supported here.
+    static bool unpack_nano_scales(const uint8_t* pairs, float gain, uint8_t* out, size_t count) {
+        uint32_t bits;
+        static_assert(sizeof(bits) == sizeof(gain));
+        std::memcpy(&bits, &gain, sizeof(bits));
+        const int bias = int(bits >> 23);
+        if ((bits & 0x7fffff) || bias < 1 || bias > 254) return false;
+        for (size_t i = 0; i < count; ++i) {
+            const int code = pairs[2*i];
+            if (code != pairs[2*i+1]) return false;
+            // The Strata Nano paths interpret byte zero as a scale of zero.
+            if (!code) { out[i] = 0; continue; }
+            int shift;
+            if (code == 1 || code == 2 || code == 4)
+                shift = code == 1 ? -9 : (code == 2 ? -8 : -7);
+            else if (code <= 120 && (code & 7) == 0)
+                shift = (code >> 3) - 7;
+            else return false;
+            const int value = bias + shift;
+            if (value < 1 || value > 254) return false;
+            out[i] = static_cast<uint8_t>(value);
+        }
+        return true;
+    }
+
+    bool read_expert_scale(const std::string& name, void* dst, size_t bytes, std::string& err) const {
+        const auto* scales = find(name);
+        const auto* gain = find(name + "_2");
+        if (!gain && (!scales || scales->dtype != "F8_E4M3"))
+            return read_named_raw(name, dst, bytes, err);
+        const auto* w = find(name.substr(0, name.size() - 6));  // drop "_scale"
+        if (!gain || !scales || !w || !bytes || bytes > SIZE_MAX / 16 ||
+            gain->dtype != "F32" || gain->nbytes != 4 || gain->shape != std::vector<int64_t>{1} ||
+            scales->dtype != "F8_E4M3" || scales->nbytes != bytes*2 || scales->shape.size() != 2 ||
+            w->dtype != "U8" || w->nbytes != bytes*16 || w->shape.size() != 2 ||
+            w->shape[0] <= 0 || w->shape[1] <= 0 || (w->shape[1] % 16) ||
+            w->shape[0] != scales->shape[0] || w->shape[1] / 8 != scales->shape[1] ||
+            uint64_t(w->shape[0]) > bytes || bytes % w->shape[0] ||
+            bytes / w->shape[0] != uint64_t(w->shape[1] / 16)) {
+            err = "invalid Nano NVFP4 scale layout: " + name;
+            return false;
+        }
+        float factor;
+        std::vector<uint8_t> pairs(2*bytes);
+        if (!read_into(*gain, &factor, sizeof(factor), err) ||
+            !read_into(*scales, pairs.data(), pairs.size(), err)) return false;
+        if (!unpack_nano_scales(pairs.data(), factor, static_cast<uint8_t*>(dst), bytes)) {
+            err = "non-representable Nano NVFP4 scale: " + name;
             return false;
         }
         return true;
