@@ -17535,7 +17535,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "hy4flash_gguf",
-   "note": "For long tiered DSA prefill, stage one layer on device before attention.",
+   "note": "For tiered DSA prefill, 1 stages one layer. With 2, short sparse continuations load only selected rows.",
    "retire_after": "",
    "retired_in": ""
   },

@@ -157,6 +157,58 @@ void engram_read_cost(double& secs, long& steps, long& requests, long& recur, lo
 }
 
 namespace {
+__global__ void mark_session_rows(const int32_t* positions, int count, int limit, unsigned* bits) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += blockDim.x * gridDim.x) {
+        const int pos = positions[i];
+        if (unsigned(pos) < unsigned(limit)) atomicOr(bits + (pos >> 5), 1u << (pos & 31));
+    }
+}
+
+// Each warp owns one absolute row at a time. Overlapping indexer selections
+// therefore cause only one read from the mapped backing, in position order.
+__global__ void copy_session_rows(const unsigned* bits, int limit,
+                                  const uint4* host_lat, const uint4* host_pe,
+                                  const uint4* ring_lat, const uint4* ring_pe, int recent,
+                                  const uint4* prefix_lat, const uint4* prefix_pe, int prefix,
+                                  int lat, int pe, uint4* dst_lat, uint4* dst_pe) {
+    const int lane = threadIdx.x & 31;
+    const int start = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    for (int p = start; p < limit; p += gridDim.x * blockDim.x / 32) {
+        if (!(bits[p >> 5] & (1u << (p & 31)))) continue;
+        // Leave the same rollback guard as the decode gather.
+        const bool fixed = p < prefix;
+        const bool hot = !fixed && p >= limit - recent + 64;
+        const int row = hot ? p & (recent - 1) : p;
+        const auto* l = fixed ? prefix_lat : hot ? ring_lat : host_lat;
+        const auto* r = fixed ? prefix_pe : hot ? ring_pe : host_pe;
+        for (int j = lane; j < lat; j += 32) dst_lat[p * lat + j] = l[row * lat + j];
+        for (int j = lane; j < pe; j += 32) dst_pe[p * pe + j] = r[row * pe + j];
+    }
+}
+} // namespace
+
+bool forward_stage_selected(const KvCache& c, int b, int n_kv, const int32_t* selected,
+                            int count, void* dst, void* stream) {
+    if (b < 0 || b >= c.n_blocks || !c.is_dsa_tiered(b) || !selected || !dst ||
+        n_kv < 1 || n_kv > c.max_tokens || count < 1) return false;
+    const auto lat = kv_cache_lat_row_bytes(c.kv_lora, kv_format(c));
+    const auto pe = kv_cache_pe_row_bytes(c.n_rot, kv_format(c));
+    if ((lat | pe) & 15) return false;
+    auto* rope = static_cast<unsigned char*>(dst) + lat * c.max_tokens;
+    auto* bits = reinterpret_cast<unsigned*>(rope + pe * c.max_tokens);
+    auto s = static_cast<cudaStream_t>(stream);
+    if (cudaMemsetAsync(bits, 0, (n_kv + 31) / 32 * sizeof(unsigned), s) != cudaSuccess) return false;
+    mark_session_rows<<<std::min(1024, (count + 255) / 256), 256, 0, s>>>(selected, count, n_kv, bits);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    copy_session_rows<<<std::min(1024, (n_kv + 7) / 8), 256, 0, s>>>(
+        bits, n_kv, static_cast<const uint4*>(c.dev_host_kv_cmpr[b]), static_cast<const uint4*>(c.dev_host_k_pe[b]),
+        static_cast<const uint4*>(c.kv_cmpr[b]), static_cast<const uint4*>(c.k_pe[b]), c.dsa_recent_slots,
+        static_cast<const uint4*>(c.dsa_prefix_cmpr[b]), static_cast<const uint4*>(c.dsa_prefix_pe[b]), c.dsa_prefix_slots,
+        int(lat / 16), int(pe / 16), static_cast<uint4*>(dst), reinterpret_cast<uint4*>(rope));
+    return cudaGetLastError() == cudaSuccess;
+}
+
+namespace {
 
 /// Set from ForwardOptions for the duration of one call; read by Buf.
 bool g_poison = false;
@@ -7008,9 +7060,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             if (nt > 16 && !opt.exact_columns && !token_capturing && !kv_view.gathered &&
                 opt.cache->is_dsa_tiered(il) && !collecting_experts() &&
                 kv_view.kv_cmpr == opt.cache->dev_host_kv_cmpr[il]) {
-                static const bool stage = [] {
+                static const int stage = [] {
                     const char* p = std::getenv("STRATA_HY41_SESSION_STAGE");
-                    return p && *p == '1';
+                    return p && *p == '2' ? 2 : int(p && *p == '1');
                 }();
                 if (stage) {
                     const auto& c = *opt.cache;
@@ -7020,7 +7072,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     } else {
                         const size_t lat = kv_cache_lat_row_bytes(kv_lora, keys_format);
                         const size_t pe = kv_cache_pe_row_bytes(n_rot, keys_format);
-                        const size_t capacity = (lat + pe) * c.max_tokens;
+                        const size_t capacity = (lat + pe) * c.max_tokens +
+                            (stage == 2 ? sizeof(unsigned) * ((c.max_tokens + 31) / 32) : 0);
                         if (wk.session_dsa_bytes < capacity) {
                             wk.session_dsa = Buf(capacity);
                             if (!wk.session_dsa.p) {
@@ -7033,13 +7086,21 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                         auto* rope = dst + lat * c.max_tokens;
                         // The append and DMA share a stream. The backing already
                         // includes the current chunk and any restored prefix.
-                        if (profile::active) profile::start("dsa_h2d", stream, 0, n_kv * (lat + pe));
-                        if (cudaMemcpyAsync(dst, c.host_kv_cmpr[il], lat * n_kv,
-                                            cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-                            cudaMemcpyAsync(rope, c.host_k_pe[il], pe * n_kv,
-                                            cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-                            err = "session DSA staging copy failed";
-                            return false;
+                        if (stage == 2 && nt <= 256 && sel && n_sel > 0 && !((lat | pe) & 15)) {
+                            if (profile::active) profile::start("dsa_selected", stream);
+                            if (!forward_stage_selected(c, il, n_kv, sel, n_sel * nt, dst, stream)) {
+                                err = "session DSA selected rows failed";
+                                return false;
+                            }
+                        } else {
+                            if (profile::active) profile::start("dsa_h2d", stream, 0, n_kv * (lat + pe));
+                            if (cudaMemcpyAsync(dst, c.host_kv_cmpr[il], lat * n_kv,
+                                                cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                                cudaMemcpyAsync(rope, c.host_k_pe[il], pe * n_kv,
+                                                cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                                err = "session DSA staging copy failed";
+                                return false;
+                            }
                         }
                         if (profile::active) profile::stop(stream);
                         kv_view.kv_cmpr = dst;

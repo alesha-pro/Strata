@@ -124,6 +124,39 @@ int main(int argc, char** argv) try {
     visit(5, false);
     visit(2, false); // 2 was the least recently used.
     visit(1, true);
+    if (tiered) {
+        const auto lat = kv_cache_lat_row_bytes(512, kKvQ8);
+        const auto pe = kv_cache_pe_row_bytes(64, kKvQ8);
+        const auto bytes = (lat + pe) * ctx + sizeof(unsigned) * ((ctx + 31) / 32);
+        const Tokens positions{depth - 1, -1, 0, 4095, depth / 2, depth, depth - 1, depth - kv.cap_of(0)};
+        int32_t* ids = nullptr;
+        unsigned char* image = nullptr;
+        check(cudaMalloc(&ids, positions.size() * sizeof(int32_t)));
+        check(cudaMalloc(&image, bytes));
+        check(cudaMemcpy(ids, positions.data(), positions.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        check(cudaMemset(image, 0, bytes));
+        expect(forward_stage_selected(kv, 0, depth, ids, int(positions.size()), image, nullptr),
+               "stage selected rows");
+        for (int p : positions) if (p >= 0 && p < depth) {
+            for (int plane : {0, 1}) {
+                const auto width = plane ? pe : lat;
+                const auto offset = (plane ? ctx * lat : 0) + p * width + (p & 1 ? width - 4 : 0);
+                uint32_t value = 0;
+                check(cudaMemcpy(&value, image + offset, 4, cudaMemcpyDeviceToHost));
+                expect(value == uint32_t(100000000 + plane * 300000 + p), "selected row mismatch");
+            }
+        }
+        // A smaller second selection must clear old bits. Position 0 was in
+        // the previous selection, so a stale bit would overwrite this word.
+        check(cudaMemset(image, 0, 4));
+        expect(forward_stage_selected(kv, 0, depth, ids, 1, image, nullptr), "stage second selection");
+        uint32_t sentinel = 1;
+        check(cudaMemcpy(&sentinel, image, 4, cudaMemcpyDeviceToHost));
+        expect(!sentinel, "stale selection");
+        check(cudaFree(image));
+        check(cudaFree(ids));
+        std::puts("selected prefix, mapped, recent and rollback-guard rows passed");
+    }
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "session check failed: %s\n", e.what());

@@ -207,6 +207,10 @@ bool forward_router_trace(const std::string& gguf_path, const Geometry& g, const
 const void* forward_weight(DenseResidency& dense, const std::string& name, int& type);
 void forward_exchange_indexer(DenseResidency& dense, std::unique_ptr<IndexerCache>& slot);
 void forward_session_changed(DenseResidency& dense);
+/// Stage the union of selected absolute positions in one tiered layer.
+/// dst holds max_tokens latent rows, then max_tokens rotary rows, then a bit per position.
+bool forward_stage_selected(const KvCache& cache, int block, int n_kv, const int32_t* selected,
+                            int count, void* dst, void* stream);
 struct IndexerCache* forward_indexer(DenseResidency& dense);
 void forward_commit_device(DenseResidency& dense,const struct RoundVerdict* verdict,void* stream);
 void forward_commit_mirror(DenseResidency& dense,KvCache& cache,const struct RoundVerdict& verdict);

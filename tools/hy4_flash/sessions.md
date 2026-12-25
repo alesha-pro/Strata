@@ -137,3 +137,12 @@ key and value head matrix products across rows. Each row still uses its
 own KV storage, selection and position. Test with
 `hy4_flash_attention_window_parity` to compare these products against
 independent rows for widths one through eight.
+
+Set `STRATA_HY41_SESSION_STAGE=2` to use the union of selected absolute
+positions on short sparse continuations (17 to 256 rows). This retains
+the device buffer, adds a one-bit map per position and skips repeated
+host reads for overlapping selections. It uses the same prefix, recent
+ring and rollback guard as decode. Longer prompts use mode 1. The CUDA
+test checks repeated, padded, cold and ring-boundary positions. The
+`dsa_selected` profile interval includes the map construction. Its byte
+count depends on the selected positions and is omitted.
