@@ -510,6 +510,33 @@ void test_fused_glue_and_router_parity(cudaStream_t s) {
         REQUIRE(std::memcmp(nr.data(), nf.data(), nr.size() * 4) == 0, "hc_post_flat_rms norm mismatch M=%d", M);
         REQUIRE(std::memcmp(hqr.data(), hqf.data(), hqr.size()) == 0, "hc_post_flat_rms q8 mismatch M=%d", M);
 
+        // Maya and Q3_K mix matrices are F32. Without a GEMM context the
+        // matvec still reads the normalized floats alongside the Q8 image.
+        // Select distinct columns of each stream so a stale row cannot pass.
+        std::vector<float> select(2 * hc * hc_w);
+        for (int j = 0; j < 2 * hc; ++j)
+            select[j * hc_w + (j % hc) * D + j] = 1.f;
+        DevBuf fn(select.size() * sizeof(float)), scratch(hc_scratch_bytes(hc_w, M));
+        fn.put(select);
+        for (bool fused : {false, true}) {
+            CK(cudaMemsetAsync(scratch.p, 0xff, scratch.n, s));
+            if (fused)
+                hc_pre_fused_norm_q8(dst_ref.as<float>(), fn.p, dsc.as<float>(), dbase.as<float>(),
+                                     dnw.as<float>(), D, hc, M, 2 * hc, rms_eps, hc_eps, mag,
+                                     scratch.p, dmix.as<float>(), dpre.as<float>(), dpost_fus.as<float>(),
+                                     dred_fus.as<float>(), dq_fus.p, s, nullptr, 0);
+            else
+                hc_pre(dst_ref.as<float>(), fn.p, dsc.as<float>(), dbase.as<float>(), D, hc, M, 2 * hc,
+                       rms_eps, hc_eps, mag, scratch.p, dmix.as<float>(), dpre.as<float>(),
+                       dpost_fus.as<float>(), dred_fus.as<float>(), s, nullptr, 0);
+            CK(cudaStreamSynchronize(s));
+            const auto got = dmix.get<float>(M * 2 * hc);
+            for (int t = 0; t < M; ++t)
+                for (int j = 0; j < 2 * hc; ++j)
+                    REQUIRE(got[t * 2 * hc + j] == nr[t * hc_w + (j % hc) * D + j],
+                            "decode F32 HC mix mismatch M=%d fused=%d row=%d mix=%d", M, fused, t, j);
+        }
+
         // sigmoid_gate_quantize_act
         const int aw = 2048;
         std::vector<float> hkqv((size_t) M * aw), hgate((size_t) M * aw);
