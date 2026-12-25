@@ -4192,7 +4192,6 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         stream_owned_pass = true;
     }
-    }
     struct ForwardStreamScope {
         cudaStream_t previous;
         explicit ForwardStreamScope(cudaStream_t s) : previous(g_forward_stream_tls) { g_forward_stream_tls = s; }
@@ -4450,16 +4449,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if (wk.router_fused_sc.p) cudaMemset(wk.router_fused_sc.p, 0, rbytes);
     }
 
-    S d_pos = sc_pool.get(Scratch::kPos, (std::size_t) nt * 4);
     if (persistent_prepare && wk.pinned_meta != nullptr) {
         std::memcpy(wk.pinned_meta, tokens.data(), (std::size_t) nt * sizeof(int32_t));
-        std::memcpy(wk.pinned_meta + 8, pos.data(), (std::size_t) nt * sizeof(int32_t));
         cudaMemcpyAsync(wk.d_tokens_fixed.p, wk.pinned_meta, (std::size_t) nt * sizeof(int32_t),
                         cudaMemcpyHostToDevice, stream);
-        cudaMemcpyAsync(d_pos.p, wk.pinned_meta + 8, (std::size_t) nt * sizeof(int32_t),
-                        cudaMemcpyHostToDevice, stream);
-    } else {
-        cudaMemcpy(d_pos.p, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice);
     }
 
     // Cached positions are absolute. Initialize the position table once to capacity.
@@ -4486,7 +4479,6 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                             cudaMemcpyHostToDevice, stream) != cudaSuccess) {
             err = "forward_prefill: metadata upload failed";
             return false;
-        }
         }
     }
 
@@ -4793,14 +4785,17 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             te_persistent = std::move(te);
             defer_embed_to_graph = true;
         } else {
+            S sc = sc_pool.get(Scratch::kEmbedSc, embed_tokens_scratch_bytes(n_embd, nt));
+            if (sc.p == nullptr) {
+                err = "forward_prefill: cannot allocate embed scratch";
+                return false;
+            }
             embed_tokens(te.p, te.type, tokens.data(), n_embd, hc, nt, state.as<float>(), sc.p, stream);
             if (opt.picture) {
                 opt.picture->embed(state.as<float>(), base_pos, nt, stream);
                 // The text path has no host reader of `state`: the next kernels are stream-ordered.
                 cudaStreamSynchronize(stream);
             }
-        }
-            cudaStreamSynchronize(stream);
         }
     }
 
