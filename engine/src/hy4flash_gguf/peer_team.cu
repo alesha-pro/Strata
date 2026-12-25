@@ -405,6 +405,16 @@ template<int R> class Group final : public Team {
     }
 
 public:
+    ~Group() override {
+        const auto* report = std::getenv("STRATA_HY4_FLASH_OFFLOAD_STATS");
+        if (report && std::atoi(report))
+            std::fprintf(stderr,
+                "HY4_FLASH_EP_TOTAL ranks=%d gpu_picks=%ld cpu_picks=%ld cpu_result_bytes=%zu "
+                "prompt_uploads=%zu prompt_bytes=%zu forecast_uploads=%zu forecast_bytes=%zu forecast_picks=%zu\n",
+                R, stats.gpu_picks, stats.cpu_picks, stats.cpu_result_bytes, stats.staged_experts,
+                stats.staged_bytes, stats.forecast_uploads, stats.forecast_bytes, stats.forecast_picks);
+    }
+
     void init(const std::vector<Layer>& layers, size_t budget, std::array<size_t,4> dense,
               int chunk, size_t primary_workspace) {
         Restore restore;
