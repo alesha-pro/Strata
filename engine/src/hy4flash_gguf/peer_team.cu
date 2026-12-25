@@ -192,13 +192,32 @@ __global__ void put_rows(float* dst, const float* src, int offset, int cols, int
 // existing graph fork after this launch orders the remote MMVQ readers,
 // including the first replay after a prompt of a different width.
 template<int R> struct ProjectionInputs { uint4* remote[R-1]; };
-template<int R>
-__global__ void publish_projection(ProjectionInputs<R> dst, const uint4* src, int vectors) {
+// A query broadcast has room for its per-row and per-head metadata
+// behind the latent. Keep these small, heavily reread arrays local to
+// each shard, including when a captured verifier changes position.
+struct QueryMeta {
+    const int32_t *positions, *lengths, *groups;
+    const float* sinks;
+    int rows, heads;
+};
+template<int R, bool query = false>
+__global__ void publish_projection(ProjectionInputs<R> dst, const uint4* src, int vectors,
+                                   QueryMeta meta) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= vectors) return;
     const uint4 v = src[i];
     #pragma unroll
-    for (int g = 0; g < R-1; ++g) dst.remote[g][i] = v;
+    for (int g = 0; g < R-1; ++g) {
+        dst.remote[g][i] = v;
+        if constexpr (query) {
+            const int m = meta.rows, h = meta.heads;
+            int32_t* p = reinterpret_cast<int32_t*>(dst.remote[g] + vectors);
+            if (i < m) p[i] = meta.positions[i];
+            if (meta.lengths && i < (meta.groups ? m : 1)) p[m+i] = meta.lengths[i];
+            if (meta.groups && i < h*m) p[2*m+i] = meta.groups[i];
+            if (meta.sinks && i < h) p[2*m+h*m+i] = __float_as_int(meta.sinks[(g+1)*h+i]);
+        }
+    }
     __threadfence_system();
 }
 
@@ -1430,12 +1449,18 @@ public:
                 check(cudaMemcpyPeerAsync(w+h*kb,g,static_cast<const char*>(x.vb)+g*h*vb,0,h*vb,r.stream), "EP value weights");
             }
         }
+        int latent_words = 0;
         if (qb) {
             // A single 1024-element row replaces up to 64 projected FP32
             // heads and their rotary channels. r.input is idle until MoE.
-            static_assert(1024 * 2 <= dim * sizeof(float));
             const int n = int((gemm ? size_t(2048)*m : own::act_size(1024,m))/sizeof(uint4));
-            publish_projection<R><<<(n+255)/256,256,0,main>>>(residuals,static_cast<const uint4*>(x.latent),n);
+            latent_words = 4*n;
+            if (n < ne || latent_words + 2*m + ne + h > dim*m)
+                throw std::invalid_argument("EP query metadata dimensions");
+            const QueryMeta meta{x.pos,x.pq ? x.pq->n_kv : x.length,
+                                 x.pq ? x.pq->head_of : nullptr,x.sinks,m,h};
+            publish_projection<R,true><<<(n+255)/256,256,0,main>>>(
+                residuals,static_cast<const uint4*>(x.latent),n,meta);
         } else {
             const int vectors = x.heads*m*64;
             scatter_queries<R><<<(vectors+255)/256,256,0,main>>>(packets,
@@ -1468,6 +1493,21 @@ public:
             auto* qa = reinterpret_cast<float*>(buf);
             void* sc = buf + absorbed;
             float* y = packets.rope[g] + 64*ne;
+            const int32_t* pos = x.pos;
+            const int32_t* length = x.length;
+            const float* sinks = x.sinks ? x.sinks+g*h : nullptr;
+            const MlaPerQuery* pq = x.pq;
+            MlaPerQuery local{};
+            if (g && qb) {
+                pos = reinterpret_cast<const int32_t*>(r.input+latent_words);
+                if (sinks) sinks = reinterpret_cast<const float*>(pos+2*m+ne);
+                if (pq) {
+                    local = *pq;
+                    local.n_kv = pos+m;
+                    local.head_of = pos+2*m;
+                    pq = &local;
+                } else if (length) length = pos+m;
+            }
             if (qb) {
                 const void* weights = g ? r.qb_weights.at(x.block) : x.qb;
                 const void* qr = g ? r.input : x.latent;
@@ -1477,11 +1517,11 @@ public:
                 } else {
                     own::mmvq(x.qt,weights,qr,packets.q[g],1024,h*256,m,s);
                 }
-                rope_norm(packets.q[g],packets.rope[g],64,64,h,m,x.pos,x.rope_base,s,256,192);
+                rope_norm(packets.q[g],packets.rope[g],64,64,h,m,pos,x.rope_base,s,256,192);
             }
             // Per-query head indices start at zero on every shard. The
             // same prefix of the original metadata describes that layout.
-            mla_absorb(packets.q[g], k, x.kt, 256,192,512,h,m,qa,sc,s,x.pq);
+            mla_absorb(packets.q[g], k, x.kt, 256,192,512,h,m,qa,sc,s,pq);
             const void* lat = x.lat;
             const void* pe = x.pe;
             const int32_t* positions = x.kv_pos;
@@ -1507,10 +1547,10 @@ public:
                 lat = to;
                 pe = rot;
             }
-            mla_attention(qa, packets.rope[g], lat, pe, kKvQ8, x.sinks ? x.sinks+g*h : nullptr, v, x.vt,
-                          512,64,256,h,m,x.n_kv,x.pos,positions,x.window,1.0f/16.0f,y,sc,s,
-                          x.stride,x.pq ? nullptr : x.length,x.sel,x.n_sel,x.max_sel,
-                          x.pq,x.ring,x.linear,x.slots,nullptr,x.heads);
+            mla_attention(qa, packets.rope[g], lat, pe, kKvQ8, sinks, v, x.vt,
+                          512,64,256,h,m,x.n_kv,pos,positions,x.window,1.0f/16.0f,y,sc,s,
+                          x.stride,pq ? nullptr : length,x.sel,x.n_sel,x.max_sel,
+                          pq,x.ring,x.linear,x.slots,nullptr,x.heads);
             gather_heads<<<(ne*64+255)/256,256,0,s>>>(reinterpret_cast<float4*>(x.result),
                 reinterpret_cast<const float4*>(y),g,R,h*64,ne*64);
             check(cudaPeekAtLastError(), "EP head return");
@@ -1588,7 +1628,7 @@ public:
             for (int g = 1; g < R; ++g)
                 dst.remote[g-1] = reinterpret_cast<uint4*>(a[g].q);
             const int n = int(own::act_size(in, rows)/sizeof(uint4));
-            publish_projection<R><<<(n+255)/256,256,0,main>>>(dst, static_cast<const uint4*>(q8), n);
+            publish_projection<R><<<(n+255)/256,256,0,main>>>(dst, static_cast<const uint4*>(q8), n, {});
             check(cudaPeekAtLastError(), "TP posted Q8 image");
         }
         fork(main);
