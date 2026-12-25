@@ -17,9 +17,10 @@ struct Layer {
 };
 
 struct Stats {
+    double routed_ms = 0;
     int slots = 0;
     size_t bytes = 0, staged_bytes = 0, staged_experts = 0;
-    size_t cpu_result_bytes = 0;
+    size_t cpu_result_bytes = 0, promotions = 0, live_bytes = 0;
     size_t forecast_bytes = 0, forecast_picks = 0, forecast_uploads = 0;
     long gpu_picks = 0, cpu_picks = 0;
 };

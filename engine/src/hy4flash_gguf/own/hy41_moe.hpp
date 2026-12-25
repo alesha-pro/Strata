@@ -28,6 +28,7 @@ constexpr size_t bytes(int t) { return size_t(D) * D / 256 * block_bytes(t); }
 // Opt-in two-launch decode. The weighted variant reduces only this rank's
 // active picks, in router order. Null slots denote a fully resident layer.
 bool fused_window();
+int mma_min_tokens();
 void weighted(ExpertGroup planes, int gu, int dn, const float* x, const int* ids,
               const int* slot_of, const float* weights, float* y, int m,
               float clamp, void* workspace, void* stream);

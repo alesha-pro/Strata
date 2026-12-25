@@ -19172,6 +19172,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY4_FLASH_EP_LIVE_SLOTS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/peer_team.cu",
+     "line": 720,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "a9b029fa53",
+   "first_date": "2026-12-25",
+   "since": null,
+   "last_commit": "a9b029fa53",
+   "last_date": "2026-12-25",
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_EP_ORDERED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/peer_team.cu",
+     "line": 601,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "dfae06b24e",
+   "first_date": "2026-12-25",
+   "since": null,
+   "last_commit": "dfae06b24e",
+   "last_date": "2026-12-25",
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Stage every cold expert and combine FP32 parts in router order for cross-rank checks.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY4_FLASH_EP_PREFETCH",
    "backends": [
     "cuda-hip"

@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -40,7 +41,19 @@ int main() try {
         for (int i = 1; i < dim; ++i) std::memcpy(row+i*(stride/dim), row, stride/dim);
     }
     Layer l{1, 7.f, {8,8,8}, {stride,stride,stride}, {weights.data(),weights.data(),weights.data()}};
-    auto team = Team::create(ranks, {l}, 0);
+    const char* ahead = std::getenv("STRATA_HY4_FLASH_EP_PREFETCH");
+    const bool overlap = ranks == 2 && ahead && std::atoi(ahead);
+    std::vector<Layer> layers{l};
+    std::vector<uint8_t> negative;
+    if (overlap) {
+        negative = weights;
+        for (size_t off = 1; off < negative.size(); off += 34) negative[off] ^= 0x80;
+        layers.push_back(l);
+        layers.back().block = 2;
+        layers.back().data[2] = negative.data();
+    }
+    // A 257-row prompt crosses two tile boundaries in the DMA overlap test.
+    auto team = Team::create(ranks, layers, 0, {}, overlap ? 128 : 2048);
     constexpr int m = 257;
     std::vector<float> x(m*dim, 0.5f), rw(m*picks), output(m*dim);
     std::vector<int32_t> ids(m*picks);
@@ -60,8 +73,15 @@ int main() try {
     std::vector<float> ref(dim*picks);
     if (!cpu.compute(fmt, plane, plane, plane, order, picks, x.data(), ref.data(), err))
         throw std::runtime_error(err);
-    for (int rows : {1,8,1,9,m,8}) {
-        team->moe(1, dx, di, dr, dy, rows, s);
+    const char* major = std::getenv("STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR");
+    const bool reuse = overlap && major && std::atoi(major);
+    const std::vector<int> calls = reuse ? std::vector<int>{1,8,1,9,m,m,m,-m,-m,8,m,m} :
+                                   overlap ? std::vector<int>{1,8,1,9,m,-m,m,8,m,-m} :
+                                             ranks == 4 ? std::vector<int>{1,4,3,8,1,9,2,4,m,8} :
+                                             std::vector<int>{1,8,1,9,m,8};
+    for (int call : calls) {
+        const int rows = std::abs(call);
+        team->moe(call < 0 ? 2 : 1, dx, di, dr, dy, rows, s);
         check(cudaMemcpyAsync(output.data(), dy, rows*dim*4, cudaMemcpyDeviceToHost,s), "download");
         check(cudaStreamSynchronize(s), "test sync");
         auto stats = team->finish();
@@ -69,6 +89,7 @@ int main() try {
         for (int t = 0; t < rows; ++t) for (int k = 0; k < dim; ++k) {
             float sum = 0;
             for (int j = 0; j < picks; ++j) sum = std::fma(ref[((t+j)%picks)*dim+k], rw[t*picks+j], sum);
+            if (call < 0) sum = -sum;
             float actual = output[t*dim+k];
             if (!std::isfinite(actual) || std::abs(actual-sum) > 0.002f*std::abs(sum))
                 throw std::runtime_error("EP mismatch: " + std::to_string(actual) + " vs " + std::to_string(sum));
@@ -78,9 +99,17 @@ int main() try {
                     rows, stats.slots, stats.gpu_picks, stats.cpu_picks, stats.staged_bytes, worst);
     }
     auto stats = team->finish();
-    if (ranks == 2 && stats.slots == 376 && (stats.cpu_picks != 4*27 || stats.staged_experts != 136))
+    const char* cache = std::getenv("STRATA_HY4_FLASH_EP_LIVE_SLOTS");
+    const bool live = cache && std::atoi(cache) > 0;
+    if (live && ranks == 2 && stats.slots == 376 && (!stats.promotions || !stats.live_bytes ||
+                                                    stats.cpu_picks >= 4*27 || stats.staged_experts != 136))
+        throw std::runtime_error("live placement did not reduce CPU work");
+    if (!live && ranks == 2 && stats.slots == 376 && (stats.cpu_picks != 4*27 || stats.staged_experts != 136))
         throw std::runtime_error("partial placement counters");
-    if (stats.slots == experts && (stats.cpu_picks || stats.staged_bytes)) throw std::runtime_error("resident miss");
+    if (overlap && stats.slots == 2*376 && ((!live && stats.cpu_picks != 4*27) || stats.staged_experts != (reuse ? 3 : 6)*136))
+        throw std::runtime_error("overlap staging counters");
+    if (stats.slots == int(layers.size())*experts && (stats.cpu_picks || stats.staged_bytes))
+        throw std::runtime_error("resident miss");
     if (stats.slots == experts) {
         // Compare all eight rows with the final eager pass. A replay must
         // read live inputs and account for the rows even though it bypasses moe().

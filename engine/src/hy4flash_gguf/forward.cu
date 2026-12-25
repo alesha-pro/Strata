@@ -4084,8 +4084,8 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
         if (std::strcmp(ep, "2") && std::strcmp(ep, "4"))
             throw std::invalid_argument("STRATA_HY4_FLASH_EP must be 0, 2 or 4");
         if (g.n_experts != 512 || g.top_k != 16 || g.expert_dim != 1536 || g.expert_ff != 1536 ||
-            g.hidden_dim != 3072 || prefill_borrow_on() || layer_major_on() || expert_major_on())
-            throw std::invalid_argument("EP needs Hy4 geometry and regular, non-borrowed prefill");
+            g.hidden_dim != 3072 || prefill_borrow_on() || expert_major_on() || auto_chunk_on())
+            throw std::invalid_argument("EP needs Hy4 geometry and fixed, non-borrowed attention tiles");
         std::vector<peer::Layer> layers;
         for (int il = 0; il < blocks; ++il) if (g.layers[il].expert_ordinal >= 0) {
             peer::Layer layer{};
@@ -4112,8 +4112,8 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
         // first request is not representative of the next full-size chunk.
         if (!opt.cache) throw std::invalid_argument("EP needs a reserved KV cache");
         const int ctx = opt.cache->max_tokens;
-        const int ct = std::min(ctx, prefill_chunk_max());
-        const auto plan = prefill_workspace_plan(file, g, ct, ctx, 0, kGemmT, g.n_experts, false, kGemmT, opt.cache);
+        const int ct = std::min(ctx, prefill_compute_chunk());
+        const auto plan = prefill_workspace_plan(file, g, ct, ctx, 0, kGemmT, g.n_experts, false, kGemmT, opt.cache, true);
         size_t work = 0;
         for (auto bytes : plan) work += (bytes + 255) & ~size_t(255);
         int64_t heads = 0;
@@ -5951,6 +5951,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
     }
     auto t_hd = std::chrono::steady_clock::now();
+    std::unique_ptr<PrefillProfile> peer_timing;
+    if (wk.team && nt > kWindowTokens && !opt.exact_columns && !token_replay) {
+        const auto* timing = std::getenv("STRATA_HY4_FLASH_PREFILL_PROFILE");
+        if (timing && std::atoi(timing)) peer_timing = std::make_unique<PrefillProfile>();
+    }
     if (!token_replay) {
     // Device-side embedding lookup inside the captured graph (eliminates per-step host sync and nt+1 launches).
     if (defer_embed_to_graph) {
@@ -6091,7 +6096,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if (pt != nullptr) tick(pt->weights, t_aw);
 
         const auto t_at = std::chrono::steady_clock::now();
-        auto* profile = collecting_experts() ? g_layer_major->super.profile : nullptr;
+        auto* profile = collecting_experts() ? g_layer_major->super.profile : peer_timing.get();
         if (profile) profile->attention.mark(stream);
 
         // Warm weights before capture and keep scratch pointers stable. KV position and length change on
@@ -6594,6 +6599,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         hcfn.reset(); qa.reset(); qb.reset(); kvm.reset(); kb.reset(); vb.reset(); agate.reset(); wo.reset();
 
         // Capture the FFN with attention when expert execution supports it.
+        if (peer_timing) peer_timing->experts.mark(stream);
         const auto t_fw = std::chrono::steady_clock::now();
         if (!replay || partial_attn_graph) {
         W hcffn = take(gg, rs, budget, blk(il) + "hc_ffn_fn.weight");
@@ -6718,7 +6724,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             S m_sc = sc_pool.get(Scratch::kFfnSc,
                                  latent_moe_scratch_bytes(n_embd, expert_dim, expert_ff, n_expert,
                                                           g.top_k, nt, t_ge, t_ue, t_de, mmq_slots, mmq_rows,
-                                                          moe_window || moe_wide, collecting_experts()));
+                                                          moe_window || moe_wide, wk.team || collecting_experts()));
             if (!m_sc.p) {
                 err = "forward_prefill: block " + std::to_string(il) + "'s MoE scratch";
                 return false;
@@ -6755,7 +6761,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             // The resident staging plan must outlive latent_moe.
             ExpertGroup rg_part{};
             LatentMoeTile tile{};
-            if (g_layer_major && !collecting_experts() && !slices.complete && !wk.borrowed_layer && !g_layer_major->stream_experts) {
+            if (!wk.team && g_layer_major && !collecting_experts() && !slices.complete && !wk.borrowed_layer && !g_layer_major->stream_experts) {
                 auto& lm = *g_layer_major;
                 const size_t bytes = tensor_payload_bytes(*ti_ge) + tensor_payload_bytes(*ti_ue)
                                    + tensor_payload_bytes(*ti_de);
@@ -7097,6 +7103,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         std::swap(state, next);
 
+        if (peer_timing) peer_timing->experts.mark(stream);
         if(window_expected && !token_capturing && !slices.wait_window_layer(il,window_expected)) {err="window layer supply failed";return false;}
         if(async_this_layer) {
             async_last_layer=il;async_last_expected=async_expected;
@@ -7412,14 +7419,21 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // rather than find the sequence half extended.
     if (wk.team) {
         const auto s = wk.team->finish(verify_replay ? nt : 0);
+        if (peer_timing) {
+            auto& p = *peer_timing;
+            std::fprintf(stderr, "HY4_FLASH_EP_TIMING pos=%d rows=%d attn_ms=%.3f project_ms=%.3f "
+                         "index_ms=%.3f kv_attend_v_ms=%.3f output_ms=%.3f ffn_ms=%.3f routed_ms=%.3f\n",
+                         base_pos, nt, p.attention.ms(), p.project.ms(), p.index.ms(), p.core.ms(),
+                         p.out.ms(), p.experts.ms(), s.routed_ms);
+        }
         res->tier_slots = res->tier_filled = s.slots;
         res->tier_bytes = s.bytes;
         res->cpu_experts = s.cpu_picks;
         res->cpu_result_bytes = s.cpu_result_bytes;
-        res->h2d_bytes = s.staged_bytes + s.forecast_bytes;
+        res->h2d_bytes = s.staged_bytes + s.forecast_bytes + s.live_bytes;
         res->tier_hits = s.gpu_picks;
         res->tier_misses = s.cpu_picks;
-        res->offload = {s.staged_bytes + s.forecast_bytes, s.staged_experts + s.forecast_uploads,
+        res->offload = {res->h2d_bytes, s.staged_experts + s.forecast_uploads + s.promotions,
                         uint64_t(s.gpu_picks), uint64_t(s.cpu_picks)};
     }
     if (opt.cache != nullptr) opt.cache->len += nt;

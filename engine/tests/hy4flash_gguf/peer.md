@@ -33,8 +33,8 @@ export STRATA_HY41_ENGRAM_SHARD="$ENGRAM"
 For four reserved devices set CUDA_VISIBLE_DEVICES=0,1,2,3 and
 STRATA_HY4_FLASH_EP=4. For AngelSlim Q3_K omit the Maya scale option.
 Set STRATA_HY4_FLASH_EP=0 or unset it to return to the single-device tier.
-Do not combine EP with the host-only reference, layer-major prefill, borrowed
-prefill arena, or the single-device async/window scheduler. A failed peer mesh
+Do not combine EP with the host-only reference, expert-major packing, automatic chunk size,
+borrowed prefill arena, or the single-device async/window scheduler. A failed peer mesh
 aborts the requested mode. It never silently reports single-device results as EP.
 
 ## Placement and arithmetic
@@ -57,7 +57,8 @@ aborts the requested mode. It never silently reports single-device results as EP
 - **Decode and verification:** For 1 to 9 rows one producer kernel publishes
   inputs, IDs, and weights. A graph per rank, layer, and width computes the
   owned experts, combines them locally, then posts tagged FP16 pairs in
-  64-bit words. Two ranks exchange the entire vector. Four ranks each
+  64-bit words. Two ranks and four ranks below four rows exchange the entire vector.
+  For four or more rows, four ranks each
   reduce one quarter in FP32 in rank order and broadcast that quarter
   rounded to FP16. In partial mode a persistent AVX2 pool groups repeated misses
   in windows of up to eight positions. The primary adds one weighted FP16
@@ -69,7 +70,7 @@ aborts the requested mode. It never silently reports single-device results as EP
   dense matrices, the head, and drafter are not distributed. Set
   STRATA_HY4_FLASH_TP=0 to isolate EP.
 - **Prefill:** Each owner stages its cold complement once per input chunk.
-  The SM86 kernel works in tiles up to 2048 rows. Partial vectors use an
+  The SM86 kernel works in tiles up to 4096 rows. Partial vectors use an
   FP16 peer-DMA reduce-scatter, FP32 sum in rank order and FP16 all-gather.
   In partial mode the hit and miss counters cover decode windows only;
   prompt staging is reported in bytes and expert transfers.
@@ -83,6 +84,44 @@ aborts the requested mode. It never silently reports single-device results as EP
   are used. Late or unpredicted picks still run on CPU. The answer profile
   is independent of the predictor. No trained weights are bundled.
 
+## Larger prompts and verification
+
+Set STRATA_HY4_FLASH_PREFILL_CHUNK=4096 to use 4096-row tiles. For a partial
+tier, STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR=1 with
+STRATA_HY4_FLASH_PREFILL_SUPERCHUNK=16384 keeps the cold complement of a
+layer in its staging buffer for four tiles. The next layer waits until those
+tiles finish. This disables next-layer prefetch. Host activation storage is
+the default. STRATA_HY4_FLASH_PREFILL_LM_R=vram uses additional device memory.
+STRATA_HY4_FLASH_OFFLOAD_STATS=1 reports staged bytes and grouped layer rows.
+The latter counts prompt rows per layer once across ranks, including only
+tiles at or above the SM86 tensor core threshold.
+
+STRATA_HY4_FLASH_DFLY_GRAPH=1 captures the full verification pass on resident
+peers. With host misses, it captures each attention half for widths 3 to 8
+and leaves the CPU joins outside capture. Look for a replay message, since
+the first pass warms buffers and the second creates the graph.
+STRATA_HY41_DFLY_FAST_HEAD=1 screens proposals before rescoring 512 rows.
+The target options STRATA_HY4_FLASH_FUSED_ROUTER=1 and
+STRATA_HY4_FLASH_FUSED_GLUE=1 enable fused operations. For DFly serving,
+STRATA_HY4_FLASH_HEAD_SCREEN=1 restricts the target search to provable
+candidates for greedy sampling without a repetition penalty. When EOS is
+excluded, screening preserves at least two candidates.
+
+STRATA_HY4_FLASH_EP_LIVE_SLOTS=8 reserves up to eight additional experts per
+rank per MoE layer, above EP_SLOTS. Budget for these weights on each card.
+After a prompt tile, the GPU copies recent cold experts out of staging.
+During generation, each rank can replace one slot per layer per step.
+The host scores all verified picks with a 0.94 decay per step, including
+rejected proposals. Promotions share the copy stream and drain at the pass
+boundary. HY4_FLASH_EP_TOTAL reports promotion bytes separately from forecasts.
+For a cross-rank diagnostic set STRATA_HY4_FLASH_EP_ORDERED=1 on both
+layouts. It requires SM86 coverage of every expert layer. Each owner writes
+unweighted parts into rank zero in router order. A single FP32 combine
+replaces the FP16 exchange. Cold weights stage on every layer, even during
+decode, to use the same arithmetic on both layouts. This disables CPU
+misses, live slots and forecasting and can be very slow. Keep attention
+tile, KV format, indexer, draft and sampler identical across layouts.
+
 ## Checks
 
 The CUDA tests require two or four visible devices. The first uses a full-size
@@ -95,13 +134,21 @@ or model-level accuracy is implied.
 ```sh
 "$B/hy4_flash_peer_team_test"
 STRATA_HY4_FLASH_EP_PREFETCH=1 "$B/hy4_flash_peer_team_test"
+STRATA_HY4_FLASH_EP_PREFETCH=1 STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR=1 "$B/hy4_flash_peer_team_test"
+STRATA_HY4_FLASH_EP_LIVE_SLOTS=4 "$B/hy4_flash_peer_team_test"
 STRATA_HY4_FLASH_EP_SLOTS=256,256 "$B/hy4_flash_peer_sample_test" 16 16 "$IQ2_SAMPLE"
 STRATA_HY4_FLASH_EP_SLOTS=160,256 "$B/hy4_flash_peer_sample_test" 16 16 "$IQ2_SAMPLE"
+STRATA_HY4_FLASH_EP_ORDERED=1 STRATA_HY4_FLASH_EP_SLOTS=160,256 \
+  "$B/hy4_flash_peer_sample_test" 16 16 "$IQ2_SAMPLE"
+STRATA_HY4_FLASH_EP_ORDERED=1 STRATA_HY4_FLASH_EP_SLOTS=128,128,128,128 \
+  "$B/hy4_flash_peer_sample_test" 16 16 "$IQ2_SAMPLE"
 python3 engine/tests/hy4flash_gguf/peer_forecast.py "$B/synthetic-forecast.bin"
 STRATA_HY4_EXPERTNET_PATH="$B/synthetic-forecast.bin" STRATA_HY4_FLASH_EP_SLOTS=160,256 \
   "$B/hy4_flash_peer_sample_test" 16 16 "$IQ2_SAMPLE"
 ```
 
+The two ordered checks above require a byte-identical match to a single
+device for widths 1, 8 and 4096. Use the matching visible device count.
 The last command forces a ready hit on expert 511 and compares against the
 unsplit layer. It drains the copy stream before the timed loop. It measures
 neither the predictor's recall nor the latency of real lookahead.

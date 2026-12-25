@@ -521,6 +521,7 @@ static int window_mode() {
     return on;
 }
 
+int mma_min_tokens() { return mma_cutover(); }
 bool fused_window() { return window_mode() != 0; }
 
 void weighted(ExpertGroup planes, int gu, int dn, const float* x, const int* ids,

@@ -50,17 +50,19 @@ int main(int argc, char** argv) try {
         dev[k] = allocate(bank[k].size(), p);
     }
     if (f.peek() != EOF) throw std::runtime_error("wrong sample length");
-    const bool forecast = std::getenv("STRATA_HY4_EXPERTNET_PATH") != nullptr;
+    const char* order = std::getenv("STRATA_HY4_FLASH_EP_ORDERED");
+    const bool ordered = order && std::atoi(order);
+    const bool forecast = !ordered && std::getenv("STRATA_HY4_EXPERTNET_PATH") != nullptr;
     std::vector<peer::Layer> layers{layer};
     if (forecast) {
         layers.push_back(layer);
         layers.back().block = 2;
     }
-    auto team = peer::Team::create(ranks, layers, 0);
+    const int max_m = ordered ? 4096 : 2048;
+    auto team = peer::Team::create(ranks, layers, 0, {}, max_m);
     ExpertGroup group{dev[0], bytes(gu), dev[1], bytes(gu), dev[2], bytes(dn)};
     cudaStream_t stream;
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "sample stream");
-    constexpr int max_m = 2048;
     std::vector<int> ids(max_m*K);
     std::vector<float> x(max_m*D), w(max_m*K), ref(x.size()), out(x.size());
     std::mt19937 rng(741);
@@ -103,7 +105,7 @@ int main(int argc, char** argv) try {
         auto time = [&](bool parallel, std::vector<float>& y) {
             run(parallel);
             check(cudaStreamSynchronize(stream), "warmup");
-            const int repeats = m == max_m ? 3 : 24;
+            const int repeats = ordered ? 1 : m == max_m ? 3 : 24;
             const auto begin = std::chrono::steady_clock::now();
             for (int i = 0; i < repeats; ++i) run(parallel);
             check(cudaStreamSynchronize(stream), "sample join");
@@ -129,6 +131,9 @@ int main(int argc, char** argv) try {
                stats.forecast_picks-before.forecast_picks,stats.forecast_bytes);
         if (forecast && m <= 8 && stats.forecast_picks == before.forecast_picks)
             throw std::runtime_error("expected the fixture's cold expert 511 to land");
+        if (ordered && (stats.cpu_picks || stats.forecast_picks ||
+                        std::memcmp(out.data(), ref.data(), m*D*sizeof(float))))
+            throw std::runtime_error("ordered EP must match every bit of the monolithic result");
         if (!(rel < (resident == E ? 0.002 : 0.04))) throw std::runtime_error("excessive EP error");
     }
     team.reset();

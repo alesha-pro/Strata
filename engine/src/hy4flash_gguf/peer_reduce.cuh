@@ -161,10 +161,16 @@ static __global__ void split_four(Mailbox<4> box, int rank, float2* x, int shard
 }
 
 template<int R>
-inline void decode(Mailbox<R> box, int rank, float* x, int count, cudaStream_t stream) {
+inline void decode(Mailbox<R> box, int rank, float* x, int count, cudaStream_t stream, bool split = true) {
     if (rank < 0 || rank >= R || count <= 0 || count % 2 || count > 2 * max_pairs)
         throw std::invalid_argument("invalid peer decode extent");
     if constexpr (R == 4) {
+        if (!split) {
+            exchange<R><<<(count / 2 + threads - 1) / threads, threads, 0, stream>>>(
+                box, rank, reinterpret_cast<float2*>(x), count / 2);
+            check(cudaPeekAtLastError(), "peer exchange");
+            return;
+        }
         if (count % 8) throw std::invalid_argument("invalid 4-rank shard");
         split_four<<<(count / 8 + threads - 1) / threads, threads, 0, stream>>>(
             box, rank, reinterpret_cast<float2*>(x), count / 8);
