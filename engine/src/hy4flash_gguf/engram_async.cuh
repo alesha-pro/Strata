@@ -88,7 +88,8 @@ class EngramAsync {
     int width = 0, columns = 0;
 
     static std::string fill(Bank& bank, EngramRowProvider& provider, const Geometry& g,
-                            const std::vector<int32_t>& input, int tail, int gpu) {
+                            const std::vector<int32_t>& input, int tail, int gpu,
+                            const std::vector<int32_t>& parent) {
         if (gpu >= 0 && cudaSetDevice(gpu) != cudaSuccess) return "Engram copy device selection failed";
         const int n = bank.n, rows = g.engram_heads * n;
         const size_t values = size_t(rows) * g.engram_head_dim;
@@ -106,8 +107,11 @@ class EngramAsync {
             EngramHashParams hp{3, g.engram_heads_per_ngram, g.engram_heads, g.engram_pad_token,
                                 et.multipliers, et.head_bucket_counts, et.head_offsets,
                                 g.token_map.data(), int64_t(g.token_map.size())};
-            if (!engram_row_ids(hp, input.data()+tail, pos.data(), prev.data(), nullptr, n, ids, valid, err))
-                return err;
+            if (!parent.empty()) {
+                if (!engram_tree_row_ids(hp, input.data()+tail, parent.data(), n,
+                                         input.data(), tail, ids, valid, err)) return err;
+            } else if (!engram_row_ids(hp, input.data()+tail, pos.data(), prev.data(), nullptr,
+                                       n, ids, valid, err)) return err;
             for (auto id : ids) {
                 if (uint64_t(id) >= g.engram_total_rows) return "Engram hash outside table";
             }
@@ -125,7 +129,8 @@ public:
     // layer == -1 packs all tables into one DMA (linear decode or verify).
     // Layer-major calls schedule a whole prompt slab once, not per attention tile.
     bool issue(EngramRowProvider& provider, const Geometry& g, int layer, int base,
-               const int32_t* tokens, int n, const std::vector<int32_t>* history, std::string& err) {
+               const int32_t* tokens, int n, const std::vector<int32_t>* history, std::string& err,
+               const uint8_t* tree_parent = nullptr) {
         int first = 0, count = int(g.engram_tables.size());
         if (layer >= 0) {
             for (; first < count; ++first)
@@ -137,6 +142,17 @@ public:
         if (n <= 0 || base < 0 || (tail && (!history || history->size() < size_t(base)))) {
             err = "Engram lookahead needs the committed history";
             return false;
+        }
+        std::vector<int32_t> parent;
+        if (tree_parent) {
+            if (layer >= 0 || n > 8) {
+                err = "Engram tree is only valid for verify windows up to eight nodes";
+                return false;
+            }
+            // DflyTree stores an unsigned parent and leaves parent[0] at zero.
+            // Copy before dispatch: the draft buffer may be reused on rewind.
+            parent.assign(tree_parent, tree_parent+n);
+            parent[0] = -1;
         }
         std::vector<int32_t> input;
         input.reserve(tail + n);
@@ -154,7 +170,7 @@ public:
         bank.count = count;
         bank.n = n;
         if (verify && provider.mode() == EngramProviderMode::AsyncRam) {
-            err = fill(bank, provider, g, input, tail, -1);
+            err = fill(bank, provider, g, input, tail, -1, parent);
             return err.empty();
         }
         int gpu = -1;
@@ -162,8 +178,9 @@ public:
             err = "Engram could not query the current device";
             return false;
         }
-        bank.pending = std::async(std::launch::async, [&bank, &provider, &g, data=std::move(input), tail, gpu] {
-            return fill(bank, provider, g, data, tail, gpu);
+        bank.pending = std::async(std::launch::async, [&bank, &provider, &g, data=std::move(input),
+                                                        tree=std::move(parent), tail, gpu] {
+            return fill(bank, provider, g, data, tail, gpu, tree);
         });
         return true;
     }
