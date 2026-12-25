@@ -157,6 +157,27 @@ int main() try {
         if (std::memcmp(expected.data(), output.data(), cols*8*4)) throw std::runtime_error("TP mismatch");
     }
     std::puts("TP attention/shared output projections: bit exact");
+    const char* sequence = std::getenv("STRATA_HY4_FLASH_EP_WO");
+    if (sequence && std::atoi(sequence) && !overlap) {
+        // Uneven partitions and different values across the boundaries.
+        std::vector<__half> tokens(m*dim);
+        for (int t = 0; t < m; ++t)
+            std::fill_n(tokens.begin()+t*dim, dim, __float2half(float(1+t%13)));
+        auto* x16 = gpu(tokens.size(), tokens.data());
+        auto* y32 = gpu<float>(m*cols);
+        output.resize(m*cols);
+        if (!team->project_prompt(1, 8, w, reinterpret_cast<const uint16_t*>(x16),
+                                  y32, dim, cols, m, s))
+            throw std::runtime_error("sequence projection declined");
+        check(cudaStreamSynchronize(s), "WO join");
+        check(cudaMemcpy(output.data(), y32, output.size()*4, cudaMemcpyDeviceToHost), "WO result");
+        for (int t = 0; t < m; ++t) for (int j = 0; j < cols; ++j)
+            if (output[t*cols+j] != float(dim*(1+t%13)*(1+(j%17+2)%7))/4096.f)
+                throw std::runtime_error("sequence projection mismatch");
+        check(cudaFree(x16), "free");
+        check(cudaFree(y32), "free");
+        std::puts("sequence projection T=257: bit exact");
+    }
     team.reset();
     for (void* ptr : std::vector<void*>{dx, dr, dy, di, w, q, baseline}) check(cudaFree(ptr), "free");
     check(cudaStreamDestroy(s), "destroy");

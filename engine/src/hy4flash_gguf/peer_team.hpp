@@ -44,6 +44,8 @@ public:
     // Output-row TP: exact same per-row dot product, no split of a quantization block.
     virtual bool project(int block, bool shared, int type, const void* weight, const void* q8,
                          float* out, int in, int cols, int rows, void* stream) = 0;
+    virtual bool project_prompt(int block, int type, const void* weight, const uint16_t* input,
+                                float* output, int in, int cols, int rows, void* stream) = 0;
     virtual void attend(const AttentionTile& tile, void* stream) = 0;
     // Count the rows of a resident whole-pass replay, which bypasses moe().
     virtual Stats finish(int replay_rows = 0) = 0;

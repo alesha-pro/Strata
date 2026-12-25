@@ -7,6 +7,7 @@
 #include "prefill_profile.hpp"
 #include "peer_plan.hpp"
 #include "peer_reduce.cuh"
+#include "pgemm/dense_gemm.hpp"
 #include "../moe/expert_predictor.h"
 #include "strata/hy4flash_gguf/attention.hpp"
 #include "strata/hy4flash_gguf/cpu_experts.hpp"
@@ -105,6 +106,8 @@ struct Rank : Arena {
     float *input{}, *weights{}, *parts{}, *gate{}, *up{}, *projection{};
     uint8_t *q{}, *hidden{}, *staging{};
     std::map<std::pair<int,bool>, void*> projections;
+    std::unique_ptr<pgemm::DenseGemm> wo;
+    std::map<int, uint8_t*> wo_weights;
     std::map<int, char*> head_weights;
     std::pair<char*, size_t> head_work{}, head_kv{};
     cudaEvent_t sent{}, gathered{};
@@ -119,6 +122,10 @@ struct Rank : Arena {
         if (rank < 0) return;
         cudaGetDevice(&prev);
         cudaSetDevice(rank);
+        if (wo) {
+            cudaStreamSynchronize(stream);
+            wo.reset();
+        }
         if (copy) {
             cudaStreamSynchronize(copy);
             cudaStreamDestroy(copy);
@@ -1066,6 +1073,62 @@ public:
         }
     }
 
+    bool project_prompt(int block, int type, const void* weight, const uint16_t* input,
+                        float* output, int in, int cols, int rows, void* stream) override {
+        static const bool enabled = [] {
+            const auto* v = std::getenv("STRATA_HY4_FLASH_EP_WO");
+            return v && std::atoi(v) != 0;
+        }();
+        if (!enabled || !input || rows < 128 || rows > tile || cols != 3072 || in > 16384 ||
+            in <= 0 || in%256 || !pgemm::dequant_supported(type) || !own::mmvq_supported(type))
+            return false;
+        Restore restore;
+        auto main = static_cast<cudaStream_t>(stream);
+        const size_t bytes = own::mmvq_weight_bytes(type, in, cols);
+        if (!bytes) return false;
+        fork(main);
+        for (int g = R-1; g >= 0; --g) {
+            select(g);
+            auto& r = a[g];
+            if (!r.wo) {
+                // The complete matrix is needed on every peer. Only activations
+                // for this rank's contiguous token interval cross the link.
+                constexpr size_t elems = 3072*16384, workspace = 32u << 20;
+                auto* tmp = r.template alloc<uint16_t>(elems);
+                auto* ws = r.template alloc<char>(workspace);
+                r.wo = std::make_unique<pgemm::DenseGemm>();
+                std::string err;
+                if (!r.wo->init_external(r.stream, tmp, elems, ws, workspace, err))
+                    throw std::runtime_error("EP output projection: " + err);
+                if (!g) std::fprintf(stderr, "HY4_FLASH_EP_WO ranks=%d rows=%d\n", R, rows);
+            }
+            const int start = rows*g/R, count = rows*(g+1)/R - start;
+            const auto* x = input + start*in;
+            auto* y = output + start*cols;
+            const void* w = weight;
+            if (g) {
+                auto& cached = r.wo_weights[block];
+                if (!cached) {
+                    cached = r.template alloc<uint8_t>(bytes);
+                    check(cudaMemcpyPeerAsync(cached, g, weight, 0, bytes, r.stream), "EP WO weights");
+                }
+                w = cached;
+                // The routed parts are idle until after attention. A token
+                // needs at most 8192 floats for input and 3072 for output.
+                static_assert(8192 + 3072 <= dim*picks);
+                check(cudaMemcpyPeerAsync(r.parts, g, x, 0, count*in*2, r.stream), "EP WO input");
+                x = reinterpret_cast<uint16_t*>(r.parts);
+                y = r.parts + count*(in/2);
+            }
+            if (!r.wo->native(x, type, w, y, count, cols, in))
+                throw std::runtime_error("EP output projection GEMM");
+            if (g) check(cudaMemcpyPeerAsync(output + start*cols, 0, y, g, count*cols*4,
+                                              r.stream), "EP WO result");
+        }
+        join(main);
+        return true;
+    }
+
     bool project(int block, bool shared, int type, const void* weight, const void* q8, float* out,
                  int in, int cols, int rows, void* stream) override {
         if (!tp || rows > window || !q8 || cols != 3072 || in > 16384 || !own::mmvq_supported(type))
@@ -1079,7 +1142,9 @@ public:
             select(g);
             auto& r = a[g];
             const void* w = weight;
-            if (g) {
+            if (g && !shared && r.wo_weights.count(block)) {
+                w = r.wo_weights.at(block) + bytes*g;
+            } else if (g) {
                 auto& cached = r.projections[{block,shared}];
                 if (!cached) {
                     cached = r.template alloc<uint8_t>(bytes);

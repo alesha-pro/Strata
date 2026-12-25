@@ -110,6 +110,10 @@ to zero to return to ordinary EP.
   float and a replay counter. Both paths accumulate ranks in ascending
   order. Changing the number of ranks still changes the partial sums.
   EP_ORDERED takes precedence for comparisons across different layouts.
+- STRATA_HY4_FLASH_EP_WO=1 partitions FP16 prompt output projections
+  from 128 rows across ranks by token. Replicating the complete quantized
+  output matrices on each peer costs additional VRAM. Each token's dot
+  products stay on one GPU. Short windows still use output-row TP.
 - STRATA_HY4_FLASH_EP_HEADS=1 shards prompt attention. Use 2 for decode
   and verifier windows or 3 for both. Supported layers use Q8 KV, 64 sliding
   or 32 sparse heads, and 512 latent channels. Each rank absorbs the key

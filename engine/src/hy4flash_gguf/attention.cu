@@ -1997,8 +1997,11 @@ void mla_output(float* attn_kqv, const float* cur, const void* w_gate, int w_gat
         kqv = mat_stage(cur_in.mc, attn_kqv, q8, attn_width, n_tok, stream, kSiteWO);
     }
     kqv.packed_draft = cur_in.packed_draft;
-    if (!team || mat_gemm_path(cur_in.mc, n_tok, kSiteWO) ||
-        !team->project(block, false, wo_type, wo, kqv.q8, out, attn_width, n_embd, n_tok, stream))
+    const bool projected = team && !teacher_fp32 &&
+        (mat_gemm_path(cur_in.mc, n_tok, kSiteWO) ?
+            team->project_prompt(block, wo_type, wo, kqv.f16, out, attn_width, n_embd, n_tok, stream) :
+            team->project(block, false, wo_type, wo, kqv.q8, out, attn_width, n_embd, n_tok, stream));
+    if (!projected)
         mat_apply(kqv, wo_type, wo, out, attn_width, n_embd, n_tok, stream, kSiteWO);
     own::rms_norm_weighted_wide(out, post_norm, n_tok, n_embd, rms_eps, stream);
 
