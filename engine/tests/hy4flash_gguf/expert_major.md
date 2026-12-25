@@ -151,6 +151,8 @@ Use an empty scratch directory; 2048 rows of 120832 logits take 944 MiB.
 t=build/hy4_flash_expert_major_test
 export STRATA_HY4_FLASH_PREFILL_CHUNK=256 STRATA_HY4_FLASH_PREFILL_SUPERCHUNK=1024
 export STRATA_HY4_FLASH_PREFILL_PIPELINE=1 STRATA_HY4_FLASH_PREFILL_RESIDENT_MMQ=1
+# Use the same staged expert arithmetic in the control and grouped passes.
+export STRATA_HY4_FLASH_PREFILL_OFFLOAD_MMQ=64
 export STRATA_HY4_FLASH_PREFILL_DIRECT_DMA=1 STRATA_HY4_FLASH_PIN_EXPERT_MMAP=1
 "$t" --make-fixture "$scratch/mixed.gguf"
 STRATA_HY4_FLASH_PREFILL_EXPERT_MAJOR=0 "$t" "$scratch/mixed.gguf" fixture - 2048 2048 160 write "$scratch/ref.bin"
