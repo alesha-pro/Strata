@@ -177,6 +177,46 @@ int main(int argc,char** argv) {
     std::vector<float> repeat(m*D);
     CK(cudaMemcpy(repeat.data(),y,m*D*4,cudaMemcpyDeviceToHost));
     if (repeat!=result) {fprintf(stderr,"non-deterministic repeat\n");return 4;}
+    if (m>=FirstMma && !fp32) {
+        // Expert-major first collects token-major inputs and then packs
+        // expert-local hidden rows. Compare a second independently sorted
+        // order, including full and partial tiles, byte for byte.
+        std::vector<int> sorted;
+        std::vector<Tile> tiles;
+        for (int e=0;e<E;e++) {
+            int start=int(sorted.size());
+            for (int j=0;j<n;j++) if (ids[j]==e) sorted.push_back(j);
+            for (int j=0;j<cnt[e];j+=64) tiles.push_back({e,start+j,std::min(64,cnt[e]-j)});
+        }
+        auto* pairs=upload(sorted);
+        auto* plan=upload(tiles);
+        auto* q=alloc<char>(2ull*m*D);
+        auto* h=alloc<char>(2ull*n*D);
+        // Simulate the separate attention chunks of an expert-major pass.
+        pack_prompt(dx,q,m/2,nullptr);
+        pack_prompt(dx+(m/2)*D,q+2*(m/2)*D,m-m/2,nullptr);
+        CK(cudaMemset(parts,0xff,size_t(n)*D*4));
+        run_sorted(planes,gu,dn,q,pairs,plan,int(tiles.size()),h,parts,10.f,nullptr);
+        combine(parts,dw,y,m,nullptr);
+        CK(cudaMemcpy(repeat.data(),y,m*D*4,cudaMemcpyDeviceToHost));
+        if (repeat!=result) {fprintf(stderr,"compact route mismatch\n");return 11;}
+        CK(cudaFree(plan));
+        CK(cudaFree(pairs));
+        CK(cudaFree(h));
+        if (const char* mode=std::getenv("STRATA_HY41_MOE_TC"); mode && !std::strcmp(mode,"int8")) {
+            dense_int8(gu,bank[0],dx,D,D,m,ref,q,nullptr);
+            CK(cudaMemcpy(repeat.data(),ref,m*D*4,cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(oracle.data(),g,m*D*4,cudaMemcpyDeviceToHost));
+            double diff=0, power=0;
+            for (int i=0;i<m*D;i++) {
+                diff+=double(repeat[i]-oracle[i])*(repeat[i]-oracle[i]);
+                power+=double(oracle[i])*oracle[i];
+            }
+            printf("compact_exact=1 dense_rel_l2=%.7g ",sqrt(diff/power));
+            if (!(diff<0.0004*power)) return 12;
+        }
+        CK(cudaFree(q));
+    }
     // Disjoint cache hit and miss passes: first use a physical slot map,
     // then a per-pair index. Every missing row must remain untouched.
     std::vector<int> slots(E),index(n);

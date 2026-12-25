@@ -42,8 +42,12 @@ size_t scratch(int m, bool fp32 = false);
 void run(ExpertGroup planes, int gu, int dn, const float* x, const int* ids, const int* slot_of,
          float* parts, int m, float clamp, void* workspace, void* stream, bool fp32 = false);
 void combine(const float* parts, const float* weights, float* y, int m, void* stream);
+// Contiguous quantized weights [outputs, inputs] times FP32 [rows, inputs].
+// The caller supplies rows*inputs*2 bytes of 16-byte aligned staging.
+void dense_int8(int type, const void* weight, const float* x, int inputs, int outputs,
+                int rows, float* y, void* packed, void* stream);
 // Expert-major prompt: one packed row per token. Each 64-column tile indexes
-// the current batch's list of original (token, rank) entries. Only the FP16
+// the current batch's list of original (token, rank) entries. Only the packed
 // SwiGLU scratch uses local indices; final results scatter to the original ranks.
 void pack_prompt(const float* x, void* half_input, int m, void* stream);
 void run_sorted(ExpertGroup planes, int gu, int dn, void* half_input, int* pairs,

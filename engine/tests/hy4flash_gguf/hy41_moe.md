@@ -6,6 +6,29 @@ The last MoE option defaults to OFF. It changes arithmetic. For host-offloaded p
 Check the `HY4_FLASH_PREFILL_BATCH` line. A fetch callback without a staging ring can supply only
 one token's 16 slots at a time. The new kernel still fuses the projections in that case.
 
+## Prompt arithmetic on SM86
+
+Leave `STRATA_HY41_MOE_TC` unset for the original FP16 input and FP32
+accumulation. The two experimental settings below apply to both the
+device sort and the expert-major prompt pass. They change the arithmetic.
+
+* `int8` uses 32-element activation blocks with an FP32 scale and scaled
+  sum. A pair of asynchronous stages feeds integer matrix products.
+  Two separate integer sums preserve split weight scales at 16 channels.
+  Each integer product is rescaled into an FP32 accumulator. The gate and
+  up share the activation tile. The kernel applies SwiGLU and packs the
+  result before writing it. The dense entry point accepts the same GGUF
+  formats and Q8_0 for aligned matrices. The engine does not select that
+  entry point for ordinary dense layers.
+* `half` accumulates 64 input channels in FP16 and adds each partial to
+  the running FP32 total. The shorter interval limits rounding but
+  does not eliminate overflow. Check logits for each model.
+
+Run the routed benchmark below for each setting at 257 and 4096 tokens.
+It checks both routing orders and compares integer dense output against
+pedantic FP32 SGEMM. Pass `22 22 4096 synthetic` to cover IQ2_S. GGUF
+type 16 in the actual Maya-S file is IQ2_XXS.
+
 ## GGUF inventory
 
 Read GGUF v3 tensor directories at these revisions.

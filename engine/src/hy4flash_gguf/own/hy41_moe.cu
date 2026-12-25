@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <type_traits>
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
@@ -358,6 +359,19 @@ void window(ExpertGroup planes, int gu, int dn, const float* x, const int* ids,
     });
 }
 
+#include "../sm86_moe_imma.cuh"
+
+enum class Mma { Normal, Int8, Half };
+Mma mma_mode() {
+    static const Mma mode = [] {
+        const char* v = std::getenv("STRATA_HY41_MOE_TC");
+        if (v && std::strcmp(v,"int8")==0) return Mma::Int8;
+        if (v && std::strcmp(v,"half")==0) return Mma::Half;
+        return Mma::Normal;
+    }();
+    return mode;
+}
+
 // 64 feature rows (32 gate and 32 up, or 64 down) x 64 token columns.
 // Each warp owns two 16x16 fragments. Double buffer the activation plane.
 // No half weight ever leaves the CTA. WMMA lowers to ldmatrix and
@@ -387,7 +401,7 @@ __device__ inline void prefetch(half* dst, const half* x, const int* pairs, int 
 #endif
 }
 
-template<int T,bool GU,bool Compact>
+template<int T,bool GU,bool Compact,bool Half=false>
 __global__ void grouped(ExpertGroup w, const Tile* tiles, const int* size, const int* pairs,
                         const half* x, half* hidden, float* parts, float clamp) {
     using namespace nvcuda::wmma;
@@ -404,6 +418,9 @@ __global__ void grouped(ExpertGroup w, const Tile* tiles, const int* size, const
     fragment<accumulator,16,16,16,float> acc[2];
     fill_fragment(acc[0],0.f);
     fill_fragment(acc[1],0.f);
+    // Reset the half accumulator every 64 channels and widen the
+    // fragments before accumulating the next independent dot product.
+    fragment<accumulator,16,16,16,half> local[2];
     prefetch<GU,Compact>(sm.s.x[0],x,pairs,tile.count,0);
     #pragma unroll 1
     for (int k=0;k<D;k+=64) {
@@ -432,7 +449,16 @@ __global__ void grouped(ExpertGroup w, const Tile* tiles, const int* size, const
             for (int r=0;r<2;r++) {
                 fragment<matrix_a,16,16,16,half,row_major> fa;
                 load_matrix_sync(fa,sm.s.w+((warp/4)*16+r*32)*LD+i,LD);
-                mma_sync(acc[r],fa,fb,acc[r]);
+                if constexpr (Half) {
+                    if (!i) fill_fragment(local[r],__float2half(0.f));
+                    mma_sync(local[r],fa,fb,local[r]);
+                    if (i==48) {
+                        static_assert(local[0].num_elements == acc[0].num_elements);
+                        #pragma unroll
+                        for (int j=0;j<acc[r].num_elements;j++)
+                            acc[r].x[j] += __half2float(local[r].x[j]);
+                    }
+                } else mma_sync(acc[r],fa,fb,acc[r]);
             }
         }
         __syncthreads();
@@ -505,6 +531,13 @@ void project(int type, ExpertGroup planes, int m, const int* ids, const int* map
         if (!Compact && m<mma_cutover())
             small<T,GU><<<dim3(D/32,l.capacity),256,0,st>>>(planes,ids,map,m==1?nullptr:l.tiles,l.size,
                 m==1?nullptr:l.pairs,static_cast<Q8*>(x),static_cast<Q8*>(l.h),parts,clamp);
+        else if (mma_mode() == Mma::Int8)
+            imma::project8<T,GU><<<dim3(D/(GU?32:64),l.capacity),256,0,st>>>(planes,l.tiles,
+                Compact ? nullptr : l.size,l.pairs,static_cast<const imma::Byte*>(x),
+                static_cast<imma::Byte*>(l.h),parts,clamp,Compact);
+        else if (mma_mode() == Mma::Half)
+            grouped<T,GU,Compact,true><<<dim3(D/(GU?32:64),l.capacity),256,0,st>>>(planes,l.tiles,l.size,l.pairs,
+                static_cast<half*>(x),static_cast<half*>(l.h),parts,clamp);
         else
             grouped<T,GU,Compact><<<dim3(D/(GU?32:64),l.capacity),256,0,st>>>(planes,l.tiles,l.size,l.pairs,
                 static_cast<half*>(x),static_cast<half*>(l.h),parts,clamp);
@@ -537,7 +570,30 @@ void weighted(ExpertGroup planes, int gu, int dn, const float* x, const int* ids
 
 size_t scratch(int m,bool fp32) { return Layout(m,nullptr,fp32).bytes; }
 
+void dense_int8(int type, const void* weight, const float* x, int inputs, int outputs,
+                int rows, float* y, void* packed, void* stream) {
+    if (!weight || !x || !y || !packed || inputs<=0 || inputs%256 || outputs<=0 || outputs%64 ||
+        rows<=0 || rows>65536 || inputs>65536 || (type!=8 && !bytes(type)))
+        throw std::invalid_argument("invalid sm86 dense projection");
+    auto st=static_cast<cudaStream_t>(stream);
+    auto* q=static_cast<imma::Byte*>(packed);
+    imma::encode_input<<<rows*(inputs/256),256,0,st>>>(x,q,inputs);
+    ExpertGroup w{};
+    w.down=weight;
+    const auto launch=[&](auto tag) {
+        imma::project8<decltype(tag)::value,false><<<dim3(outputs/64,(rows+63)/64),256,0,st>>>(
+            w,nullptr,nullptr,nullptr,q,nullptr,y,0.f,false,inputs,rows,outputs);
+    };
+    if (type==8) launch(std::integral_constant<int,8>{});
+    else format(type,launch);
+}
+
 void pack_prompt(const float* x,void* half_input,int m,void* stream) {
+    if (mma_mode() == Mma::Int8) {
+        imma::encode_input<<<m*D/256,256,0,static_cast<cudaStream_t>(stream)>>>(x,
+            static_cast<imma::Byte*>(half_input),D);
+        return;
+    }
     to_half<<<m*D/256,256,0,static_cast<cudaStream_t>(stream)>>>(x,static_cast<half*>(half_input));
 }
 
@@ -589,7 +645,7 @@ void run(ExpertGroup planes,int gu,int dn,const float* x,const int* ids,const in
     }
     if (m>1) route<<<1,E,0,st>>>(ids,slot_of,planes.index,m*K,m<mma_cutover()?16:64,l.pairs,l.tiles,l.size);
     if (m<mma_cutover()) quant<<<m*D/256,256,0,st>>>(x,static_cast<Q8*>(l.x));
-    else to_half<<<m*D/256,256,0,st>>>(x,static_cast<half*>(l.x));
+    else pack_prompt(x,l.x,m,stream);
     project<true>(gu,planes,m,ids,slot_of,l,parts,clamp,st);
     project<false>(dn,planes,m,ids,slot_of,l,parts,clamp,st);
 }

@@ -17214,6 +17214,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY41_MOE_TC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/own/hy41_moe.cu",
+     "line": 367,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "hy4-flash",
+   "note": "Grouped prompt projections. int8 uses Q8 activation tiles with integer tensor cores. half widens FP16 partials every 64 inputs. The default keeps FP32 accumulation.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY41_PAIRED_SCREEN",
    "backends": [
     "cuda-hip"
