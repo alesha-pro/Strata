@@ -654,6 +654,8 @@ int run_impl(int argc, char** argv) {
         std::fprintf(stderr, "HY41_CPU_EXPERTS reference=1 activation=Q8_K\n");
     }
     std::string guard, shape;
+    const char* scale_file = flag_value(argc, argv, "--hy41-scales");
+    if (direct && !scale_file) scale_file = std::getenv("STRATA_HY41_ENGRAM_SCALES");
     Geometry g;
     try {
         const GgufModel model(hy4_shards(path));
@@ -668,6 +670,11 @@ int run_impl(int argc, char** argv) {
                 return 2;
             }
             if (direct) load_hy41(model, g);
+            if (direct && g.engram_table_type == 43 && !scale_file) {
+                const auto* name = meta.get("general.name");
+                if (name && name->s.rfind("Hy4.1-Flash-Maya-", 0) == 0)
+                    throw std::runtime_error("Maya FP8 Engram needs --hy41-scales or STRATA_HY41_ENGRAM_SCALES");
+            }
             if (has_flag(argc, argv, "--mtp") && g.n_mtp_blocks == 0)
                 throw std::runtime_error("--mtp needs a next-token layer, absent from this GGUF");
             shape = describe(g);
@@ -684,7 +691,7 @@ int run_impl(int argc, char** argv) {
     }
 
     std::vector<uint16_t> engram_scales;
-    if (const char* scale_file = flag_value(argc, argv, "--hy41-scales")) {
+    if (scale_file) {
         if (!direct || g.engram_table_type != 43) {
             std::fprintf(stderr, "hy4_flash: --hy41-scales needs --hy41-direct and FP8 Engram\n");
             return 2;
