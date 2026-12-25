@@ -9993,6 +9993,63 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     return (tpath / "vocab.json").exists()
 
 
+def _ensure_tekken_tokenizer(tokenizer) -> Path | None:
+    """The tokenizer directory of a Mistral model from its `tekken.json` (tools/tekken_tokenizer.py), for a `tokenizer` setting that names the
+    file or a directory holding it (the model's) and has no `vocab.json` of its own. The files are written beside the tekken.json, or under this
+    Strata's own `pack/` directory (`pack/tekken-tokenizer-<hash>`) when that place cannot be written or already holds a tokenizer another tool
+    made (never replaced). They record the file's SHA-256: a directory built from the same file is reused, any other file builds it again. None
+    when there is no tekken.json there; the file is not a Tekken vocabulary when it raises."""
+    import tekken_tokenizer
+    src = tekken_tokenizer.find_tekken(tokenizer)
+    if src is None:
+        return None
+    st = tekken_tokenizer.stamp(src)
+
+    def build(out: Path) -> bool:                         # True when the files were written, False when they were already there
+        if not tekken_tokenizer.is_built(out, st) and any((out / n).exists() for n in tekken_tokenizer.FILES):
+            raise FileExistsError(f"{out} holds a tokenizer this did not build; it is left as it is")
+        fresh = not tekken_tokenizer.is_built(out, st)
+        tekken_tokenizer.convert_files(src, out)
+        return fresh
+
+    out = src.parent
+    try:
+        fresh = build(out)
+    except OSError:                                     # a read-only model directory, or one with another tool's files: build inside this Strata
+        out = ROOT / "pack" / f"tekken-tokenizer-{st['sha256'][:16]}"
+        fresh = build(out)
+    if fresh:
+        print(f"[strata] generated the tokenizer directory from {src} -> {out}", flush=True)
+    else:
+        print(f"[strata] the tokenizer directory built from {src.name} is current: {out}", flush=True)
+    return out
+
+
+def _chat_template_path(tpath: Path, pre) -> Path:
+    """The chat template the server reads: the tokenizer directory's own when it has one (exported with the tokenizer), else the original
+    model's.  A Tekken tokenizer is Mistral's, and a directory made without a template gets Mistral 5 Nano's
+    (serve/mistral_chat_template.jinja, which tools/tekken_tokenizer.py writes into a directory it builds): another model's template would
+    give prompts that look right and are wrong."""
+    tpl = tpath / "chat_template.jinja"
+    if not tpl.exists() and pre:
+        import strata_tokenizer as ST
+        if ST.pre_tokenizer_kind(pre) == "tekken":
+            return ROOT / "serve" / "mistral_chat_template.jinja"
+    return tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"
+
+
+def _house_think_spelling(tokens: list[str]) -> list[str]:
+    """The vocabulary with Mistral's `[THINK]` / `[/THINK]` spelled `<think>` / `</think>`, for a tokenizer directory another converter made
+    with that writing. The server reads and renders the markers the house way (serve/mistral_dialect.py, serve/frontend.py); the ids stay.
+    The list is returned as it is when there is nothing to rename."""
+    import tekken_tokenizer
+    if not any(m in tokens and h not in tokens for m, h in tekken_tokenizer.THINK_MAP.items()):
+        return tokens
+    print("[strata] the tokenizer spells its thinking markers [THINK] and [/THINK] (Mistral's writing); they are read as "
+          "<think> and </think>", flush=True)
+    return tekken_tokenizer.spell_think(tokens)
+
+
 def thinking_level_line(config_effort: str | None, inkling: bool, source: str | None = None) -> str | None:
     """The start-up line about the thinking level of requests that name none, or None when nothing is set.  It names only a
     level that is used (#7035): the config's `reasoning_effort` (every model), else, for Inkling-2-Mini, the level it falls
@@ -10225,6 +10282,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     tpath = Path(a.tokenizer)
     if a.engine == "strata" and not (tpath / "vocab.json").exists():
         _ensure_shape_tokenizer(cfg, tpath)
+    if a.engine == "strata" and not (tpath / "vocab.json").exists():      # a Mistral model: the directory comes from its tekken.json
+        import tekken_tokenizer
+        try:
+            tpath = _ensure_tekken_tokenizer(a.tokenizer) or tpath
+        except tekken_tokenizer.NotTekkenTokenizer as e:
+            ap.error(f"the model's tekken.json is not one this Strata reads: {e}")
     if a.engine == "strata" and not (tpath / "vocab.json").exists():
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
     if (tpath / "vocab.json").exists():
@@ -10233,6 +10296,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         tokens = [None] * len(vocab)
         for t, i in vocab.items():
             tokens[i] = t
+        tokens = _house_think_spelling(tokens)
         merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
         types = json.loads((tpath / "token_type.json").read_text())
         try:                                            # the pack's pre-tokenizer name and special ids
@@ -10380,9 +10444,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             "Thinking about it.</think>\n\nHello from the mock engine."],
             cycle=getattr(a, "script_cycle", False),
             delay_s=getattr(a, "script_delay", 0.0) or 0.0), None, {}
-    # the model's own chat template (exported with its tokenizer), else the original model's
-    tpl = tpath / "chat_template.jinja"
-    svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
+    svc = Service(engine, tok, ChatTemplate(_chat_template_path(tpath, tcfg.get("pre"))),
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))

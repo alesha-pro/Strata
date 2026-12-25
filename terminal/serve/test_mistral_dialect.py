@@ -1,5 +1,5 @@
 """Mistral's text spelling (serve/mistral_dialect.py), its parser (frontend.MistralOutputParser), the chat template of Mistral 5 Nano (the v15 layout of
-mistral-common: terminal/tests/data/mistral5/chat_template.jinja), the tool-format detection, the forced call and the HTTP frontends over the mock
+mistral-common: terminal/serve/mistral_chat_template.jinja), the tool-format detection, the forced call and the HTTP frontends over the mock
 engine.  No engine, no model: the tokenizer of the HTTP tests is the byte-level one, so the markers arrive as text.  The live model is not run here.
 
     python -m unittest serve.test_mistral_dialect
@@ -23,7 +23,7 @@ from serve.frontend import (ChatTemplate, Event, JsonOutputParser, MistralOutput
                             literal_tags, mark_think_literals, unmark_think_literals)
 from serve.server import ByteTokenizer, MockEngine, Service, StrataEngine, default_model_name, model_card_sampling, serve  # noqa: E402
 
-TEMPLATE = TERMINAL / "tests" / "data" / "mistral5" / "chat_template.jinja"
+TEMPLATE = TERMINAL / "serve" / "mistral_chat_template.jinja"
 FN = [{"name": "fn", "description": "test", "parameters": {}}]
 WEATHER = [{"name": "get_weather", "description": "Weather of a city",
             "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},

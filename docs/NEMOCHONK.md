@@ -139,6 +139,37 @@ The end-of-turn token is `stop` even on the last token, as in Strata's other eng
 the server reads it as `stop`. `terminal/serve/test_nemochonk_protocol.py` reads both versions' transcripts
 through the server's parsers, and the negotiation through a fake engine process.
 
+### The Python Server's Tokenizer
+
+The engine reads the checkpoint's `tekken.json` itself. The Python server (`terminal/serve/server.py`) does not: it reads a directory of
+`vocab.json`, `merges.txt`, `token_type.json` and `tokenizer.json` and takes the chat template from the same directory, and the checkpoint ships
+neither. The server builds the directory at its start when its `tokenizer` setting names the `tekken.json` file or the directory holding it, and
+that directory has no `vocab.json` of its own:
+
+```json
+{"arch": "mistral5-nano", "tokenizer": "/path/to/NemoChonk-Nano-95B-A7B-Preview", "args": ["--model", "/path/to/NemoChonk-Nano-95B-A7B-Preview", "--serve"]}
+```
+
+The four files and Mistral 5 Nano's chat template (`chat_template.jinja`) are written beside the `tekken.json`, or under this Strata's own
+`pack/` directory (`pack/tekken-tokenizer-<hash>`) when that place is read-only or already holds a tokenizer another tool made (it is never
+replaced); a `chat_template.jinja` already there is left alone. They are reused while the file's SHA-256 is the same. A tokenizer directory of
+this model that has no template is given Mistral's (`terminal/serve/mistral_chat_template.jinja`), not another model's. To build the
+directory without starting the server:
+
+```sh
+python tools/tekken_tokenizer.py --tekken /path/to/NemoChonk-Nano-95B-A7B-Preview --out pack/tokenizer
+```
+
+One name differs from the file. Mistral spells its thinking markers `[THINK]` (id 34) and `[/THINK]` (id 35); Strata's server and its other
+models write `<think>` and `</think>`, so the directory names those two tokens that way. The ids are the same and the model sees no difference.
+A directory built by another tool with Mistral's spelling still works: the server notices at its start, says so in a `[strata]` line and reads the
+two tokens as `<think>` and `</think>`. Without this, nothing fails at load, but the server cannot tell the reasoning from the answer.
+
+The directory was checked against tiktoken (0.14.0), the reference encoding of the same `tekken.json`, on 68 strings covering scripts and emoji,
+digits, whitespace runs, combining marks, control bytes and chat prompts with special tokens: the same ids on all of them, and the same ids on
+`server.py` as a whole (160,682 tokens). `terminal/tools/test_tekken_tokenizer.py` keeps those ids as its test (it needs the real file in
+`TEKKEN_JSON`), and `terminal/serve/test_tekken_tokenizer.py` covers the server's start.
+
 ---
 
 ## Mixed-Precision Safetensors Spec (Flash-422B / Custom Quants)
