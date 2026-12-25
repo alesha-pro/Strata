@@ -3612,7 +3612,7 @@ int prefill_compute_chunk() {
     if(g_auto_chunk>0)return g_auto_chunk;
     const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_CHUNK");
     const int rows = v && std::atoi(v) > 0 ? std::atoi(v) : (expert_major_on() ? 2048 : 512);
-    return peer::canonical_prompt() ? std::min(rows, peer::canonical_rows) : rows;
+    return peer::canonical_prompt() ? std::min(rows, peer::canonical_rows(peer::canonical_prompt())) : rows;
 }
 
 int prefill_chunk_max() {
@@ -7699,7 +7699,20 @@ bool forward_prefill(const std::string& gguf_path, const Geometry& g, const std:
     // A failed pass may already have written KV/indexer contents even if its host length was not
     // committed. Do not retry against those contents or publish a partially returned expert arena.
     try {
-        if(forward_prefill_impl(gguf_path,g,pack_dir,tokens,logits_out,err,opt)){
+        // A restored prompt can include rows produced in a verifier window.
+        // Give fresh prompt rows the same causal count and projection layout.
+        const auto run = [&](const ForwardOptions& pass) {
+            return forward_prefill_impl(gguf_path,g,pack_dir,tokens,logits_out,err,pass);
+        };
+        bool ok;
+        if (opt.dense && opt.dense->peer_ranks && opt.cache && !opt.exact_columns &&
+            peer::canonical_prompt() == 2 && tokens.size() > 1 && tokens.size() <= 4 &&
+            !opt.picture && !opt.teacher_state && !opt.host_reference) {
+            auto canonical = opt;
+            canonical.exact_columns = true;
+            ok = run(canonical);
+        } else ok = run(opt);
+        if(ok){
             if(opt.want_logits && opt.dense && opt.dense->work)opt.dense->work->auto_prompt_chunk=0;
             return true;
         }

@@ -707,7 +707,7 @@ int serve_loop(const ServeState& s) {
             history.resize(std::min(history.size(), size_t(s.cache->len)));
             // The draft verifier may have used a different precision and
             // reduction tree for generated tokens. Never park those as prompt KV.
-            if (peer::canonical_prompt()) history.resize(std::min(history.size(), ids.size()));
+            if (peer::canonical_prompt() == 1) history.resize(std::min(history.size(), ids.size()));
             cached = std::move(history);
         } else {
             cached.clear();
