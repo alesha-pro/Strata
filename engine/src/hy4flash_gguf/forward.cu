@@ -8203,8 +8203,8 @@ const void* forward_weight(DenseResidency& dense, const std::string& name, int& 
     return weight.p;
 }
 void forward_exchange_indexer(DenseResidency& dense, std::unique_ptr<IndexerCache>& slot) {
+    if (!dense.work && slot) dense.work = new DenseResidency::Work();
     if (dense.work) dense.work->idx.swap(slot);
-    else if (slot) throw std::logic_error("missing slot residency");
 }
 
 // Graph nodes capture the mapped KV address, even if all device allocations stay put.

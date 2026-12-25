@@ -65,6 +65,8 @@ add_executable(hy4_flash_verify_rows EXCLUDE_FROM_ALL ../tools/hy4_flash/verify_
 target_link_libraries(hy4_flash_verify_rows PRIVATE strata_hy4_flash)
 if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
   target_sources(strata_hy4_flash PRIVATE src/hy4flash_gguf/peer_team.cu)
+  add_executable(hy41_session_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/session_test.cpp)
+  target_link_libraries(hy41_session_test PRIVATE strata_hy4_flash strata_artifact CUDA::cudart)
   add_executable(hy4_flash_peer_plan_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/peer_plan_test.cpp)
   target_include_directories(hy4_flash_peer_plan_test PRIVATE src/hy4flash_gguf)
   add_executable(hy4_flash_peer_team_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/peer_team_test.cu)

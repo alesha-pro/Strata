@@ -81,3 +81,13 @@ with a live A continuation using the same 128 additional prompt tokens.
 `session_probe.batch(port, ids)` compares concurrent streams with their
 own singleton results. Its decode interval runs from first observed token
 until all replies complete, including any straggling prompt work.
+
+To check the exchange independently of the model, build the optional
+`hy41_session_test` target. Run it on one GPU with no arguments for
+tiered DSA, or with `linear` for device-only DSA. This test checks sentinel
+words in all layers and the index and sampler state after repeated swaps and
+LRU eviction. Its synthetic exchange time excludes prompt work and HTTP.
+
+For an optional parallel upload on a peer team set
+`STRATA_HY41_EP_STAGE_THREADS` to 1 through 32. It packs expert planes
+in a reusable pinned buffer before copying them. The default is unchanged.
