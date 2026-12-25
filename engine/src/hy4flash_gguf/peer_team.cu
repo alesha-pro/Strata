@@ -1,0 +1,571 @@
+// SPDX-License-Identifier: MIT
+// Single host scheduler, one compute stream per CUDA rank. The trunk remains
+// on visible device 0. Only projections and routed experts leave that device.
+#include "peer_team.hpp"
+#include "peer_plan.hpp"
+#include "peer_reduce.cuh"
+#include "strata/hy4flash_gguf/attention.hpp"
+#include "strata/hy4flash_gguf/cpu_experts.hpp"
+#include "strata/hy4flash_gguf/own_decode.hpp"
+#ifdef STRATA_HY41_SM86_MOE
+#include "own/hy41_moe.hpp"
+#endif
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <sstream>
+
+namespace strata::hy4_flash::peer {
+namespace {
+constexpr int tile = 2048, fallback_tile = 256, window = 9;
+
+bool use_sm86(const Layer& l) {
+#ifdef STRATA_HY41_SM86_MOE
+    return sm86::bytes(l.type[0]) && sm86::bytes(l.type[2]);
+#else
+    (void) l;
+    return false;
+#endif
+}
+
+void select(int g) { check(cudaSetDevice(g), "select EP rank"); }
+
+struct Arena {
+    int rank = -1;
+    cudaStream_t stream{};
+    cudaEvent_t ready{}, done{};
+    std::vector<void*> device, host;
+    std::vector<cudaGraphExec_t> graphs;
+    template<class T> T* alloc(size_t n, bool pinned = false) {
+        T* ptr = nullptr;
+        if (n == 0) return nullptr;
+        if (pinned) check(cudaHostAlloc(&ptr, n * sizeof(T), cudaHostAllocPortable), "EP pinned memory");
+        else check(cudaMalloc(&ptr, n * sizeof(T)), "EP VRAM");
+        (pinned ? host : device).push_back(ptr);
+        return ptr;
+    }
+    void open(int g) {
+        select(rank = g);
+        check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "EP stream");
+        check(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming), "EP ready");
+        check(cudaEventCreateWithFlags(&done, cudaEventDisableTiming), "EP done");
+    }
+    ~Arena() {
+        if (rank < 0) return;
+        int prev = 0;
+        cudaGetDevice(&prev);
+        cudaSetDevice(rank);
+        if (stream) cudaStreamSynchronize(stream);
+        for (auto graph : graphs) cudaGraphExecDestroy(graph);
+        if (ready) cudaEventDestroy(ready);
+        if (done) cudaEventDestroy(done);
+        if (stream) cudaStreamDestroy(stream);
+        for (auto p : device) cudaFree(p);
+        for (auto p : host) cudaFreeHost(p);
+        cudaSetDevice(prev);
+    }
+};
+
+struct Local {
+    ExpertGroup hot{};
+    int32_t *slots{}, *cold_slots{};
+    uint8_t* cold{};
+    size_t cold_bytes{};
+    cudaGraphExec_t graph[window+1]{};
+};
+
+struct Block {
+    Layer layer{};
+    Placement plan;
+    cpu::NativeFmt fmt{};
+    Local local[4];
+    bool partial{};
+};
+
+struct Rank : Arena {
+    int32_t *ids{}, *index{};
+    float *input{}, *weights{}, *parts{}, *gate{}, *up{}, *projection{};
+    uint8_t *q{}, *hidden{}, *staging{};
+    std::map<std::pair<int,bool>, void*> projections;
+    cudaEvent_t sent{}, gathered{};
+#ifdef STRATA_HY41_SM86_MOE
+    void* sm_scratch{};
+#endif
+    ~Rank() {
+        int prev = 0;
+        if (rank < 0) return;
+        cudaGetDevice(&prev);
+        cudaSetDevice(rank);
+        if (sent) cudaEventDestroy(sent);
+        if (gathered) cudaEventDestroy(gathered);
+        cudaSetDevice(prev);
+    }
+};
+
+ExpertGroup group(const Layer& l, const uint8_t* p, int count) {
+    return {p, l.stride[0], p + count*l.stride[0], l.stride[1],
+            p + count*(l.stride[0]+l.stride[1]), l.stride[2], nullptr};
+}
+
+__global__ void route(const int32_t* ids, const int32_t* slots, int32_t* out, int entries,
+                      unsigned* error) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= entries) return;
+    int id = ids[i];
+    if (unsigned(id) >= experts) { atomicOr(error, 4u); out[i] = -1; }
+    else out[i] = slots[id];
+}
+
+__global__ void replicate(const float* x, float* y, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = x[(i / (dim*picks))*dim + i % dim];
+}
+
+__global__ void add_cpu(float* sum, const uint16_t* cpu, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) sum[i] += __half2float(__ushort_as_half(cpu[i]));
+}
+
+__global__ void put_rows(float* dst, const float* src, int offset, int cols, int width, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[(i / width)*cols + offset + i % width] = src[i];
+}
+
+template<int R> struct Inputs {
+    float* x[R];
+    int32_t* ids[R];
+    float* weights[R];
+};
+
+// Publish all three small inputs in one launch on the producer. The following
+// event is the acquire boundary on peer streams. The model's scratch buffers
+// are 16-byte aligned and both 1536 and top-16 divide into complete words.
+template<int R>
+__global__ void publish(Inputs<R> dst, const float* x, const int32_t* ids, const float* weights, int m) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= m*dim/4) return;
+    float4 v = reinterpret_cast<const float4*>(x)[i];
+    #pragma unroll
+    for (int g = 0; g < R; ++g) {
+        reinterpret_cast<float4*>(dst.x[g])[i] = v;
+        if (i < m*picks/4) {
+            reinterpret_cast<int4*>(dst.ids[g])[i] = reinterpret_cast<const int4*>(ids)[i];
+            reinterpret_cast<float4*>(dst.weights[g])[i] = reinterpret_cast<const float4*>(weights)[i];
+        }
+    }
+}
+
+template<int R> class Group final : public Team {
+    Rank a[R];
+    Inputs<R> inputs{};
+    Mailbox<R> box[R]{};
+    Dma dma[R]{};
+    std::map<int, Block> blocks;
+    std::unique_ptr<CpuExperts> pool;
+    int32_t* ids_host{};
+    float *input_host{}, *weights_host{};
+    uint16_t *sums_host{}, *cpu_dev{};
+    Stats stats;
+    bool tp = true;
+
+    void init_rank(int g, size_t stage) {
+        Rank& r = a[g];
+        select(g);
+        r.ids = r.alloc<int32_t>(tile*picks);
+        r.index = r.alloc<int32_t>(tile*picks);
+        r.weights = r.alloc<float>(tile*picks);
+        r.input = r.alloc<float>(tile*dim);
+        inputs.x[g] = r.input;
+        inputs.weights[g] = r.weights;
+        inputs.ids[g] = r.ids;
+        r.parts = r.alloc<float>(tile*dim*picks);
+        r.gate = r.alloc<float>(fallback_tile*dim*picks);
+        r.up = r.alloc<float>(fallback_tile*dim*picks);
+        r.q = r.alloc<uint8_t>(own::act_size(dim,fallback_tile*picks));
+        r.hidden = r.alloc<uint8_t>(own::act_size(dim,fallback_tile*picks));
+        r.staging = r.alloc<uint8_t>(stage);
+        r.projection = r.alloc<float>(window*3072/R);
+#ifdef STRATA_HY41_SM86_MOE
+        r.sm_scratch = r.alloc<uint8_t>(sm86::scratch(tile));
+#endif
+        auto& b = box[g];
+        b.epoch = r.alloc<unsigned>(max_blocks);
+        b.error = r.alloc<unsigned>(1);
+        check(cudaMemset(b.epoch, 0, max_blocks*sizeof(unsigned)), "EP epochs");
+        check(cudaMemset(b.error, 0, sizeof(unsigned)), "EP error");
+        auto* inbox = r.alloc<Word>(2*R*max_pairs);
+        check(cudaMemset(inbox, 0, 2*R*max_pairs*sizeof(Word)), "EP mailbox");
+        for (auto& other : box) other.inbox[g] = inbox;
+        check(cudaEventCreateWithFlags(&r.sent, cudaEventDisableTiming), "scatter event");
+        check(cudaEventCreateWithFlags(&r.gathered, cudaEventDisableTiming), "gather event");
+        dma[g] = {r.alloc<__half2>(tile*dim/2), r.alloc<__half2>(tile*dim/2),
+                  r.alloc<__half2>(tile*dim/2), r.sent, r.gathered, r.stream,
+                  r.alloc<float>(tile*dim), b.error};
+        check(cudaDeviceSynchronize(), "EP setup");
+    }
+
+    void upload(Block& b, int g) {
+        Rank& r = a[g];
+        auto& local = b.local[g];
+        const auto& l = b.layer;
+        const auto& plan = b.plan;
+        const int hot = plan.resident[g], cold = plan.staged[g];
+        const size_t bytes = l.stride[0] + l.stride[1] + l.stride[2];
+        select(g);
+        auto* dev = r.alloc<uint8_t>(hot * bytes);
+        local.hot = group(l, dev, hot);
+        local.cold_bytes = cold * bytes;
+        local.cold = r.alloc<uint8_t>(local.cold_bytes, true);
+        Map hs, cs;
+        hs.fill(-1); cs.fill(-1);
+        std::vector<uint8_t> plane;
+        size_t off = 0;
+        for (int k = 0; k < 3; ++k) {
+            const size_t n = l.stride[k];
+            plane.resize(hot * n);
+            for (int e = 0; e < experts; ++e) if (plan.owner[e] == g) {
+                int s = plan.slot[e];
+                if (s >= 0) {
+                    hs[e] = s;
+                    std::memcpy(plane.data() + n*s, l.data[k] + n*e, n);
+                } else {
+                    cs[e] = -1-s;
+                    std::memcpy(local.cold + cold*off + n*cs[e], l.data[k] + n*e, n);
+                }
+            }
+            check(cudaMemcpy(dev + hot*off, plane.data(), hot*n, cudaMemcpyHostToDevice), "EP weights");
+            off += n;
+        }
+        local.slots = r.alloc<int32_t>(experts);
+        check(cudaMemcpy(local.slots, hs.data(), sizeof(hs), cudaMemcpyHostToDevice), "hot map");
+        if (cold) {
+            local.cold_slots = r.alloc<int32_t>(experts);
+            check(cudaMemcpy(local.cold_slots, cs.data(), sizeof(cs), cudaMemcpyHostToDevice), "cold map");
+        }
+        stats.slots += hot;
+        stats.bytes += hot * bytes;
+    }
+
+    void compute(int g, const Layer& l, const ExpertGroup& w, const int32_t* map, int rows) {
+        auto& r = a[g];
+        auto s = r.stream;
+        int count = picks*rows, n = dim*count;
+#ifdef STRATA_HY41_SM86_MOE
+        if (use_sm86(l)) {
+            sm86::run(w, l.type[0], l.type[2], r.input, r.ids, map, r.parts, rows,
+                      l.clamp, r.sm_scratch, s);
+            return;
+        }
+#endif
+        route<<<(count+255)/256,256,0,s>>>(r.ids, map, r.index, count, box[g].error);
+        // Skip negative slots in all three matvecs. No rank reads a fraction
+        // of another rank's expert or issues its dot products.
+        const size_t stride = own::act_size(dim, 1);
+        if (rows == 1) own::quantize_act(r.input, r.q, dim, 1, s);
+        else {
+            replicate<<<(n+255)/256,256,0,s>>>(r.input, r.gate, n);
+            own::quantize_act(r.gate, r.q, dim, count, s);
+        }
+        if (!own::mmvq_grouped_pair(l.type[0], w.gate, w.gate_stride, w.up, w.up_stride,
+                                     r.q, rows == 1 ? 0 : stride, r.gate, r.up, dim, dim, count, s, r.index, rows))
+            throw std::runtime_error("EP: unsupported gate/up");
+        own::swiglu_clamp_quantize_act_masked(r.gate, r.up, r.hidden, dim, count, l.clamp, r.index, s);
+        own::mmvq_grouped(l.type[2], w.down, w.down_stride, r.hidden, stride, r.parts,
+                          dim, dim, count, s, r.index);
+    }
+
+    bool cpu_misses(const Block& b, int rows) {
+        std::string err;
+        uint32_t masks[window]{};
+        int misses = 0;
+        for (int t = 0; t < rows; ++t) {
+            for (int j = 0; j < picks; ++j) {
+                const int e = ids_host[t*picks+j];
+                if (unsigned(e) >= experts) throw std::runtime_error("EP: router id out of range");
+                if (b.plan.slot[e] >= 0) continue;
+                masks[t] |= 1u << j;
+                ++misses;
+            }
+        }
+        stats.cpu_picks += misses;
+        stats.gpu_picks += rows*picks-misses;
+        if (!misses) return false;
+        // CPU window groups equal expert IDs. A ninth verify row is a second
+        // batch; the CPU row pool has capacity for eight distinct positions.
+        for (int t = 0; t < rows; t += kWindowTokens) {
+            if (!pool->compute_masked(b.fmt, b.layer.data, ids_host + t*picks, weights_host + t*picks,
+                                      masks+t, std::min(rows-t,kWindowTokens), input_host + t*dim,
+                                      sums_host + t*dim, err))
+                throw std::runtime_error("EP CPU lane: " + err);
+        }
+        return true;
+    }
+
+    void fork(cudaStream_t main) {
+        check(cudaEventRecord(a[0].ready, main), "publish inputs");
+        for (int g = 0; g < R; ++g) {
+            select(g);
+            check(cudaStreamWaitEvent(a[g].stream, a[0].ready, 0), "wait inputs");
+        }
+    }
+    void join(cudaStream_t main) {
+        for (int g = 0; g < R; ++g) {
+            select(g);
+            check(cudaEventRecord(a[g].done, a[g].stream), "rank done");
+        }
+        select(0);
+        for (auto& r : a) check(cudaStreamWaitEvent(main, r.done, 0), "rank join");
+    }
+
+    void run(Block& b, int m, int base, const float* x, const int32_t* ids, const float* weights,
+             float* latent, cudaStream_t main, bool prompt) {
+        const bool cpu = b.partial && !prompt;
+        const int count = picks*m, n = count*dim;
+        select(0);
+        if (prompt) fork(main);
+        else {
+            publish<R><<<(m*dim/4+255)/256,256,0,main>>>(inputs,x,ids,weights,m);
+            check(cudaEventRecord(a[0].ready,main), "EP packed inputs");
+        }
+        if (cpu) {
+            check(cudaMemcpyAsync(ids_host, ids, count*4, cudaMemcpyDeviceToHost, main), "CPU ids");
+            check(cudaMemcpyAsync(weights_host, weights, count*4, cudaMemcpyDeviceToHost, main), "CPU weights");
+            check(cudaMemcpyAsync(input_host, x, m*dim*4, cudaMemcpyDeviceToHost, main), "CPU input");
+            check(cudaEventRecord(a[0].sent,main), "CPU input event");
+        }
+        for (int g = 0; g < R; ++g) {
+            select(g);
+            auto& r = a[g];
+            auto& v = b.local[g];
+            auto s = r.stream;
+            if (prompt && !base && v.cold_bytes) {
+                check(cudaMemcpyAsync(r.staging, v.cold, v.cold_bytes, cudaMemcpyHostToDevice, s), "cold stage");
+                stats.staged_bytes += v.cold_bytes;
+                stats.staged_experts += b.plan.staged[g];
+            }
+            if (prompt) {
+                check(cudaMemcpyAsync(r.ids, ids, count*4, cudaMemcpyDefault, s), "EP ids");
+                check(cudaMemcpyAsync(r.weights, weights, count*4, cudaMemcpyDefault, s), "EP weights");
+                check(cudaMemcpyAsync(r.input, x, m*dim*4, cudaMemcpyDefault, s), "EP input");
+            }
+            auto product = [&] {
+                check(cudaMemsetAsync(r.parts, 0, n*4, s), "EP parts");
+                compute(g, b.layer, v.hot, v.slots, m);
+                if (prompt && v.cold_bytes)
+                    compute(g, b.layer, group(b.layer, r.staging, b.plan.staged[g]), v.cold_slots, m);
+                own::moe_combine_multi(r.parts, r.weights, nullptr, dma[g].x, dim, picks, m, s);
+                if (!prompt) decode(box[g], g, dma[g].x, m*dim, s);
+            };
+            if (prompt) product();
+            else {
+                // Only stable per-rank inputs, slots and workspaces are captured.
+                // Instantiate all ranks before any replay can wait on its peers.
+                auto& exec = v.graph[m];
+                if (!exec) {
+                    check(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "EP capture");
+                    cudaGraph_t graph = nullptr;
+                    try { product(); }
+                    catch (...) {
+                        cudaStreamEndCapture(s, &graph);
+                        if (graph) cudaGraphDestroy(graph);
+                        throw;
+                    }
+                    check(cudaStreamEndCapture(s, &graph), "EP graph");
+                    auto status = cudaGraphInstantiate(&exec, graph, 0);
+                    cudaGraphDestroy(graph);
+                    check(status, "EP instantiate");
+                    r.graphs.push_back(exec);
+                }
+            }
+        }
+        if (prompt) prefill<R>(dma, m*dim);
+        else for (int g = R-1; g >= 0; --g) {
+            select(g);
+            if (g) check(cudaStreamWaitEvent(a[g].stream, a[0].ready, 0), "EP packed wait");
+            check(cudaGraphLaunch(b.local[g].graph[m], g ? a[g].stream : main), "EP replay");
+        }
+        bool add = false;
+        if (cpu) {
+            select(0);
+            check(cudaEventSynchronize(a[0].sent), "CPU wait");
+            add = cpu_misses(b, m);
+            if (add) {
+                const size_t size = m*dim*sizeof(uint16_t);
+                check(cudaMemcpyAsync(cpu_dev, sums_host, size, cudaMemcpyHostToDevice, main), "CPU sum");
+                stats.cpu_result_bytes += size;
+            }
+        } else if (!prompt || !b.partial) stats.gpu_picks += count;
+        // In decode the primary's sum already consumes every peer's packet,
+        // so all input reads have completed. Other ranks finish on their own
+        // streams before reusing scratch. DMA prefill needs the explicit join.
+        if (prompt) join(main);
+        check(cudaMemcpyAsync(latent, dma[0].x, m*dim*4, cudaMemcpyDeviceToDevice, main), "EP result");
+        if (add) add_cpu<<<(m*dim+255)/256,256,0,main>>>(latent, cpu_dev, m*dim);
+    }
+
+public:
+    void init(const std::vector<Layer>& layers, size_t budget, std::array<size_t,4> dense) {
+        Restore restore;
+        int devices;
+        check(cudaGetDeviceCount(&devices), "EP devices");
+        if (devices != R || restore.device != 0 || layers.empty())
+            throw std::invalid_argument("EP needs exactly 2 or 4 visible devices and primary device 0");
+        unsigned* scratch[R];
+        for (int g = 0; g < R; ++g) {
+            a[g].open(g);
+            scratch[g] = a[g].template alloc<unsigned>(1);
+        }
+        if (!connect(R, scratch)) throw std::runtime_error("EP peer mesh failed; unset STRATA_HY4_FLASH_EP");
+        const char* flag = std::getenv("STRATA_HY4_FLASH_TP");
+        tp = !flag || std::string(flag) != "0";
+        const auto* path = std::getenv("STRATA_HY4_FLASH_EP_PROFILE");
+        auto profile = answer_counts(path ? path : std::getenv("STRATA_HY4_FLASH_SMART_PROFILE"));
+        size_t stride = 0;
+        for (const auto& l : layers) {
+            if (l.type[0] != l.type[1] || !(l.clamp > 0)) throw std::invalid_argument("EP gate/up or clamp");
+            for (int i = 0; i < 3; ++i) {
+                if (!l.data[i] || !l.stride[i]) throw std::invalid_argument("EP expects mapped GGUF planes");
+#ifdef STRATA_HY41_SM86_MOE
+                if (use_sm86(l) && l.stride[i] != sm86::bytes(l.type[i]))
+                    throw std::invalid_argument("EP SM86 plane stride mismatch");
+#endif
+                if (!use_sm86(l) && !own::mmvq_supported(l.type[i])) throw std::invalid_argument(
+                    "EP needs STRATA_HY41_SM86_MOE for GGUF type " + std::to_string(l.type[i]));
+                if (own::mmvq_supported(l.type[i]) && l.stride[i] != own::mmvq_weight_bytes(l.type[i], dim, dim))
+                    throw std::invalid_argument("EP plane stride mismatch");
+                stride += l.stride[i];
+            }
+        }
+        std::array<int,4> caps{};
+        for (int g = 0; g < R; ++g) caps[g] = experts/R;
+        if (R == 2) { caps[0] = 144; caps[1] = 232; }
+        if (const auto* env = std::getenv("STRATA_HY4_FLASH_EP_SLOTS")) {
+            std::istringstream in(env);
+            for (int g = 0; g < R; ++g)
+                if ((g && in.get() != ',') || !(in >> caps[g])) throw std::invalid_argument("EP_SLOTS syntax");
+            if (in.peek() != EOF) throw std::invalid_argument("EP_SLOTS count");
+        } else if (dense[0]) {
+            // KV has already been allocated. Leave a conservative allowance for
+            // scratch, staging and the draft network in addition to GGUF tensors.
+            // This is a planning estimate, not a guarantee for arbitrary chunks.
+            std::array<size_t,4> room{};
+            for (int g = 0; g < R; ++g) {
+                select(g);
+                size_t free, total;
+                check(cudaMemGetInfo(&free, &total), "EP budget");
+                const size_t reserve = size_t(g ? 1536 : 3584) << 20;
+                if (free > dense[g] && free - dense[g] > reserve)
+                    room[g] = free - dense[g] - reserve;
+            }
+            if (budget) room[0] = std::min(room[0], budget);
+            caps = fit(R, stride, room);
+        }
+        if (budget && size_t(caps[0])*stride > budget)
+            throw std::invalid_argument("EP primary slots exceed --expert-vram; lower EP_SLOTS");
+        for (int g = 0; g < R; ++g)
+            std::fprintf(stderr, "HY4_FLASH_EP_PLAN rank=%d per_block=%d bytes=%zu dense_estimate=%zu\n",
+                         g, caps[g], size_t(caps[g])*stride, dense[g]);
+        size_t stage[R]{};
+        for (const auto& l : layers) {
+            auto& b = blocks[l.block];
+            b.layer = l;
+            b.plan = place(profile[l.block], R, caps);
+            for (int g = 0; g < R; ++g) {
+                stage[g] = std::max(stage[g], b.plan.staged[g]*(l.stride[0]+l.stride[1]+l.stride[2]));
+                b.partial |= b.plan.staged[g] != 0;
+            }
+            if (b.partial) {
+                std::string err;
+                if (!CpuExperts::make_format(l.type[0], l.type[2], dim, dim, l.clamp, b.fmt, err))
+                    throw std::runtime_error("EP CPU format: " + err);
+            }
+        }
+        if (stage[0]) {
+            select(0);
+            const auto* workers = std::getenv("STRATA_HY4_FLASH_EP_THREADS");
+            const int threads = workers ? std::atoi(workers) : 16;
+            if (threads < 1 || threads > 128) throw std::invalid_argument("EP_THREADS must be 1..128");
+            pool = std::make_unique<CpuExperts>(threads, true);
+            ids_host = a[0].template alloc<int32_t>(window*picks, true);
+            input_host = a[0].template alloc<float>(window*dim, true);
+            weights_host = a[0].template alloc<float>(window*picks, true);
+            sums_host = a[0].template alloc<uint16_t>(window*dim, true);
+            cpu_dev = a[0].template alloc<uint16_t>(window*dim);
+        }
+        for (int g = 0; g < R; ++g) init_rank(g, stage[g]);
+        for (auto& it : blocks) for (int g = 0; g < R; ++g) upload(it.second, g);
+        std::fprintf(stderr, "HY4_FLASH_EP ranks=%d slots=%d bytes=%zu tp_output=%d cpu=%d\n",
+                     R, stats.slots, stats.bytes, int(tp), int(bool(pool)));
+    }
+
+    void moe(int block, const float* x, const int32_t* ids, const float* weights, float* latent,
+             int rows, void* stream) override {
+        Restore restore;
+        auto& b = blocks.at(block);
+        const int step = use_sm86(b.layer) ? tile : fallback_tile;
+        for (int off = 0; off < rows; off += step)
+            run(b, std::min(step, rows-off), off, x + off*dim, ids + off*picks, weights + off*picks,
+                latent + off*dim, static_cast<cudaStream_t>(stream), rows > window);
+    }
+
+    bool project(int block, bool shared, int type, const void* weight, const void* q8, float* out,
+                 int in, int cols, int rows, void* stream) override {
+        if (!tp || rows > window || !q8 || cols != 3072 || in > 16384 || !own::mmvq_supported(type))
+            return false;
+        Restore restore;
+        auto main = static_cast<cudaStream_t>(stream);
+        const int width = cols / R;
+        const size_t bytes = own::mmvq_weight_bytes(type, in, width);
+        fork(main);
+        for (int g = R-1; g >= 0; --g) {
+            select(g);
+            auto& r = a[g];
+            const void* w = weight;
+            if (g) {
+                auto& cached = r.projections[{block,shared}];
+                if (!cached) {
+                    cached = r.template alloc<uint8_t>(bytes);
+                    check(cudaMemcpyPeerAsync(cached, g, static_cast<const uint8_t*>(weight) + bytes*g,
+                                              0, bytes, r.stream), "TP weights");
+                }
+                w = cached;
+            }
+            check(cudaMemcpyAsync(r.q, q8, own::act_size(in, rows), cudaMemcpyDefault, r.stream), "TP input");
+            own::mmvq(type, w, r.q, r.projection, in, width, rows, r.stream);
+            put_rows<<<(rows*width+255)/256,256,0,r.stream>>>(out, r.projection, g*width, cols, width, rows*width);
+            check(cudaPeekAtLastError(), "TP output");
+        }
+        join(main);
+        return true;
+    }
+
+    Stats finish() override {
+        Restore restore;
+        for (int g = 0; g < R; ++g) {
+            select(g);
+            unsigned error;
+            check(cudaStreamSynchronize(a[g].stream), "EP completion");
+            check(cudaMemcpy(&error, box[g].error, sizeof(error), cudaMemcpyDeviceToHost), "EP error");
+            if (error) throw std::runtime_error("EP collective failed on rank " + std::to_string(g) +
+                                                ", bits " + std::to_string(error));
+        }
+        return stats;
+    }
+};
+}  // namespace
+
+std::unique_ptr<Team> Team::create(int ranks, const std::vector<Layer>& layers, size_t budget,
+                                   std::array<size_t,4> dense) {
+    if (ranks == 2) {
+        auto g = std::make_unique<Group<2>>();
+        g->init(layers, budget, dense);
+        return g;
+    }
+    if (ranks == 4) {
+        auto g = std::make_unique<Group<4>>();
+        g->init(layers, budget, dense);
+        return g;
+    }
+    throw std::invalid_argument("STRATA_HY4_FLASH_EP must be 2 or 4");
+}
+}  // namespace strata::hy4_flash::peer

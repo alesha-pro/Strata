@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: MIT
+// CUDA only. Rank IDs are CUDA-visible ordinals. All ranks enqueue the same
+// sequence on dedicated streams. Scratch is owned by the caller, not the graph.
+#pragma once
+
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+
+namespace strata::hy4_flash::peer {
+
+inline void check(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+}
+
+struct Restore {
+    int device;
+    Restore() { check(cudaGetDevice(&device), "current device"); }
+    ~Restore() { cudaSetDevice(device); }
+};
+
+static __global__ void posted_probe(unsigned* remote, unsigned value) {
+    *reinterpret_cast<volatile unsigned*>(remote) = value;
+    __threadfence_system();
+}
+
+// Do not issue a collective on a partial mesh. A false result means use the
+// existing single-device path. CUDA runtime faults propagate instead of retrying
+// in a potentially poisoned context. Probe storage: one device word per rank.
+inline bool connect(int ranks, unsigned* const* scratch) {
+    Restore restore;
+    if (ranks != 2 && ranks != 4) return false;
+    for (int a = 0; a < ranks; ++a) for (int b = 0; b < ranks; ++b) if (a != b) {
+        int can = 0;
+        check(cudaDeviceCanAccessPeer(&can, a, b), "peer capability");
+        if (!can) return false;
+        check(cudaSetDevice(a), "probe source");
+        auto status = cudaDeviceEnablePeerAccess(b, 0);
+        if (status == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+        else check(status, "peer enable");
+        const unsigned magic = 0xa7150000u | (a << 8) | b;
+        unsigned got = 0;
+        check(cudaMemcpy(scratch[a], &magic, 4, cudaMemcpyHostToDevice), "probe seed");
+        check(cudaMemcpyPeer(scratch[b], b, scratch[a], a, 4), "probe DMA");
+        check(cudaSetDevice(b), "probe destination");
+        check(cudaMemcpy(&got, scratch[b], 4, cudaMemcpyDeviceToHost), "probe DMA result");
+        if (got != magic) return false;
+        check(cudaSetDevice(a), "probe source");
+        posted_probe<<<1, 1>>>(scratch[b], ~magic);
+        check(cudaDeviceSynchronize(), "posted write");
+        check(cudaSetDevice(b), "probe destination");
+        check(cudaMemcpy(&got, scratch[b], 4, cudaMemcpyDeviceToHost), "posted result");
+        if (got != ~magic) return false;
+    }
+    return true;
+}
+
+using Word = unsigned long long;
+constexpr int threads = 256;
+constexpr int max_pairs = 9 * 3072 / 2;
+constexpr int max_blocks = (max_pairs + threads - 1) / threads;
+
+template<int R> struct Mailbox {
+    static_assert(R == 2 || R == 4);
+    Word* inbox[R];                 // each: 2 * R * max_pairs words, zeroed
+    unsigned* epoch;                // local: max_blocks counters, zeroed
+    unsigned* error;                // sticky: 1 timeout, 2 nonfinite or overflow
+};
+
+// One 8-byte PCIe write carries its own readiness tag. No remote polling.
+// Per-block counters advance on replay, including variable-size windows. A
+// sender cannot reuse a bank until that receiver has published the next bank.
+// For sm86 the largest window is 54 CTAs, less than one CTA per SM on a 3090.
+template<int R>
+static __global__ void exchange(Mailbox<R> box, int rank, float2* x, int pairs) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    __shared__ unsigned tag;
+    if (!threadIdx.x) tag = ++box.epoch[blockIdx.x];
+    __syncthreads();
+    if (i >= pairs || *reinterpret_cast<volatile unsigned*>(box.error)) return;
+    const auto v = x[i];
+    if (!(fabsf(v.x) <= 65504.f && fabsf(v.y) <= 65504.f)) atomicOr(box.error, 2u);
+    const auto h = __floats2half2_rn(v.x, v.y);
+    const Word packet = (Word(tag) << 32) | __half_as_ushort(h.x) | (Word(__half_as_ushort(h.y)) << 16);
+    const int base = (tag & 1u) * R * max_pairs + i;
+    #pragma unroll
+    for (int dst = 0; dst < R; ++dst) if (dst != rank)
+        reinterpret_cast<volatile Word*>(box.inbox[dst])[base + rank * max_pairs] = packet;
+    float2 sum = {};
+    #pragma unroll
+    for (int src = 0; src < R; ++src) {
+        Word p = packet;
+        if (src != rank) {
+            auto addr = reinterpret_cast<volatile Word*>(box.inbox[rank]) + base + src * max_pairs;
+            const auto t = clock64();
+            while (unsigned((p = *addr) >> 32) != tag) {
+                if (clock64() - t > 1000000000ULL) { atomicOr(box.error, 1u); return; }
+            }
+        }
+        sum.x += __half2float(__ushort_as_half(static_cast<unsigned short>(p)));
+        sum.y += __half2float(__ushort_as_half(static_cast<unsigned short>(p >> 16)));
+    }
+    x[i] = sum;
+}
+
+template<int R>
+inline void decode(Mailbox<R> box, int rank, float* x, int count, cudaStream_t stream) {
+    if (rank < 0 || rank >= R || count <= 0 || count % 2 || count > 2 * max_pairs)
+        throw std::invalid_argument("invalid peer decode extent");
+    exchange<R><<<(count / 2 + threads - 1) / threads, threads, 0, stream>>>(
+        box, rank, reinterpret_cast<float2*>(x), count / 2);
+    check(cudaPeekAtLastError(), "peer decode");
+}
+
+// Large chunks: local pack, reduce-scatter by copy engine, local FP32 sum in
+// rank order, all-gather the rounded result. Only one shard per peer per hop.
+struct Dma {
+    __half2 *send, *recv, *out;     // count/2 pairs each
+    cudaEvent_t sent, gathered;     // disable timing
+    cudaStream_t stream;
+    float* x;
+    unsigned* error;
+};
+
+static __global__ void pack(Dma d, int pairs) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= pairs) return;
+    auto v = reinterpret_cast<float2*>(d.x)[i];
+    if (!(fabsf(v.x) <= 65504.f && fabsf(v.y) <= 65504.f)) atomicOr(d.error, 2u);
+    d.send[i] = __floats2half2_rn(v.x, v.y);
+}
+
+template<int R>
+static __global__ void reduce(Dma d, int rank, int shard) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= shard) return;
+    float2 s = {};
+    #pragma unroll
+    for (int j = 0; j < R; ++j) {
+        const auto h = (j == rank ? d.send : d.recv)[j * shard + i];
+        const auto v = __half22float2(h);
+        s.x += v.x;
+        s.y += v.y;
+    }
+    if (!(fabsf(s.x) <= 65504.f && fabsf(s.y) <= 65504.f)) atomicOr(d.error, 2u);
+    d.out[rank * shard + i] = __floats2half2_rn(s.x, s.y);
+}
+
+static __global__ void unpack(Dma d, int pairs) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < pairs) reinterpret_cast<float2*>(d.x)[i] = __half22float2(d.out[i]);
+}
+
+template<int R>
+inline void prefill(Dma* p, int count) {
+    static_assert(R == 2 || R == 4);
+    if (count <= 0 || count % (2 * R)) throw std::invalid_argument("invalid peer DMA extent");
+    Restore restore;
+    const int pairs = count / 2, shard = pairs / R, grid = (pairs + threads - 1) / threads;
+    const size_t bytes = shard * sizeof(__half2);
+    for (int g = 0; g < R; ++g) {
+        check(cudaSetDevice(g), "pack rank");
+        pack<<<grid, threads, 0, p[g].stream>>>(p[g], pairs);
+        for (int k = 1; k < R; ++k) {
+            int dst = (g + k) % R;
+            check(cudaMemcpyPeerAsync(p[dst].recv + g * shard, dst, p[g].send + dst * shard,
+                                      g, bytes, p[g].stream), "scatter");
+        }
+        check(cudaEventRecord(p[g].sent, p[g].stream), "sent");
+    }
+    for (int g = 0; g < R; ++g) {
+        check(cudaSetDevice(g), "reduce rank");
+        for (int j = 0; j < R; ++j) if (j != g)
+            check(cudaStreamWaitEvent(p[g].stream, p[j].sent, 0), "wait scatter");
+        reduce<R><<<(shard + threads - 1) / threads, threads, 0, p[g].stream>>>(p[g], g, shard);
+        for (int k = 1; k < R; ++k) {
+            int dst = (g + k) % R;
+            check(cudaMemcpyPeerAsync(p[dst].out + g * shard, dst, p[g].out + g * shard,
+                                      g, bytes, p[g].stream), "gather");
+        }
+        check(cudaEventRecord(p[g].gathered, p[g].stream), "gathered");
+    }
+    for (int g = 0; g < R; ++g) {
+        check(cudaSetDevice(g), "unpack rank");
+        for (int j = 0; j < R; ++j) if (j != g)
+            check(cudaStreamWaitEvent(p[g].stream, p[j].gathered, 0), "wait gather");
+        unpack<<<grid, threads, 0, p[g].stream>>>(p[g], pairs);
+        check(cudaPeekAtLastError(), "unpack");
+    }
+}
+
+}  // namespace strata::hy4_flash::peer

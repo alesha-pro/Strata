@@ -30,6 +30,7 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #include "strata/core/expert_source.hpp"
 #include "strata/hy4flash_gguf/host_memory.hpp"
 #include "cpu_split_fit.hpp"
+#include "peer_team.hpp"
 #include "strata/core/host_graph_launch.hpp"
 #include "strata/hy4flash_gguf/attention.hpp"
 #include "strata/hy4flash_gguf/window.hpp"
@@ -248,6 +249,7 @@ public:
     }
     bool ok() const { return true; } // ModelFile construction either maps all shards or throws.
     bool mapped() const { return true; }
+    size_t peer_weights(int trunk, int rank, int ranks) const { return meta_.peer_weights(trunk, rank, ranks); }
 
     /// A stable pointer to `bytes` at `file_offset`, or nullptr when there is no mapping or it would run off
     /// the end. Stable is the point: a device copy may read it after this returns.
@@ -2876,6 +2878,7 @@ struct DenseResidency::Work {
     std::vector<std::size_t> async_engram_rows_cap,async_engram_valid_cap;
     Scratch sc;
     ExpertSlices slices;
+    std::unique_ptr<peer::Team> team;
     int borrow_phase = -1;  // -1: never configured, 0: decode, 1: prefill
     int borrow_tokens = 0;
     bool borrow_failed = false;
@@ -3364,6 +3367,43 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
     const char* roles[] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
     res.work = new DenseResidency::Work();
     auto& s = res.work->slices;
+    const char* ep = std::getenv("STRATA_HY4_FLASH_EP");
+    if (ep && *ep && std::strcmp(ep, "0") != 0) {
+        if (opt.host_reference) throw std::invalid_argument("EP and the CPU-only reference are exclusive");
+        if (std::strcmp(ep, "2") && std::strcmp(ep, "4"))
+            throw std::invalid_argument("STRATA_HY4_FLASH_EP must be 0, 2 or 4");
+        if (g.n_experts != 512 || g.top_k != 16 || g.expert_dim != 1536 || g.expert_ff != 1536 ||
+            g.hidden_dim != 3072 || prefill_borrow_on() || layer_major_on() || expert_major_on())
+            throw std::invalid_argument("EP needs Hy4 geometry and regular, non-borrowed prefill");
+        std::vector<peer::Layer> layers;
+        for (int il = 0; il < blocks; ++il) if (g.layers[il].expert_ordinal >= 0) {
+            peer::Layer layer{};
+            layer.block = il;
+            layer.clamp = g.swiglu_clamp;
+            for (int k = 0; k < 3; ++k) {
+                const auto* t = file.info(blk(il) + roles[k]);
+                if (!t || t->shape.size() != 3 || t->shape[0] != 1536 || t->shape[1] != 1536 ||
+                    t->shape[2] != 512 || !tensor_payload_bytes(*t) || tensor_payload_bytes(*t) % 512)
+                    throw std::invalid_argument("EP: malformed " + blk(il) + roles[k]);
+                const auto bytes = tensor_payload_bytes(*t);
+                layer.type[k] = int(t->type);
+                layer.stride[k] = bytes / 512;
+                layer.data[k] = static_cast<const uint8_t*>(file.at(file.data_start()+t->offset, bytes));
+            }
+            layers.push_back(layer);
+        }
+        const int ranks = std::atoi(ep);
+        std::array<size_t,4> reserve{};
+        for (int r = 0; r < ranks; ++r)
+            reserve[r] = file.peer_weights(blocks,r,ranks);
+        auto team = peer::Team::create(ranks, layers, opt.expert_vram_bytes, reserve);
+        const auto stats = team->finish();
+        res.peer_ranks = ranks;
+        res.peer_full = size_t(stats.slots) == layers.size()*512;
+        res.work->team = std::move(team);
+        if (opt.on_expert_tier) opt.on_expert_tier(stats.slots, stats.bytes);
+        return true;
+    }
     if (opt.resident_experts) {
         s.exclusive = true;
         open_expert_tier(s, file, g, opt);
@@ -3794,7 +3834,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         err = "Hy4.1 CPU reference requires eager full-host mode without async or layer-major prefill";
         return false;
     }
-    const bool verify_prepare = !observe_routes && dfly_graph_option && graphs_enabled() && opt.exact_columns &&
+    const bool verify_prepare = !wk.team && !observe_routes && dfly_graph_option && graphs_enabled() && opt.exact_columns &&
         opt.dfly != nullptr && opt.dfly->mode == DflyCapture::Mode::verify_window && nt >= 1 && nt <= DflyDrafter::kMaxK + 1 &&
         res != nullptr && opt.cache != nullptr && kv_format(*opt.cache) != kKvF32 && !g_layer_major &&
         !opt.on_block && !opt.on_attn && !opt.on_routing && !opt.teacher_state && !pt && !opt.poison_scratch;
@@ -3894,7 +3934,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     std::size_t* budget = res != nullptr ? &res->bytes : nullptr;
 
     // ---- the VRAM tier, opened once per residency, sized from the file's own strides.
-    if (!opt.host_reference && wk.slices.slot_bytes == 0) open_expert_tier(wk.slices, gg, g, opt);
+    if (!wk.team && !opt.host_reference && wk.slices.slot_bytes == 0) open_expert_tier(wk.slices, gg, g, opt);
 
     // Use one timestamp across all layers so layer-major prefill does not age early layers faster.
     if (wk.slices.hot_cache && !(auto_chunk_on() && !g_auto_dispatch && nt>kGemmT) && (!g_layer_major || g_layer_major->layer==0)) wk.slices.heat.advance_tokens((uint64_t)nt);
@@ -3915,7 +3955,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         const char* v=std::getenv("STRATA_HY4_FLASH_PREFILL_DIRECT_DMA");
         return expert_major_on() || (v && std::atoi(v)!=0);
     }();
-    if (!opt.resident_experts && pin_expert_mmap && (async_option || (nt>1 && prefill_direct_dma)) &&
+    if (!wk.team && !opt.resident_experts && pin_expert_mmap && (async_option || (nt>1 && prefill_direct_dma)) &&
         !wk.slices.pools_full && !gg.expert_pin_attempted()) {
         std::vector<std::pair<uint64_t, std::size_t>> tensors;
         const char* roles[] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
@@ -4418,13 +4458,13 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     S next = sc_pool.get(Scratch::kNext, (std::size_t) n_embd * hc * nt * 4);
     S attn_out = sc_pool.get(Scratch::kAttnOut, (std::size_t) n_embd * nt * 4);
     S ffn_out = sc_pool.get(Scratch::kFfnOut, (std::size_t) n_embd * nt * 4);
-    const bool window_option = expert_window_enabled();
+    const bool window_option = !wk.team && expert_window_enabled();
     if(window_option && (pdl_on || !async_option ||
        g.top_k!=kWindowTopK || g.idx_kpool!=4)) {
         err="hy4-flash window path requires ASYNC_MOE=1, PDL=0, top16/kpool4";
         return false;
     }
-    const bool async_decode=!(window_option && opt.speculative && opt.decode_equivalent) && !g_layer_major && async_option && wk.async_primed && nt==1 && base_pos>0 && !wk.slices.complete && opt.on_routing==nullptr && opt.on_block==nullptr && opt.teacher_state==nullptr && pt==nullptr && !opt.poison_scratch;
+    const bool async_decode=!wk.team && !(window_option && opt.speculative && opt.decode_equivalent) && !g_layer_major && async_option && wk.async_primed && nt==1 && base_pos>0 && !wk.slices.complete && opt.on_routing==nullptr && opt.on_block==nullptr && opt.teacher_state==nullptr && pt==nullptr && !opt.poison_scratch;
     const bool window_decode=!opt.picture && window_option && opt.speculative && opt.decode_equivalent &&
         nt>=1 && nt<=kWindowTokens && !g_layer_major && res && opt.cache && base_pos>0 &&
         !wk.slices.complete && !opt.on_routing && !opt.on_block &&
@@ -4909,7 +4949,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                              graphs_enabled() ? 1 : 0, wk.warm ? 1 : 0, wk.spec_warm_nt, verify_graph_max_nt, token_path ? 1 : 0,
                              g_layer_major ? 1 : 0, opt.cache != nullptr ? 1 : 0, base_pos);
         }
-        const bool can_capture = !observe_routes && !opt.picture && (!opt.speculative || spec_capture) && !g_layer_major && !token_path && opt.dfly == nullptr && res != nullptr && opt.cache != nullptr && (nt == 1 || spec_capture) && base_pos > 0 &&
+        const bool can_capture = !wk.team && !observe_routes && !opt.picture && (!opt.speculative || spec_capture) && !g_layer_major && !token_path && opt.dfly == nullptr && res != nullptr && opt.cache != nullptr && (nt == 1 || spec_capture) && base_pos > 0 &&
                                  opt.on_block == nullptr && opt.teacher_state == nullptr &&
                                  opt.on_attn == nullptr &&
                                  opt.on_routing == nullptr && pt == nullptr && !opt.poison_scratch &&
@@ -5230,7 +5270,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             opt.on_attn(il, kqv.as<float>(), opt.user);
         }
         mla_output(kqv.as<float>(), reduced.as<float>(), agate.p, agate.type, wo.p, wo.type, pan.as<float>(), n_embd,
-                   v_head * n_head, nt, rms_eps, attn_out.as<float>(), o_sc.p, stream, cur_in, gate_join);
+                   v_head * n_head, nt, rms_eps, attn_out.as<float>(), o_sc.p, stream, cur_in, gate_join, wk.team.get(), il);
         probe("mla_output");
         // The residual is the state the block RECEIVED - after Engram, where there is one.
         hc_post(attn_out.as<float>(), state.as<float>(), post.as<float>(), n_embd, hc, nt, next.as<float>(),
@@ -5388,11 +5428,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             mw.gate_exps = nullptr; mw.gate_exps_type = t_ge;
             mw.up_exps = nullptr;   mw.up_exps_type = t_ue;
             mw.down_exps = nullptr; mw.down_exps_type = t_de;
-            if (!opt.host_reference && !window_decode && !async_decode && !slices.open_block(gg, blk(il), il, expert_dim, expert_ff, stream)) {
+            if (!wk.team && !opt.host_reference && !window_decode && !async_decode && !slices.open_block(gg, blk(il), il, expert_dim, expert_ff, stream)) {
                 err = "forward_prefill: cannot open block " + std::to_string(il) + "'s expert slices";
                 return false;
             }
-            if (!opt.host_reference && slices.n_slots <= 0) {
+            if (!wk.team && !opt.host_reference && slices.n_slots <= 0) {
                 err = "forward_prefill: block " + std::to_string(il) + " has nowhere to put its experts";
                 return false;
             }
@@ -5431,6 +5471,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 host.reset(new HostPass{wk.host_workers.get(), {plane(ti_ge), plane(ti_ue), plane(ti_de), g.swiglu_clamp}});
                 mw.host_user = host.get();
                 mw.host_parts = HostPass::run;
+            } else if (wk.team) {
+                mw.team = wk.team.get();
             } else if(window_decode) {
                 mw.window=&slices.window_exec.layers[il]->device;
             } else if (async_decode) {
@@ -5914,8 +5956,19 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     }
     // Advanced only now: a pass that failed half way leaves the cache as it was, so a caller can retry
     // rather than find the sequence half extended.
+    if (wk.team) {
+        const auto s = wk.team->finish();
+        res->tier_slots = res->tier_filled = s.slots;
+        res->tier_bytes = s.bytes;
+        res->cpu_experts = s.cpu_picks;
+        res->cpu_result_bytes = s.cpu_result_bytes;
+        res->h2d_bytes = s.staged_bytes;
+        res->tier_hits = s.gpu_picks;
+        res->tier_misses = s.cpu_picks;
+        res->offload = {s.staged_bytes, s.staged_experts, uint64_t(s.gpu_picks), uint64_t(s.cpu_picks)};
+    }
     if (opt.cache != nullptr) opt.cache->len += nt;
-    if (res != nullptr) {
+    if (res != nullptr && !wk.team) {
         res->tier_slots = wk.slices.n_slots;
         res->tier_filled = wk.slices.filled();
         res->tier_bytes = wk.slices.tier_bytes();
@@ -5964,7 +6017,7 @@ bool expert_window_enabled() {
 bool dense_experts_complete(const DenseResidency& res) {
     // `Work` and its `ExpertSlices` are private to this file, so the question has to be answered here
     // rather than by the caller reaching in. Null `work` means no pass has run yet.
-    return res.work != nullptr && res.work->slices.complete;
+    return res.work != nullptr && (res.work->slices.complete || res.peer_full);
 }
 
 bool forward_prefill(const std::string& gguf_path, const Geometry& g, const std::string& pack_dir,
@@ -5975,7 +6028,7 @@ bool forward_prefill(const std::string& gguf_path, const Geometry& g, const std:
         ~MatMode(){mat_set_decode_equivalent(previous);}
     } mode;
     mat_set_decode_equivalent(opt.decode_equivalent);
-    if(!opt.resident_experts && !auto_chunk_on() && !prefill_borrow_on())
+    if(!(opt.dense && opt.dense->peer_ranks) && !opt.resident_experts && !auto_chunk_on() && !prefill_borrow_on())
         return forward_prefill_impl(gguf_path,g,pack_dir,tokens,logits_out,err,opt);
     if(opt.dense && opt.dense->work && opt.dense->work->borrow_failed){
         err="previous forward pass failed; recreate the session";logits_out.clear();return false;

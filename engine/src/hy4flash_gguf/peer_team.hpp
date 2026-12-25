@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+namespace strata::hy4_flash::peer {
+
+struct Layer {
+    int block;
+    float clamp;
+    int type[3];                  // gate, up, down
+    size_t stride[3];
+    const uint8_t* data[3];       // mapped GGUF; must outlive the team (CPU misses)
+};
+
+struct Stats {
+    int slots = 0;
+    size_t bytes = 0, staged_bytes = 0, staged_experts = 0;
+    size_t cpu_result_bytes = 0;
+    long gpu_picks = 0, cpu_picks = 0;
+};
+
+class Team {
+public:
+    // Set up once per model. No CUDA work on the default path.
+    static std::unique_ptr<Team> create(int ranks, const std::vector<Layer>& layers, size_t primary_budget,
+                                        std::array<size_t,4> dense_bytes = {});
+    virtual ~Team() = default;
+    virtual void moe(int block, const float* x, const int32_t* ids, const float* weights,
+                     float* latent, int rows, void* stream) = 0;
+    // Output-row TP: exact same per-row dot product, no split of a quantization block.
+    virtual bool project(int block, bool shared, int type, const void* weight, const void* q8,
+                         float* out, int in, int cols, int rows, void* stream) = 0;
+    virtual Stats finish() = 0;
+};
+
+}  // namespace strata::hy4_flash::peer

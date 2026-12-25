@@ -9,6 +9,8 @@
 /// Gated MLA uses 192 unrotated and 64 rotary channels per query head.
 namespace strata::hy4_flash {
 
+namespace peer { class Team; }
+
 /// Apply unscaled GGML normal RoPE to adjacent pairs. Channels beyond n_rot pass through.
 /// x is [head_dim, n_head, n_tok] and out may alias x. src_head_dim and src_off select a strided input slice.
 void rope_norm(const float* x, float* out, int head_dim, int n_rot, int n_head, int n_tok,
@@ -92,7 +94,7 @@ std::size_t mla_output_scratch_bytes(int n_embd, int attn_width, int n_tok);
 void mla_output(float* attn_kqv, const float* cur, const void* w_gate, int w_gate_type, const void* wo,
                 int wo_type, const float* post_norm, int n_embd, int attn_width, int n_tok, float rms_eps,
                 float* out, void* scratch, void* stream, const MatIn& cur_in = {},
-                void* gate_join = nullptr);
+                void* gate_join = nullptr, peer::Team* team = nullptr, int block = 0);
 
 /// Write the attention gate into the gate region of mla_output scratch.
 void mla_gate(const void* w_gate, int w_gate_type, const MatIn& cur_in, int n_embd, int attn_width,
@@ -177,6 +179,7 @@ struct LatentMoeWeights {
     int block = 0, position = 0;
     void (*host_parts)(void*, const int32_t*, const float*, float*, int, void*) = nullptr;
     void* host_user = nullptr;
+    peer::Team* team = nullptr;
     const struct WindowExperts* window = nullptr;
     /// CPU execution context for host-resident MTP experts.
     const struct DraftExperts* draft_cpu = nullptr;

@@ -15,6 +15,7 @@
 #include "own/hy41_moe.hpp"
 #endif
 #include "own/host_alloc.hpp"
+#include "peer_team.hpp"
 #include "strata/kernels/mla_latent_attn.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -1843,7 +1844,8 @@ void mla_gate(const void* w_gate, int w_gate_type, const MatIn& cur_in, int n_em
 
 void mla_output(float* attn_kqv, const float* cur, const void* w_gate, int w_gate_type, const void* wo,
                 int wo_type, const float* post_norm, int n_embd, int attn_width, int n_tok, float rms_eps,
-                float* out, void* scratch, void* stream, const MatIn& cur_in, void* gate_join) {
+                float* out, void* scratch, void* stream, const MatIn& cur_in, void* gate_join,
+                peer::Team* team, int block) {
     if (attn_kqv == nullptr || cur == nullptr || w_gate == nullptr || wo == nullptr || post_norm == nullptr ||
         out == nullptr || scratch == nullptr || stream == nullptr)
         throw std::invalid_argument("mla_output: a stream and non-null buffers");
@@ -1872,7 +1874,9 @@ void mla_output(float* attn_kqv, const float* cur, const void* w_gate, int w_gat
 
     // Apply the gate before projecting with wo.
     const MatIn kqv = mat_stage(cur_in.mc, attn_kqv, q8, attn_width, n_tok, stream, kSiteWO);
-    mat_apply(kqv, wo_type, wo, out, attn_width, n_embd, n_tok, stream, kSiteWO);
+    if (!team || mat_gemm_path(cur_in.mc, n_tok, kSiteWO) ||
+        !team->project(block, false, wo_type, wo, kqv.q8, out, attn_width, n_embd, n_tok, stream))
+        mat_apply(kqv, wo_type, wo, out, attn_width, n_embd, n_tok, stream, kSiteWO);
     own::rms_norm_weighted_wide(out, post_norm, n_tok, n_embd, rms_eps, stream);
 
     const auto e = cudaGetLastError();
@@ -2598,7 +2602,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     if (cur == nullptr || out == nullptr || scratch == nullptr || stream == nullptr || w.gate_inp == nullptr ||
         w.routed_down == nullptr || w.routed_up == nullptr || w.gate_shexp == nullptr ||
         w.up_shexp == nullptr || w.down_shexp == nullptr || w.post_norm == nullptr ||
-        (!w.host_parts && !windowed && !fetched && !resident && !asynchronous && (w.gate_exps == nullptr || w.up_exps == nullptr || w.down_exps == nullptr)))
+        (!w.team && !w.host_parts && !windowed && !fetched && !resident && !asynchronous && (w.gate_exps == nullptr || w.up_exps == nullptr || w.down_exps == nullptr)))
         throw std::invalid_argument("latent_moe: a stream and every weight (the expert tensors unless "
                                     "fetch_experts or resident is given)");
     if (n_embd <= 0 || expert_dim <= 0 || expert_ff <= 0 || n_expert <= 0 || k <= 0 || n_tok <= 0)
@@ -2661,7 +2665,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
 #ifdef STRATA_HY41_SM86_MOE
     const bool native = expert_dim == sm86::D && expert_ff == sm86::D && k == sm86::K && n_expert == sm86::E &&
         w.gate_exps_type == w.up_exps_type && sm86::bytes(w.gate_exps_type) && sm86::bytes(w.down_exps_type) &&
-        !w.draft_cpu;
+        !w.draft_cpu && !w.host_parts && !w.team;
     if (native) mmq_scratch_bytes = std::max(mmq_scratch_bytes, sm86::scratch(n_tok));
 #else
     constexpr bool native = false;
@@ -2705,7 +2709,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         }
     }
     const auto expert_bytes = [&](int type, int cols, int rows) -> std::size_t {
-        if (w.host_parts) return 0;
+        if (w.team || w.host_parts) return 0;
 #ifdef STRATA_HY41_SM86_MOE
         if (native) return sm86::bytes(type);
 #endif
@@ -2738,8 +2742,10 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
             mat_apply(h, w.down_shexp_type, w.down_shexp, shexp, expert_ff, n_embd, n_tok, st, kSiteShexpDn);
         } else {
             own::swiglu_quantize_act(sh_gate, sh_up, branch_q8, expert_ff, n_tok, st);
-            mat_apply(mat_staged(cur_im.mc,sh_gate,branch_q8,expert_ff,n_tok,st),w.down_shexp_type,
-                      w.down_shexp,shexp,expert_ff,n_embd,n_tok,st,kSiteShexpDn);
+            if (!w.team || !w.team->project(w.block, true, w.down_shexp_type, w.down_shexp,
+                                            branch_q8, shexp, expert_ff, n_embd, n_tok, st))
+                mat_apply(mat_staged(cur_im.mc,sh_gate,branch_q8,expert_ff,n_tok,st),w.down_shexp_type,
+                          w.down_shexp,shexp,expert_ff,n_embd,n_tok,st,kSiteShexpDn);
         }
     };
 
@@ -2757,7 +2763,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
 
     // Keep GEMM on its bound stream when processing prompt chunks.
     ShexpStream* fork = nullptr;
-    if (!asynchronous && shexp_stream_on() && cur_in.q8 != nullptr && !mat_gemm_path(cur_in.mc, n_tok))
+    if (!w.team && !asynchronous && shexp_stream_on() && cur_in.q8 != nullptr && !mat_gemm_path(cur_in.mc, n_tok))
         fork = shexp_stream();
     if (fork != nullptr && !w.collect) {
         if (cudaEventRecord(fork->fork, static_cast<cudaStream_t>(stream)) != cudaSuccess ||
@@ -2840,8 +2846,12 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
 
     // Group the chunk's routed rows by expert before running MMQ.
     bool batched = false;
+    if (w.team) {
+        w.team->moe(w.block, routed_in, ids, rw, latent, n_tok, stream);
+        batched = true;
+    }
     // Report the expert kernel actually selected for the prompt.
-    if (n_tok > 1) {
+    if (!w.team && n_tok > 1) {
         static int said = 0;
         if (said++ == 0)
             std::fprintf(stderr,
@@ -3373,7 +3383,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
 
     if (trace != nullptr) {
         trace->routed_in = routed_in;
-        trace->parts = parts;
+        trace->parts = w.team ? nullptr : parts;
         trace->latent = latent;
         trace->shexp = shexp;
         trace->ids = ids;

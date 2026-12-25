@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: MIT
+// One synthetic Hy4 layer with distinct Q8_0 experts. No model required.
+#include "peer_team.hpp"
+#include "peer_plan.hpp"
+#include "peer_reduce.cuh"
+#include "strata/hy4flash_gguf/cpu_experts.hpp"
+#include "strata/hy4flash_gguf/own_decode.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+using namespace strata::hy4_flash;
+using namespace strata::hy4_flash::peer;
+
+template<class T> T* gpu(size_t n, const T* src = nullptr) {
+    T* p;
+    check(cudaMalloc(&p, n*sizeof(T)), "test buffer");
+    if (src) check(cudaMemcpy(p, src, n*sizeof(T), cudaMemcpyHostToDevice), "upload");
+    return p;
+}
+
+int main() try {
+    int ranks;
+    check(cudaGetDeviceCount(&ranks), "visible devices");
+    if (ranks != 2 && ranks != 4) return 77;
+    check(cudaSetDevice(0), "primary");
+    cudaStream_t s;
+    check(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "test stream");
+    const auto stride = own::mmvq_weight_bytes(8,dim,dim);
+    std::vector<uint8_t> weights(stride*experts);
+    for (int e = 0; e < experts; ++e) {
+        auto* row = weights.data()+e*stride;
+        for (int k = 0; k < dim/32; ++k) {
+            const auto scale = __float2half(1.f/4096.f);
+            std::memcpy(row+k*34, &scale, 2);
+            std::memset(row+k*34+2, 1 + e%7, 32);
+        }
+        for (int i = 1; i < dim; ++i) std::memcpy(row+i*(stride/dim), row, stride/dim);
+    }
+    Layer l{1, 7.f, {8,8,8}, {stride,stride,stride}, {weights.data(),weights.data(),weights.data()}};
+    auto team = Team::create(ranks, {l}, 0);
+    constexpr int m = 257;
+    std::vector<float> x(m*dim, 0.5f), rw(m*picks), output(m*dim);
+    std::vector<int32_t> ids(m*picks);
+    for (int i = 0; i < m*picks; ++i) {
+        ids[i] = 16 + ((i + i/picks)%picks)*31;
+        rw[i] = (1 + i%picks)/136.f;
+    }
+    auto *dx = gpu(x.size(), x.data()), *dr = gpu(rw.size(), rw.data()), *dy = gpu<float>(m*dim);
+    auto* di = gpu(ids.size(), ids.data());
+    CpuExperts cpu(4);
+    cpu::NativeFmt fmt{};
+    std::string err;
+    if (!CpuExperts::make_format(8,8,dim,dim,7.f,fmt,err)) throw std::runtime_error(err);
+    const uint8_t* plane[picks];
+    int order[picks];
+    for (int j = 0; j < picks; ++j) { plane[j] = l.data[0] + ids[j]*stride; order[j] = j; }
+    std::vector<float> ref(dim*picks);
+    if (!cpu.compute(fmt, plane, plane, plane, order, picks, x.data(), ref.data(), err))
+        throw std::runtime_error(err);
+    for (int rows : {1,8,1,9,m,8}) {
+        team->moe(1, dx, di, dr, dy, rows, s);
+        check(cudaMemcpyAsync(output.data(), dy, rows*dim*4, cudaMemcpyDeviceToHost,s), "download");
+        check(cudaStreamSynchronize(s), "test sync");
+        auto stats = team->finish();
+        float worst = 0;
+        for (int t = 0; t < rows; ++t) for (int k = 0; k < dim; ++k) {
+            float sum = 0;
+            for (int j = 0; j < picks; ++j) sum = std::fma(ref[((t+j)%picks)*dim+k], rw[t*picks+j], sum);
+            float actual = output[t*dim+k];
+            if (!std::isfinite(actual) || std::abs(actual-sum) > 0.002f*std::abs(sum))
+                throw std::runtime_error("EP mismatch: " + std::to_string(actual) + " vs " + std::to_string(sum));
+            worst = std::max(worst,std::abs(actual-sum));
+        }
+        std::printf("rows=%d slots=%d gpu_picks=%ld cpu_picks=%ld staged_bytes=%zu max_abs=%g\n",
+                    rows, stats.slots, stats.gpu_picks, stats.cpu_picks, stats.staged_bytes, worst);
+    }
+    auto stats = team->finish();
+    if (ranks == 2 && stats.slots == 376 && (stats.cpu_picks != 4*27 || stats.staged_experts != 136))
+        throw std::runtime_error("partial placement counters");
+    if (stats.slots == experts && (stats.cpu_picks || stats.staged_bytes)) throw std::runtime_error("resident miss");
+    constexpr int cols = 3072;
+    for (int i = 0; i < cols; ++i)
+        std::memcpy(weights.data()+i*(stride/dim), weights.data()+(i%17+2)*stride, stride/dim);
+    auto* w = gpu(2*stride, weights.data());
+    auto* q = gpu<uint8_t>(own::act_size(dim,8));
+    auto* baseline = gpu<float>(cols*8);
+    std::vector<float> expected(cols*8);
+    own::quantize_act(dx, q, dim, 8, s);
+    own::mmvq(8, w, q, baseline, dim, cols, 8, s);
+    for (bool shared : {false, true, false}) {
+        if (!team->project(1, shared, 8, w, q, dy, dim, cols, 8, s))
+            throw std::runtime_error("TP declined");
+        check(cudaStreamSynchronize(s), "TP join");
+        check(cudaMemcpy(expected.data(), baseline, cols*8*4, cudaMemcpyDeviceToHost), "TP baseline");
+        check(cudaMemcpy(output.data(), dy, cols*8*4, cudaMemcpyDeviceToHost), "TP result");
+        if (std::memcmp(expected.data(), output.data(), cols*8*4)) throw std::runtime_error("TP mismatch");
+    }
+    std::puts("TP attention/shared output projections: bit exact");
+    team.reset();
+    for (void* ptr : std::vector<void*>{dx, dr, dy, di, w, q, baseline}) check(cudaFree(ptr), "free");
+    check(cudaStreamDestroy(s), "destroy");
+    return 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "peer_team_test: %s\n", e.what());
+    return 1;
+}

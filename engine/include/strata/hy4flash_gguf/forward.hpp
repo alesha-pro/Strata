@@ -212,6 +212,8 @@ struct DenseResidency {
     // Actual allocated expert capacity and cache counters.
     int tier_slots = 0;            ///< experts the tier can hold
     int tier_filled = 0;           ///< how many it holds
+    int peer_ranks = 0;            ///< 0 for the original single-device tier
+    bool peer_full = false;        ///< all routed experts permanently on their owning GPU
     std::size_t tier_bytes = 0;
     long tier_hits = 0, tier_misses = 0;
     unsigned long long cpu_experts = 0, cpu_result_bytes = 0; // CPU-computed misses, separate from weight DMA
