@@ -1380,7 +1380,7 @@ template <class KvT>
 void mma_launch(int prec, int max_kv, const float* q_absorbed, const float* q_pe, const KvT* kv_cmpr, const kv_pe_t<KvT>* k_pe, int kv_lora, int n_rot,
                 int n_head, int n_tok, int n_kv, int n_split, const int32_t* d_n_kv, const int32_t* q_pos, const int32_t* kv_pos,
                 int causal_window, float kq_scale, float* part, float* pmd, void* stream, const uint32_t* sel_mask, int mask_words,
-                const int32_t* sel_slots, int n_sel, bool per_query, int ring_mask, bool kv_pos_linear) {
+                const int32_t* sel_slots, int n_sel, bool per_query, int ring_mask, bool kv_pos_linear, const uint8_t* tree_mask) {
     namespace sk = strata::kernels;
     sk::MlaLatentArgs a;
     a.n_head = n_head; a.n_tok = n_tok; a.R = kv_lora; a.P = n_rot; a.scale = kq_scale;
@@ -1403,7 +1403,8 @@ void mma_launch(int prec, int max_kv, const float* q_absorbed, const float* q_pe
     // The indexer has already removed future keys. Capping physical slots
     // by q_pos+1 would discard later queries in a short verify window.
     const bool gathered = sel_slots != nullptr && kv_pos == nullptr;
-    a.n_kv_cap_by_qpos = !gathered && mat_decode_equivalent() && n_tok <= 8;
+    a.tree_mask = gathered ? nullptr : tree_mask;
+    a.n_kv_cap_by_qpos = !gathered && (tree_mask || (mat_decode_equivalent() && n_tok <= 8));
     a.kv_pos = kv_pos; a.q_pos = q_pos; a.window = causal_window;
     a.ring_mask = ring_mask;
     a.kv_pos_linear = kv_pos_linear;
@@ -1571,6 +1572,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
                           !own::mmvq_grouped_supported(wv_b_type, 1)))
         throw std::invalid_argument("mla_attention: the per-query mode needs the tensor-core kernel, both "
                                     "device arrays and a grouped wv_b type (mla_per_query_supported)");
+    if (pq && pq->tree_mask && !mma) throw std::invalid_argument("tree attention requires tensor cores");
     const int q_tok = pq != nullptr ? 1 : n_tok;
     const int n_split =
         mma ? mla_mma_splits(n_head, q_tok, kv_stride,
@@ -1707,7 +1709,8 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
                             n_head, n_tok, n_kv, n_split, active_d_n_kv, q_pos, active_kv_pos,
                             sel_is_slots ? 0 : causal_window, kq_scale, part, pmd, stream, sel_mask,
                             mask_words, active_sel, n_sel, pq != nullptr,
-                            sel_is_slots ? 0 : ring_mask, sel_is_slots ? false : kv_pos_linear);
+                            sel_is_slots ? 0 : ring_mask, sel_is_slots ? false : kv_pos_linear,
+                            pq ? pq->tree_mask : nullptr);
         } else
 #endif
         // The scalar split kernels below do not read the mask; the check beside `mma` has already refused a

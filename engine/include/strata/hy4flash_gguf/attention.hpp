@@ -52,6 +52,7 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
 struct MlaPerQuery {
     const int32_t* n_kv = nullptr;     ///< [n_tok]: query t sees cache slots [0, n_kv[t])
     const int32_t* head_of = nullptr;  ///< [n_head * n_tok]: group h * n_tok + t -> h
+    const uint8_t* tree_mask = nullptr;  ///< null for linear verification
 };
 
 /// Whether `MlaPerQuery` can run for this geometry: the tensor-core attention and the one-column grouped

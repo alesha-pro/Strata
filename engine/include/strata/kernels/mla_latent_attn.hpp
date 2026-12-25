@@ -76,6 +76,7 @@ struct MlaLatentArgs {
     const int* kv_pos = nullptr;          // [slot] absolute position of each slot (device)
     const int* q_pos = nullptr;           // [token] absolute position of each query (device)
     int window = 0;                       // sliding window (0 = off)
+    const uint8_t* tree_mask = nullptr;   // ancestor-or-self masks, q_pos[0] is the root
     int ring_mask = 0;                    // >0: power-of-2 ring mask (ring_cap - 1); physical slot = logical & ring_mask
     bool kv_pos_linear = false;           // true when kv_pos[j] == j: enables O(window) direct SWA start without O(ctx) scan
     bool n_kv_cap_by_qpos = false;        // n_kv(t) = min(n_kv(t), q_pos[t] + 1)   (verify windows that must equal one-token calls; needs q_pos)

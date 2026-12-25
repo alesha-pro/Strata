@@ -14,6 +14,7 @@
 //   mla_generic_kernel<NC>        any R (multiple of 4, <= 1024) and P: one head per block, one warp per key.  Slow, simple, always right.
 //   mla_merge_kernel              combines the split-K partials (optional per-head sink in the denominator).
 #include "strata/kernels/mla_latent_attn.hpp"
+#include "strata/kernels/tree_rows.cuh"
 
 #include <cuda_fp16.h>
 
@@ -47,7 +48,7 @@ struct DevArgs {
     int64_t lat_stride, scale_stride, pe_stride;
     const int* page_table; int page_size; int64_t pt_tok;
     int kv_base, n_kv; const int* kv_base_dev; const int* n_kv_dev; int n_kv_dev_stride;
-    const int* kv_pos; const int* q_pos; int window; int ring_mask; int kv_pos_linear; int nkv_cap; const uint32_t* sel_mask; int mask_words;
+    const int* kv_pos; const int* q_pos; const uint8_t* tree_mask; int window; int ring_mask; int kv_pos_linear; int nkv_cap; const uint32_t* sel_mask; int mask_words;
     const int* sel; int n_sel; int64_t sel_tok;
     float* out; int64_t out_tok, out_head; const float* sinks;
     float* part; float* pmd;
@@ -91,7 +92,8 @@ __device__ __forceinline__ int swa_win_len(const DevArgs& a, int nkv, int qpos) 
 __device__ __forceinline__ int resolve_row(const DevArgs& a, int t, int nkv, int qpos, int idx, int end_idx) {
     if (idx >= end_idx) return -1;
     if (swa_direct(a)) {
-        const int logical = swa_win_lo(a, qpos) + idx;
+        const int logical = tree_slot(a.tree_mask, a.q_pos, t, swa_win_lo(a, qpos) + idx);
+        if (logical < 0) return -1;
         const int slot = a.ring_mask > 0 ? (logical & a.ring_mask) : logical;
         if (a.page_table) {
             const int pg = slot / a.page_size;
@@ -111,6 +113,8 @@ __device__ __forceinline__ int resolve_row(const DevArgs& a, int t, int nkv, int
         if (p > qpos) return -1;
         if (a.window > 0 && qpos - p >= a.window) return -1;
     }
+    slot = tree_slot(a.tree_mask, a.q_pos, t, slot);
+    if (slot < 0) return -1;
     const int phys = a.ring_mask > 0 ? (slot & a.ring_mask) : slot;
     if (a.page_table) {
         const int pg = phys / a.page_size;
@@ -947,6 +951,7 @@ void fill_dev(const MlaLatentArgs& a, const Chosen& c, bool direct, bool zero_em
     d->lat_stride = rs.lat_stride; d->scale_stride = rs.scale_stride; d->pe_stride = rs.pe_stride;
     d->page_table = a.page_table; d->page_size = a.page_size; d->pt_tok = a.pt_tok;
     d->kv_base = a.kv_base; d->kv_base_dev = a.kv_base_dev; d->n_kv = a.n_kv; d->n_kv_dev = a.n_kv_dev; d->n_kv_dev_stride = a.n_kv_dev_stride;
+    d->tree_mask = a.tree_mask;
     d->kv_pos = a.kv_pos; d->q_pos = a.q_pos; d->window = a.window; d->ring_mask = a.ring_mask; d->kv_pos_linear = a.kv_pos_linear ? 1 : 0; d->nkv_cap = a.n_kv_cap_by_qpos ? 1 : 0; d->sel_mask = a.sel_mask; d->mask_words = a.mask_words;
     d->sel = a.sel; d->n_sel = a.n_sel; d->sel_tok = a.sel_tok;
     d->out = a.out; d->out_tok = a.out_tok; d->out_head = a.out_head; d->sinks = a.sinks;
