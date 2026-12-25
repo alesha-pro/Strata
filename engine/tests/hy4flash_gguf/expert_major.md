@@ -18,12 +18,21 @@ to retain ordinary staging. Both planners honor the fixed tile and
 superblock limits. They leave decode and speculative verification alone.
 For last-row SmartCache prompts of at least 16384 rows, the final 256
 rows run as a separate group to recover cache slots before generation.
-Its two banks each hold 16 experts. An all-row logits request retains
-the original tile boundaries for parity checks.
+Its two banks each hold up to 16 experts. An all-row logits request
+retains the original tile boundaries for parity checks.
+
+On an initialized local SmartCache, grouped tiles of up to 512 rows
+share the attention scratch with Engram, absorption, the sparse indexer
+and the FFN in stream order. Their outputs remain separate. Where both
+banks fit in the unused ordinary overflow slots, the transfer stream
+can use those slots. Check `SMART_LOAN phase=prefill` on the last tile.
+`scratch=0` means the prompt did not displace any more cache slots.
+The allocator retains space for the output head until its first use.
 
 A short follow-up with 9 to 255 new rows on an initialized local
 SmartCache keeps the ordinary prompt math. Its scratch and staging bank
-share the same arena. A two-row rollback needs at most 32 staging slots.
+use free space first, then borrow from the cache if needed. A two-row
+rollback needs at most 32 staging slots.
 The next forward call releases those resources before building a verify
 graph. Exercise this separately from the 256-row test below. A long
 prompt with a larger suffix does not cover the short fallback.
