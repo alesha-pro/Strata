@@ -80,6 +80,17 @@ int main() {
     check(t.size == 4 && t.child(0, 1) > 0 && t.child(1, 11) == 2);
     t = make_dfly_tree(0, 10, 7, ids, a, ids, 2);
     check(t.size == 8 && t.mask[7] == 255);
+    for (int width : {4, 8}) {
+        for (int fork = 0; fork < 2; ++fork) {
+            DflyAlternative high[7];
+            high[fork] = {8, .81f, .12f};
+            t = make_dfly_tree(0, 10, width - 1, ids, high, nullptr, 0);
+            check(t.size == width && t.child(fork, 8) > 0 && t.child(fork, ids[fork]) > 0);
+            high[fork].p1 = .82f;
+            t = make_dfly_tree(0, 10, width - 1, ids, high, nullptr, 0);
+            check(t.mask[width - 1] == (1 << width) - 1);
+        }
+    }
     DflyTreeCosts cost;
     DflyAuto cold(cost, .5);
     check(cold.budget(7, false) == 3 && cold.budget(7, true) == 7);

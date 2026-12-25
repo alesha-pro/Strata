@@ -22,6 +22,8 @@ constexpr int words = 136, dim = 256, ring = 16, vocab = 101;
 struct Fixture {
     TreeScratch scratch;
     float logits[8][vocab];
+    uint32_t flags[8];
+    float conf[8];
     uint32_t recent[ring][words], host[32][words], prefix[32][words], pe[ring][32];
     uint32_t pooled[16][34];
     int32_t counters[2], sel[8][8], visible[8][8];
@@ -58,8 +60,10 @@ void test(cudaStream_t stream, int width) {
     cudaGraphExec_t exec;
     CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
     map_slots<<<1, dim3(8,8), 0, stream>>>(device);
-    for (int j = 0; j < width; ++j)
-        device_pick(device->logits[j], vocab, s->parts, nullptr, s->pred + j, stream, 100);
+    device_pick_rows(device->logits[0], vocab, width, s->parts, s->pred, stream, 100);
+    // Treat the winning ID as top-1 and check the proposal side packet separately.
+    alternatives_k<<<std::min(width, 7), 256, 0, stream>>>(device->logits[0], s->pred, vocab,
+                                                           device->conf, device->flags, 1, s->proposal);
     tree_walk_k<<<1,1,0,stream>>>(s, 1);
     tree_kv_k<<<1,256,0,stream>>>(s, kv);
     tree_index_k<<<3,256,0,stream>>>(s, ip);
@@ -81,7 +85,9 @@ void test(cudaStream_t stream, int width) {
             REQUIRE(t.append(p, i + 1) == i);
         }
         for (int i = 0; i < width; ++i) {
-            f.logits[i][100] = 50;  // excluded
+            f.logits[i][100] = 50;  // excluded by target, present for proposal
+            f.conf[i] = .125f * i;
+            f.flags[i] = i % 3 == 2;
             f.logits[i][91] = f.logits[i][92] = 5;  // the lowest tied ID stops
             const int slot = (base + i) % ring;
             for (int j = 0; j < words; ++j)
@@ -102,6 +108,11 @@ void test(cudaStream_t stream, int width) {
         CUDA(cudaMemcpyAsync(&got, device, sizeof(got), cudaMemcpyDeviceToHost, stream));
         CUDA(cudaStreamSynchronize(stream));
         ++runs;
+        for (int i = 0; i < std::min(width, 7); ++i) {
+            const auto& p = got.scratch.proposal[i];
+            REQUIRE(p.id == (f.flags[i] ? -1 : got.scratch.pred[i]));
+            REQUIRE(p.confidence == f.conf[i] && p.alt.second == 100 && p.alt.p2 > .99f);
+        }
         auto v = got.scratch.verdict;
         REQUIRE(v.path == t.mask[last] && v.accepted == t.depth(last) && v.bonus == 91 && v.stop == 1);
         const int end = base + v.accepted + 1;

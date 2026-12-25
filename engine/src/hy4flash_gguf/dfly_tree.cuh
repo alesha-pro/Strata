@@ -1,20 +1,30 @@
 // Included in dfly.cu's private namespace.
 #include "gpu_pick.cuh"
 
+struct TreeProposal {
+    DflyAlternative alt;
+    int32_t id;
+    float confidence;
+};
+
 struct TreeScratch {
     DflyTree tree;
-    DflyAlternative alt[7];
-    PickPart parts[64];
+    TreeProposal proposal[7];
+    PickPart parts[8 * 64];
     int pred[8], stop[32];
     TreeCommit verdict;
 };
 
-__global__ void alternatives_k(const float* logits, const int* best, int vocab, DflyAlternative* out) {
+__global__ void alternatives_k(const float* logits, const int* best, int vocab, const float* confidence,
+                               const uint32_t* flags, int blocks, TreeProposal* out) {
     __shared__ float sums[256], values[256];
     __shared__ int ids[256];
     const int j = blockIdx.x, lane = threadIdx.x;
     const int id = best[j];
-    if (id < 0 || id >= vocab) return;
+    if (id < 0 || id >= vocab) {
+        if (!lane) out[j] = {{-1, 0.f, 0.f}, -1, 0.f};
+        return;
+    }
     const float* row = logits + j * vocab;
     const float peak = row[id];
     float sum = 0, alt = -INFINITY;
@@ -39,9 +49,13 @@ __global__ void alternatives_k(const float* logits, const int* best, int vocab, 
         }
     }
     if (!lane) {
-        out[j].second = ids[0];
-        out[j].p1 = 1.f / sums[0];
-        out[j].p2 = __expf(values[0] - peak) / sums[0];
+        bool valid = true;
+        for (int i = 0; i < blocks; ++i) valid &= flags[j * blocks + i] == 0;
+        out[j].id = valid ? id : -1;
+        out[j].confidence = confidence[j];
+        out[j].alt.second = ids[0];
+        out[j].alt.p1 = 1.f / sums[0];
+        out[j].alt.p2 = __expf(values[0] - peak) / sums[0];
     }
 }
 

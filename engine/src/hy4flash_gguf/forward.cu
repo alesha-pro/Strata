@@ -3525,6 +3525,7 @@ struct DenseResidency::Work {
     };
     std::array<VerifyGraph, (DflyDrafter::kMaxK + 1) * 2> verify_graphs{};
     uint64_t verify_scratch_generation = 0;
+    uint64_t tree_scratch_generation = UINT64_MAX;
     std::vector<const void*> verify_addresses;
     std::vector<int> verify_shape;
     void invalidate_verify_graphs() {
@@ -4993,6 +4994,23 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     }
 
 
+    // Reserve all verify buckets before taking the first scratch pointer.
+    // Otherwise starting at T=2 and later visiting T=8 invalidates T=2.
+    const bool tree_prepare = verify_prepare && opt.tree && !sc_pool.borrowed_layout;
+    if (tree_prepare && wk.tree_scratch_generation != sc_pool.generation) {
+        constexpr int width = DflyDrafter::kMaxK + 1;
+        auto plan = prefill_workspace_plan(gg, g, width, opt.cache->max_tokens, base_pos,
+                                           width, 0, true, width, opt.cache);
+        for (const auto& layer : g.layers)
+            plan[Scratch::kExactMeta] = std::max(plan[Scratch::kExactMeta],
+                                                (std::size_t)(layer.n_heads + 1) * width * sizeof(int32_t));
+        for (int i = 0; i < Scratch::kCount; ++i) {
+            if (plan[i] && !sc_pool.get(i, plan[i]).p) {
+                err = "dfly tree: verify workspace allocation failed"; return false;
+            }
+        }
+        wk.tree_scratch_generation = sc_pool.generation;
+    }
     std::vector<int32_t> pos((std::size_t) nt);
     if (opt.ragged) {
         if (!opt.isolated_slot || !opt.cache || int(opt.ragged->size()) != nt || nt > 8 ||
@@ -5783,10 +5801,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         for(int ei=0;ei<n_blocks;++ei)if(!engram_rows[ei].empty()) {
             const std::size_t rb=engram_rows[ei].size()*sizeof(float),vb=engram_valid[ei].size()*sizeof(float);
-            const std::size_t want_rb = persistent_prepare
+            const std::size_t want_rb = persistent_prepare || tree_prepare
                 ? std::max(rb, (std::size_t) DenseResidency::Work::kPersistentMaxM * columns * head_dim * sizeof(float))
                 : rb;
-            const std::size_t want_vb = persistent_prepare
+            const std::size_t want_vb = persistent_prepare || tree_prepare
                 ? std::max(vb, (std::size_t) DenseResidency::Work::kPersistentMaxM * columns * sizeof(float))
                 : vb;
             if(wk.async_engram_rows_cap[ei]<want_rb || wk.async_engram_valid_cap[ei]<want_vb) {

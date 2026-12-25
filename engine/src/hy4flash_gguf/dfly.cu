@@ -777,8 +777,7 @@ bool DflyDrafter::commit_tree(const float* logits, int excluded, const std::vect
         err = "dfly tree: stop upload failed";
         return false;
     }
-    for (int i = 0; i < n; ++i)
-        device_pick(logits + i * p_->vocab, p_->vocab, s->parts, nullptr, s->pred + i, stream, excluded);
+    device_pick_rows(logits, p_->vocab, n, s->parts, s->pred, stream, excluded);
     tree_walk_k<<<1, 1, 0, stream>>>(s, n_stop);
     tree_kv_k<<<cache.n_blocks, 256, 0, stream>>>(s, kv);
     tree_index_k<<<idx.n_layers + 1 + selected, 256, 0, stream>>>(s, ip);
@@ -1143,18 +1142,28 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
     if (head.shadow)
         check(cudaMemcpyAsync(exact_ids.data(), head.reference, k * sizeof(int), cudaMemcpyDeviceToHost, s), "audit copy");
 #endif
+    TreeProposal packet[DflyDrafter::kMaxK];
     if (tree_on) {
-        alternatives_k<<<k, 256, 0, s>>>(logits, d_ids, vocab, tree_scratch->alt);
-        check(cudaMemcpyAsync(host_alt.data(), tree_scratch->alt, k * sizeof(DflyAlternative),
-                              cudaMemcpyDeviceToHost, s), "alternative copy");
+        alternatives_k<<<k, 256, 0, s>>>(logits, d_ids, vocab, conf, d_flags, kernels::kNonfiniteBlocks,
+                                            tree_scratch->proposal);
+        check(cudaMemcpyAsync(packet, tree_scratch->proposal, k * sizeof(TreeProposal),
+                              cudaMemcpyDeviceToHost, s), "proposal copy");
+    } else {
+        check(cudaMemcpyAsync(host_ids.data(), d_ids, (std::size_t) k * 4, cudaMemcpyDeviceToHost, s), "draft copy");
+        check(cudaMemcpyAsync(host_flags.data(), d_flags, (std::size_t) k * kernels::kNonfiniteBlocks * 4,
+                              cudaMemcpyDeviceToHost, s), "flag copy");
+        check(cudaMemcpyAsync(confidence, conf, (std::size_t) k * 4, cudaMemcpyDeviceToHost, s), "confidence copy");
     }
-    check(cudaMemcpyAsync(host_ids.data(), d_ids, (std::size_t) k * 4, cudaMemcpyDeviceToHost, s), "draft copy");
-    check(cudaMemcpyAsync(host_flags.data(), d_flags, (std::size_t) k * kernels::kNonfiniteBlocks * 4,
-                          cudaMemcpyDeviceToHost, s), "flag copy");
-    check(cudaMemcpyAsync(confidence, conf, (std::size_t) k * 4, cudaMemcpyDeviceToHost, s), "confidence copy");
     if (cudaStreamSynchronize(s) != cudaSuccess || cudaGetLastError() != cudaSuccess) {
         err = "dfly propose: the device failed at the end of the round";
         return DflyResult::restart_worker;
+    }
+    if (tree_on) {
+        for (int i = 0; i < k; ++i) {
+            host_ids[i] = packet[i].id;
+            host_alt[i] = packet[i].alt;
+            confidence[i] = packet[i].confidence;
+        }
     }
 #ifdef STRATA_HY41_SM86_MOE
     if (head.shadow) {
@@ -1165,7 +1174,7 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
 #endif
     for (int j = 1; j <= k; ++j) {
         bool bad = host_ids[(std::size_t) (j - 1)] < 0 || host_ids[(std::size_t) (j - 1)] >= vocab;
-        for (int b = 0; b < kernels::kNonfiniteBlocks; ++b)
+        for (int b = 0; !tree_on && b < kernels::kNonfiniteBlocks; ++b)
             bad = bad || host_flags[(std::size_t) (j - 1) * kernels::kNonfiniteBlocks + b] != 0;
         if (bad) {
             err = "dfly propose: slot " + std::to_string(j) + " has non-finite logits";

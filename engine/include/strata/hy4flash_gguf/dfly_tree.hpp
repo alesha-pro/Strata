@@ -95,7 +95,7 @@ inline DflyTree make_dfly_tree(int anchor, int base, int budget, const int32_t* 
 
     // Best first expansion by cumulative log probability. Restrict the
     // fork to the first two predictions and spend the rest on depth.
-    struct Leaf { int p, id; float logp; };
+    struct Leaf { int p, id; float logp; bool sibling; };
     Leaf q[3];
     int n = 0;
     bool forked = false;
@@ -103,15 +103,18 @@ inline DflyTree make_dfly_tree(int anchor, int base, int budget, const int32_t* 
         const int j = t.depth(p);
         if (j >= budget) return;
         const auto& a = alt[j];
-        q[n++] = {p, top[j], score + std::log(std::max(1e-12f, a.p1))};
-        if (!forked && j < 2 && a.second >= 0 && a.second != top[j] && a.p1 < 0.82f && a.p2 >= 0.12f) {
-            q[n++] = {p, a.second, score + std::log(a.p2)};
+        q[n++] = {p, top[j], score + std::log(std::max(1e-12f, a.p1)), false};
+        if (!forked && j < 2 && t.size < budget && a.second >= 0 && a.second != top[j] &&
+            a.p1 < 0.82f && a.p2 >= 0.12f) {
+            q[n++] = {p, a.second, score + std::log(a.p2), true};
             forked = true;
         }
     };
     expand(0, 0);
     while (n && t.size <= budget) {
-        const int best = n == 2 && q[1].logp > q[0].logp ? 1 : 0;
+        int best = n == 2 && q[1].logp > q[0].logp ? 1 : 0;
+        // A confident continuation must not starve an admitted sibling.
+        if (t.size == budget && n == 2 && q[1 - best].sibling) best = 1 - best;
         const auto f = q[best];
         q[best] = q[--n];
         const int row = t.append(f.p, f.id);
