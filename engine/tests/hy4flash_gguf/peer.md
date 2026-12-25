@@ -56,9 +56,10 @@ aborts the requested mode. It never silently reports single-device results as EP
   Without a file this is a deterministic count-based layout, not prediction.
 - **Decode and verification:** For 1 to 9 rows one producer kernel publishes
   inputs, IDs, and weights. A graph per rank, layer, and width computes the
-  owned experts, combines them locally, then posts a tagged FP16 pair in a
-  64-bit word to every other rank. Each rank sums rounded operands in rank
-  order in FP32. In partial mode a persistent AVX2 pool groups repeated misses
+  owned experts, combines them locally, then posts tagged FP16 pairs in
+  64-bit words. Two ranks exchange the entire vector. Four ranks each
+  reduce one quarter in FP32 in rank order and broadcast that quarter
+  rounded to FP16. In partial mode a persistent AVX2 pool groups repeated misses
   in windows of up to eight positions. The primary adds one weighted FP16
   vector per token after the GPU sum. STRATA_HY4_FLASH_EP_THREADS controls
   workers. A miss-heavy request can be slower than the resident control.

@@ -105,12 +105,73 @@ static __global__ void exchange(Mailbox<R> box, int rank, float2* x, int pairs) 
     x[i] = sum;
 }
 
+static __device__ __forceinline__ Word tagged(unsigned tag, float2 v, unsigned* error) {
+    if (!(fabsf(v.x) <= 65504.f && fabsf(v.y) <= 65504.f)) atomicOr(error, 2u);
+    const auto h = __floats2half2_rn(v.x, v.y);
+    return (Word(tag) << 32) | __half_as_ushort(h.x) | (Word(__half_as_ushort(h.y)) << 16);
+}
+
+static __device__ __forceinline__ float2 receive(volatile Word* addr, unsigned tag, unsigned* error) {
+    const auto start = clock64();
+    Word p;
+    while (unsigned((p = *addr) >> 32) != tag) {
+        if (clock64() - start > 1000000000ULL) { atomicOr(error, 1u); return {}; }
+    }
+    return {__half2float(__ushort_as_half(static_cast<unsigned short>(p))),
+            __half2float(__ushort_as_half(static_cast<unsigned short>(p >> 16)))};
+}
+
+// All-to-all writes congest a four-card PCIe root. Each lane instead
+// reduces one quarter and returns its sum. Like the DMA path both sends
+// round to FP16. The two halves of each source mailbox are independent.
+static __global__ void split_four(Mailbox<4> box, int rank, float2* x, int shard) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    __shared__ unsigned tag;
+    if (!threadIdx.x) tag = ++box.epoch[blockIdx.x];
+    __syncthreads();
+    if (i >= shard || *reinterpret_cast<volatile unsigned*>(box.error)) return;
+    const int base = (tag & 1u) * 4 * max_pairs + i;
+    volatile Word* local = box.inbox[rank] + base;
+    constexpr int result = max_pairs / 2;
+    #pragma unroll
+    for (int k = 1; k < 4; ++k) {
+        const int dst = (rank + k) & 3;
+        reinterpret_cast<volatile Word*>(box.inbox[dst])[base + rank*max_pairs] =
+            tagged(tag, x[dst*shard+i], box.error);
+    }
+    float2 sum{};
+    const float2 self = x[rank*shard+i];
+    #pragma unroll
+    for (int src = 0; src < 4; ++src) {
+        const auto v = src == rank ? __half22float2(__floats2half2_rn(self.x,self.y)) :
+            receive(local + src*max_pairs, tag, box.error);
+        sum.x += v.x;
+        sum.y += v.y;
+    }
+    const Word packet = tagged(tag, sum, box.error);
+    #pragma unroll
+    for (int k = 1; k < 4; ++k) {
+        const int dst = (rank + k) & 3;
+        reinterpret_cast<volatile Word*>(box.inbox[dst])[base + rank*max_pairs + result] = packet;
+    }
+    #pragma unroll
+    for (int src = 0; src < 4; ++src)
+        x[src*shard+i] = src == rank ? __half22float2(__floats2half2_rn(sum.x,sum.y)) :
+            receive(local + src*max_pairs + result, tag, box.error);
+}
+
 template<int R>
 inline void decode(Mailbox<R> box, int rank, float* x, int count, cudaStream_t stream) {
     if (rank < 0 || rank >= R || count <= 0 || count % 2 || count > 2 * max_pairs)
         throw std::invalid_argument("invalid peer decode extent");
-    exchange<R><<<(count / 2 + threads - 1) / threads, threads, 0, stream>>>(
-        box, rank, reinterpret_cast<float2*>(x), count / 2);
+    if constexpr (R == 4) {
+        if (count % 8) throw std::invalid_argument("invalid 4-rank shard");
+        split_four<<<(count / 8 + threads - 1) / threads, threads, 0, stream>>>(
+            box, rank, reinterpret_cast<float2*>(x), count / 8);
+    } else {
+        exchange<R><<<(count / 2 + threads - 1) / threads, threads, 0, stream>>>(
+            box, rank, reinterpret_cast<float2*>(x), count / 2);
+    }
     check(cudaPeekAtLastError(), "peer decode");
 }
 
