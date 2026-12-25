@@ -306,6 +306,76 @@ template<int R> class Group final : public Team {
         check(cudaDeviceSynchronize(), "EP setup");
     }
 
+    // Register one read-only GGUF plane at a time. Submit the expert copies
+    // directly to their final slots while the other ranks' DMA engines run.
+    // No additional in-RAM copy of the expert tensors is needed.
+    void upload_direct() {
+        bool pin = true;
+        size_t pinned = 0;
+        uint8_t* dst[R]{};
+        for (auto& it : blocks) {
+            auto& b = it.second;
+            const auto& l = b.layer;
+            for (int g = 0; g < R; ++g) {
+                select(g);
+                auto& local = b.local[g];
+                const int hot = b.plan.resident[g];
+                const size_t bytes = hot*(l.stride[0]+l.stride[1]+l.stride[2]);
+                dst[g] = local.planes = a[g].template alloc<uint8_t>(bytes);
+                local.hot = group(l, dst[g], hot);
+                local.slots = a[g].template alloc<int32_t>(experts);
+                Map slots;
+                for (int e = 0; e < experts; ++e)
+                    slots[e] = b.plan.owner[e] == g ? b.plan.slot[e] : -1;
+                check(cudaMemcpy(local.slots, slots.data(), sizeof(slots), cudaMemcpyHostToDevice),
+                      "EP direct map");
+                stats.slots += hot;
+                stats.bytes += bytes;
+            }
+            for (int k = 0; k < 3; ++k) {
+                select(0);
+                const size_t bytes = l.stride[k];
+                auto* base = const_cast<uint8_t*>(l.data[k]);
+                if (pin) {
+                    const auto rc = cudaHostRegister(base, bytes*experts,
+                                                     cudaHostRegisterPortable | cudaHostRegisterReadOnly);
+                    if (rc == cudaErrorMemoryAllocation || rc == cudaErrorNotSupported ||
+                        rc == cudaErrorInvalidValue || rc == cudaErrorHostMemoryAlreadyRegistered) {
+                        std::fprintf(stderr, "HY4_FLASH_EP_UPLOAD pageable=1 reason=%s\n", cudaGetErrorString(rc));
+                        (void)cudaGetLastError();
+                        pin = false;
+                    } else {
+                        check(rc, "EP direct register");
+                        pinned += bytes*experts;
+                    }
+                }
+                try {
+                    for (int g = 0; g < R; ++g) {
+                        select(g);
+                        for (int e = 0; e < experts; ++e) if (b.plan.owner[e] == g) {
+                            check(cudaMemcpyAsync(dst[g]+bytes*b.plan.slot[e], base+bytes*e, bytes,
+                                                  cudaMemcpyHostToDevice, a[g].stream), "EP direct expert");
+                        }
+                        dst[g] += bytes*b.plan.resident[g];
+                    }
+                    for (int g = R-1; g >= 0; --g) {
+                        select(g);
+                        check(cudaStreamSynchronize(a[g].stream), "EP direct wait");
+                    }
+                } catch (...) {
+                    for (int g = R-1; g >= 0; --g) {
+                        cudaSetDevice(g);
+                        cudaStreamSynchronize(a[g].stream);
+                    }
+                    if (pin) cudaHostUnregister(base);
+                    throw;
+                }
+                if (pin) check(cudaHostUnregister(base), "EP direct unregister");
+            }
+        }
+        std::fprintf(stderr, "HY4_FLASH_EP_UPLOAD direct=1 registered_bytes=%zu\n", pinned);
+    }
+
     // One worker per device for fully resident models. Keep both the GGUF
     // mapping and the rank's staging area alive until the last DMA drains.
     void upload_resident(int g, size_t total) {
@@ -950,14 +1020,18 @@ public:
         const auto* parallel = std::getenv("STRATA_HY4_FLASH_EP_UPLOAD");
         if (parallel && std::atoi(parallel) && std::accumulate(caps.begin(), caps.end(), 0) == experts) {
             const auto start = std::chrono::steady_clock::now();
-            std::future<void> workers[R];
-            for (int g = 0; g < R; ++g) {
-                const size_t bytes = size_t(caps[g])*stride;
-                workers[g] = std::async(std::launch::async, [this,g,bytes] { upload_resident(g, bytes); });
-                stats.slots += caps[g]*blocks.size();
-                stats.bytes += bytes;
+            if (std::atoi(parallel) == 2) {
+                upload_direct();
+            } else {
+                std::future<void> workers[R];
+                for (int g = 0; g < R; ++g) {
+                    const size_t bytes = size_t(caps[g])*stride;
+                    workers[g] = std::async(std::launch::async, [this,g,bytes] { upload_resident(g, bytes); });
+                    stats.slots += caps[g]*blocks.size();
+                    stats.bytes += bytes;
+                }
+                for (auto& w : workers) w.get();
             }
-            for (auto& w : workers) w.get();
             const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
             std::fprintf(stderr, "HY4_FLASH_EP_UPLOAD ranks=%d seconds=%.3f\n", R, elapsed.count());
         } else {
