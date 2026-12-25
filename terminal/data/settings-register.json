@@ -17012,6 +17012,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY41_HC_TRANSITION",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 5987,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Fuse the four-stream residual update and the FP32 mix for the next sublayer.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "145fce6175",
+   "first_date": "2026-12-25",
+   "last_commit": "145fce6175",
+   "last_date": "2026-12-25",
+   "since": null
+  },
+  {
    "name": "STRATA_HY41_HYBRID",
    "backends": [
     "cpu",
@@ -19203,6 +19236,72 @@
    "note": "",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_EP_CANONICAL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/peer_prompt.hpp",
+     "line": 13,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Reuse only complete prompt tiles when sharing the prefix across expert ranks.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "1df3cda1bb",
+   "first_date": "2026-12-25",
+   "last_commit": "1df3cda1bb",
+   "last_date": "2026-12-25",
+   "since": null
+  },
+  {
+   "name": "STRATA_HY4_FLASH_EP_DSA_STAGE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 6466,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Use the recent ring or stage a tiered DSA layer for peer prompt attention.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "f2f5904687",
+   "first_date": "2026-12-25",
+   "last_commit": "f2f5904687",
+   "last_date": "2026-12-25",
+   "since": null
   },
   {
    "name": "STRATA_HY4_FLASH_EP_LIVE_SLOTS",
