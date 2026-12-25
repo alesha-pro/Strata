@@ -34,6 +34,16 @@ using own::ActBlock;
 bool type_supported(int type) { return block_bytes(type) != 0; }
 int block_elems(int type) { return type == kTypeQ8_0 ? 32 : type_supported(type) ? 256 : 0; }
 std::size_t block_bytes(int type) {
+    if (type == 13 || type == 23 || type == 40) {
+#ifdef STRATA_HY41_SM86_MOE
+        static const bool enabled = [] {
+            const char* v = std::getenv("STRATA_HY41_HYBRID");
+            return v && std::atoi(v) != 0;
+        }();
+        if (enabled) return lowbit::bytes(type);
+#endif
+        return 0;
+    }
     return type == kTypeQ8_0 ? 34 : type == kTypeQ4_K ? 144 : type == kTypeQ6_K ? 210 : lowbit::bytes(type);
 }
 std::size_t row_bytes(int type, std::int64_t k) {
@@ -259,7 +269,13 @@ void lowbit_scalar(const uint8_t* w, size_t stride, int64_t k, const void* const
                     int dot = 0;
                     for (int j = 0; j < 4; ++j) dot += int8_t(word >> (8*j)) * a.q[4*i + j];
                     auto& x = sums[8*(g&3) + i];
-                    x = std::fmaf(float(lowbit::scale<T>(p, g, i/4) * dot), d * a.d, x);
+                    if constexpr (T == 40) {
+                        x = std::fmaf(float(dot), lowbit::nv_scale(p, g, i/4) * a.d, x);
+                    } else {
+                        x = std::fmaf(float(lowbit::scale<T>(p, g, i/4) * dot), d * a.d, x);
+                        if constexpr (T == 13)
+                            if (i == 0) x = std::fmaf(-half_to_float(lowbit::u16(p+2)) * lowbit::q5_min(p,g), a.s, x);
+                    }
                 }
             }
         }
@@ -326,6 +342,7 @@ const CpuFeatures& features() {
 }  // namespace
 
 DotRowsFn Kernels::for_type(int type) const {
+    if (!type_supported(type)) return nullptr;
     if (type == kTypeQ4_K) return q4k;
     if (type == kTypeQ6_K) return q6k;
     if (type == kTypeQ8_0) return q8_0;
@@ -333,6 +350,11 @@ DotRowsFn Kernels::for_type(int type) const {
     if (tier != Tier::Scalar) return lowbit_avx2(type);
 #endif
     switch (type) {
+#ifdef STRATA_HY41_SM86_MOE
+        case 13: return lowbit_scalar<13>;
+        case 23: return lowbit_scalar<23>;
+        case 40: return lowbit_scalar<40>;
+#endif
         case 11: return lowbit_scalar<11>;
         case 16: return lowbit_scalar<16>;
         case 17: return lowbit_scalar<17>;

@@ -37,7 +37,7 @@ bool native_experts_available() noexcept { return true; }
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
     if (!rows::type_supported(gu_type) || !rows::type_supported(d_type)) {
-        err = "native experts: expected IQ2, IQ3, Q3_K, Q4_K, Q6_K or Q8_0 planes (got types " + std::to_string(gu_type) +
+        err = "native experts: unsupported GGUF planes (got types " + std::to_string(gu_type) +
               " and " + std::to_string(d_type) + ")";
         return false;
     }

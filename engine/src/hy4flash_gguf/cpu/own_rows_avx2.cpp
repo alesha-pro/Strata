@@ -19,6 +19,18 @@ inline __m256i unpack(const uint8_t* p, int g) {
         const auto hi = _mm256_and_si256(_mm256_srli_epi16(load256(p), g), _mm256_set1_epi8(1));
         const auto neg = _mm256_cmpeq_epi8(hi, _mm256_setzero_si256());
         return _mm256_sub_epi8(lo, _mm256_and_si256(neg, _mm256_set1_epi8(4)));
+    } else if constexpr (T == 13) {
+        const auto lo = _mm256_and_si256(_mm256_srli_epi16(load256(p+48+32*(g/2)), 4*(g&1)), _mm256_set1_epi8(15));
+        const auto hi = _mm256_and_si256(_mm256_srli_epi16(load256(p+16), g), _mm256_set1_epi8(1));
+        return _mm256_or_si256(lo, _mm256_slli_epi16(hi, 4));
+    } else if constexpr (T == 23 || T == 40) {
+        const auto* src = T == 23 ? p+8+16*g : p+36*(g/2)+4+16*(g&1);
+        const auto* table = T == 23 ? kvalues_iq4nl : kvalues_fp4;
+        auto v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
+        auto codes = _mm256_set_m128i(_mm_srli_epi16(v, 4), v);
+        if constexpr (T == 40) codes = _mm256_permute4x64_epi64(codes, 0xd8);
+        const auto lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(table)));
+        return _mm256_shuffle_epi8(lut, _mm256_and_si256(codes, _mm256_set1_epi8(15)));
     } else {
         const auto a = lowbit::grid<T>(p,g,0), b = lowbit::grid<T>(p,g,1);
         const auto c = lowbit::grid<T>(p,g,2), d = lowbit::grid<T>(p,g,3);
@@ -47,7 +59,18 @@ inline void dot_chunk(const uint8_t* w, size_t stride, int64_t k, const void* co
                     const auto& a = ab(act[t])[8*b+g];
                     const auto pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(q),_mm256_sign_epi8(load256(a.q),q));
                     auto& s = sums[t][g&3];
-                    s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(pairs,scale)),_mm256_set1_ps(d*a.d),s);
+                    const auto dots = _mm256_cvtepi32_ps(_mm256_madd_epi16(pairs,scale));
+                    if constexpr (T == 40) {
+                        const auto ds = _mm256_set_m128(_mm_set1_ps(lowbit::nv_scale(p,g,1)),
+                                                       _mm_set1_ps(lowbit::nv_scale(p,g,0)));
+                        s = _mm256_fmadd_ps(dots, _mm256_mul_ps(ds,_mm256_set1_ps(a.d)), s);
+                    } else {
+                        s = _mm256_fmadd_ps(dots,_mm256_set1_ps(d*a.d),s);
+                        if constexpr (T == 13) {
+                            const float bias = -h2f(lowbit::u16(p+2)) * lowbit::q5_min(p,g);
+                            s = _mm256_fmadd_ps(_mm256_setr_ps(bias,0,0,0,0,0,0,0), _mm256_set1_ps(a.s), s);
+                        }
+                    }
                 }
             }
         }
@@ -92,6 +115,11 @@ bool weighted_half_avx2(const float* parts, const float* weights, uint32_t mask,
 
 DotRowsFn lowbit_avx2(int type) {
     switch (type) {
+#ifdef STRATA_HY41_SM86_MOE
+        case 13: return dot_lowbit<13>;
+        case 23: return dot_lowbit<23>;
+        case 40: return dot_lowbit<40>;
+#endif
         case 11: return dot_lowbit<11>;
         case 16: return dot_lowbit<16>;
         case 17: return dot_lowbit<17>;

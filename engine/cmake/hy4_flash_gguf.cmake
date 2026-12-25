@@ -44,6 +44,8 @@ add_library(strata_hy4_flash STATIC src/hy4flash_gguf/cpu_experts.cpp src/hy4fla
 option(STRATA_HY41_SM86_MOE "Use experimental native GGUF Hy4.1 routed experts on Ampere" OFF)
 if(STRATA_HY41_SM86_MOE)
   target_sources(strata_hy4_flash_own PRIVATE src/hy4flash_gguf/own/hy41_moe.cu)
+  target_sources(strata_hy4_flash PRIVATE src/hy4flash_gguf/own/hy41_hybrid.cu)
+  target_compile_definitions(strata_hy4_flash_cpu PRIVATE STRATA_HY41_SM86_MOE=1)
   target_compile_definitions(strata_hy4_flash PRIVATE STRATA_HY41_SM86_MOE=1)
 endif()
 target_include_directories(strata_hy4_flash PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -223,6 +225,15 @@ if(STRATA_BUILD_TESTS)
         src/hy4flash_gguf/dfly.cu
         src/hy4flash_gguf/dfly_loop.cpp src/hy4flash_gguf/conversation_cache.cpp)
     target_include_directories(hy4_flash_dfly21_proposal PRIVATE src/hy4flash_gguf)
+    if(STRATA_HY41_SM86_MOE)
+      target_compile_definitions(hy4_flash_dfly21_proposal PRIVATE STRATA_HY41_SM86_MOE=1)
+      foreach(test_name IN ITEMS hy41_hybrid_test hy41_ring_test hy41_draft_test)
+        add_executable(${test_name} EXCLUDE_FROM_ALL tests/hy4flash_gguf/${test_name}.cu)
+        target_compile_definitions(${test_name} PRIVATE STRATA_HY41_SM86_MOE=1)
+        target_link_libraries(${test_name} PRIVATE strata_hy4_flash strata_hy4_flash_own strata_hy4_flash_cpu
+                              strata_artifact CUDA::cudart)
+      endforeach()
+    endif()
     target_compile_definitions(hy4_flash_dfly21_proposal PRIVATE
         dfly_target_weights=dfly_fixture_weights forward_prefill=dfly_fixture_forward
         forward_indexer=dfly_fixture_indexer dense_experts_complete=dfly_fixture_complete)

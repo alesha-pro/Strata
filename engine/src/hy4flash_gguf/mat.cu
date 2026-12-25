@@ -2,6 +2,9 @@
 #include "strata/hy4flash_gguf/mat.hpp"
 
 #include "strata/hy4flash_gguf/own_decode.hpp"
+#ifdef STRATA_HY41_SM86_MOE
+#include "own/dfly_q8.cuh"
+#endif
 #include "pgemm/dense_gemm.hpp"
 #include "pgemm/prompt_gemm.hpp"
 
@@ -484,6 +487,18 @@ static bool mat_sgemm(MatCtx* mc, const float* w, const float* x, float* y, std:
 
 void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int64_t n_in,
                std::int64_t n_out, int T, void* stream, unsigned site) {
+#ifdef STRATA_HY41_SM86_MOE
+    if (x.packed_draft) {
+        if (ggml_type != 8 || !x.q8 || T < 1 || T > 7)
+            throw std::invalid_argument("invalid DFly2.1 packed projection");
+        switch (n_in) {
+            case 1024: return sm86::draft::window<1024>(T, w, x.q8, y, n_out, stream);
+            case 3072: return sm86::draft::window<3072>(T, w, x.q8, y, n_out, stream);
+            case 8192: return sm86::draft::window<8192>(T, w, x.q8, y, n_out, stream);
+            default: throw std::invalid_argument("invalid DFly2.1 packed width");
+        }
+    }
+#endif
     if (decode_equivalent && T>1 && T<=8 && ggml_type!=30 && ggml_type!=0) {
         // The own matvec gives every column the bits of a single-column call (the multi-column contract), so the
         // T columns are one launch.

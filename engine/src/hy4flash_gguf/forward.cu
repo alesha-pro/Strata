@@ -94,7 +94,24 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 
 
 
+#ifdef STRATA_HY41_SM86_MOE
+#include "own/hy41_hybrid.hpp"
+#include "strata/hy4flash_gguf/cpu/own_rows.hpp"
+#endif
+
 namespace strata::hy4_flash {
+
+static bool hy41_split_enabled() {
+#ifdef STRATA_HY41_SM86_MOE
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HY41_HYBRID");
+        return v && std::atoi(v) != 0;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 
 // Collect row-read statistics separately from the synchronization used in phase timing.
 double g_engram_secs = 0.0;      ///< wall inside the row read
@@ -1925,6 +1942,7 @@ struct ExpertSlices {
         bool used_recorded = false;
         bool uploaded = false;
         std::vector<int32_t> slot_of_host; ///< [n_expert], ring slot or -1, rebuilt per batch
+        int32_t* pinned_map = nullptr;     ///< optional async copy source for the hybrid pipeline
         Buf slot_dev;                      ///< its device copy
         /// Use the tier's device slot map for this block.
         Buf tier_slot_dev;
@@ -1957,6 +1975,7 @@ struct ExpertSlices {
     std::exception_ptr prefill_issue_error;
     bool prefill_issue_stop = false, prefill_issue_pending = false;
     static bool prefill_host_async() {
+        if (hy41_split_enabled()) return true;
         static const bool on = [] {
             const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_HOST_ASYNC");
             return v != nullptr && std::atoi(v) != 0;
@@ -2015,6 +2034,7 @@ struct ExpertSlices {
         prefill_issue_cv.notify_all();
     }
     static bool prefill_pipeline_on() {
+        if (hy41_split_enabled()) return true;
         static const bool on = [] {
             const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_PIPELINE");
             return v != nullptr && std::atoi(v) != 0;
@@ -2037,7 +2057,8 @@ struct ExpertSlices {
             // Mixed GGUFs can use a wider down projection in later layers.
             pring.stride_r[r] = max_plane_stride(r);
             pring.plane[r] = total;
-            total += (std::size_t) slots * pring.stride_r[r];
+            pring.pin_bytes[r] = (std::size_t) slots * pring.stride_r[r];
+            total += pring.pin_bytes[r];
         }
         // The MMQ tail guard, as everywhere else a sized slot is read by MMQ.
         total += strata::hy4_flash::pgemm::kSlotGuard;
@@ -2056,7 +2077,7 @@ struct ExpertSlices {
             return false;
         }
         for (int r = 0; r < 3; ++r) {
-            pring.pin_bytes[r] = (std::size_t) slots * pring.stride_r[r];
+            // pin_bytes[r] computed above from max_plane_stride(r).
             if (cudaHostAlloc(&pring.pin[r], pring.pin_bytes[r], strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) != cudaSuccess) {
                 cudaGetLastError();
                 err = "prefill ring: no pinned staging";
@@ -2075,6 +2096,12 @@ struct ExpertSlices {
         }
         pring.slots = slots;
         pring.slot_of_host.assign((std::size_t) n_expert_in, -1);
+        if (hy41_split_enabled() &&
+            cudaHostAlloc(reinterpret_cast<void**>(&pring.pinned_map), n_expert_in * sizeof(int32_t),
+                          own::host_alloc_flags(cudaHostAllocDefault)) != cudaSuccess) {
+            err = "prefill ring: no pinned slot map";
+            return false;
+        }
         pring.tier_slot_dev = Buf((std::size_t) n_expert_in * sizeof(int32_t));
         pring.slot_dev = Buf((std::size_t) n_expert_in * sizeof(int32_t));
         if (pring.slot_dev.p == nullptr || pring.tier_slot_dev.p == nullptr) {
@@ -2115,20 +2142,29 @@ struct ExpertSlices {
         }
         if ((int) want.size() > pring.slots) { err = "prefill ring: batch wider than the ring"; return false; }
         if (gg == nullptr || !pool) { err = "prefill ring: no file or pool"; return false; }
+        if (hy41_split_enabled()) {
+            for (int r = 0; r < 3; ++r) {
+                pring.stride_r[r] = pools[pool_i].stride_r[r];
+                if (size_t(pring.slots) * pring.stride_r[r] > pring.pin_bytes[r]) {
+                    err = "prefill ring: tier layout changed"; return false;
+                }
+            }
+        }
         for (int r = 0; r < 3; ++r) if (stride[r] > pring.stride_r[r]) {
             err = "prefill ring: later pool exceeds allocated plane stride"; return false;
         }
 
         // The map: -1 everywhere, then this batch's experts at their ring slot. Rebuilt rather than patched,
         // because a stale entry from the previous batch would silently read another expert's weights.
-        std::fill(pring.slot_of_host.begin(), pring.slot_of_host.end(), -1);
+        int32_t* map = pring.pinned_map ? pring.pinned_map : pring.slot_of_host.data();
+        std::fill(map, map + pring.slot_of_host.size(), -1);
         for (std::size_t i = 0; i < want.size(); ++i) {
             const int e = want[i];
             if (e < 0 || (std::size_t) e >= pring.slot_of_host.size()) {
                 err = "prefill ring: expert id out of range";
                 return false;
             }
-            pring.slot_of_host[(std::size_t) e] = (int32_t) i;
+            map[(std::size_t) e] = (int32_t) i;
         }
 
         const int n = (int) want.size();
@@ -2136,7 +2172,7 @@ struct ExpertSlices {
             const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_DIRECT_DMA");
             return v != nullptr && std::atoi(v) != 0;
         }();
-        bool direct = !exclusive && (direct_on || expert_major_on()) && gg->expert_pin_ready();
+        bool direct = !hy41_split_enabled() && !exclusive && (direct_on || expert_major_on()) && gg->expert_pin_ready();
         std::vector<const char*> sources((std::size_t) n * 3);
         if (direct) for (int r = 0; r < 3; ++r) for (int i = 0; i < n; ++i) {
             sources[(std::size_t) r * n + i] = static_cast<const char*>(gg->at(
@@ -2215,7 +2251,7 @@ struct ExpertSlices {
             }
         }
         } // staged source
-        if (cudaMemcpyAsync(pring.slot_dev.p, pring.slot_of_host.data(),
+        if (cudaMemcpyAsync(pring.slot_dev.p, map,
                             pring.slot_of_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice,
                             copy) != cudaSuccess) {
             cudaGetLastError();
@@ -2345,6 +2381,8 @@ struct ExpertSlices {
             if (pring.pin[r] != nullptr) { cudaFreeHost(pring.pin[r]); pring.pin[r] = nullptr; }
         if (pring.have_event) { cudaEventDestroy(pring.filled); pring.have_event = false; }
         if (pring.used_event) { cudaEventDestroy(pring.used_event); pring.used_event = nullptr; }
+        if (pring.pinned_map) cudaFreeHost(pring.pinned_map);
+        pring.pinned_map = nullptr;
         pring.used_recorded = false;
         pring.uploaded = false;
         pring.slot_dev = Buf();
@@ -2899,6 +2937,9 @@ struct DenseResidency::Work {
     std::vector<uint8_t> engram_raw;   ///< the reader's destination, one step's rows, reused
     /// Keep row-reader threads alive across decode steps.
     std::unique_ptr<Pool> engram_pool, host_workers;
+#ifdef STRATA_HY41_SM86_MOE
+    std::unique_ptr<sm86::Hybrid> hybrid;
+#endif
     /// One captured attention half per trunk block, built on the first decode step and replayed after.
     std::vector<cudaGraphExec_t> attn_graph;
     /// Graphs embed scratch addresses. Invalidate them when the captured layout changes.
@@ -3861,7 +3902,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         return true;
     }();
-    const bool observe_routes = opt.host_reference || (opt.hooks && opt.hooks->observes_routes());
+    if (hy41_split_enabled() && async_option) {
+        err = "Hy4.1 hybrid and ASYNC_MOE are mutually exclusive";
+        return false;
+    }
+    const bool observe_routes = hy41_split_enabled() || opt.host_reference || (opt.hooks && opt.hooks->observes_routes());
     if (opt.host_reference && (async_option || opt.resident_experts || g_layer_major)) {
         err = "Hy4.1 CPU reference requires eager full-host mode without async or layer-major prefill";
         return false;
@@ -5571,6 +5616,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     }
                 }
             }
+#ifdef STRATA_HY41_SM86_MOE
+            Hooks split_hooks;
+#endif
             std::unique_ptr<HostPass> host;
             if (opt.host_reference) {
                 if (!wk.host_workers) wk.host_workers = std::make_unique<Pool>(16);
@@ -5582,6 +5630,30 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 mw.host_parts = HostPass::run;
             } else if (wk.team) {
                 mw.team = wk.team.get();
+#ifdef STRATA_HY41_SM86_MOE
+            } else if (hy41_split_enabled() && nt <= kWindowTokens && !slices.complete && !g_layer_major &&
+                       expert_dim == sm86::D && expert_ff == sm86::D && n_expert == sm86::E &&
+                       g.top_k == sm86::K && t_ge == t_ue && sm86::bytes(t_ge) && sm86::bytes(t_de) &&
+                       cpu::own_rows::type_supported(t_ge) && cpu::own_rows::type_supported(t_de)) {
+                if (slices.exclusive || !slices.resident_group_raw(il, &rg)) {
+                    err = "Hy4.1 hybrid requires mapped host planes and an allocated VRAM tier";
+                    return false;
+                }
+                const auto plane = [&](const TensorInfo* t) {
+                    const size_t bytes = size_t(n_expert) * sm86::bytes(t->type);
+                    if (tensor_payload_bytes(*t) != bytes)
+                        throw std::runtime_error("Hy4.1 hybrid expert plane size mismatch");
+                    return static_cast<const uint8_t*>(gg.at(gg.data_start() + t->offset, bytes));
+                };
+                const uint8_t* host_planes[] = {plane(ti_ge), plane(ti_ue), plane(ti_de)};
+                if (opt.hooks) split_hooks = *opt.hooks;
+                if (!wk.hybrid) wk.hybrid = std::make_unique<sm86::Hybrid>(16);
+                wk.hybrid->bind(rg, slices.slot_of.data() + size_t(il) * n_expert, slices.pools[slices.pool_i].n,
+                                host_planes, t_ge, t_de, g.swiglu_clamp, split_hooks.cache);
+                mw.hybrid = wk.hybrid.get();
+                split_hooks.cache = mw.hybrid;
+                mw.hooks = &split_hooks;
+#endif
             } else if(window_decode) {
                 mw.window=&slices.window_exec.layers[il]->device;
             } else if (async_decode) {
@@ -5684,7 +5756,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 static const int ring_slots = [] {
                     const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_OFFLOAD_MMQ");
                     const int n = v != nullptr ? std::atoi(v) : 0;
-                    return n > 0 ? n : 0;
+                    return n > 0 ? n : (hy41_split_enabled() ? 32 : 0);
                 }();
                 if (ring_slots > 0 && nt > 1) {
                     std::string rerr;
@@ -5719,6 +5791,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                             }
                         }
                     } else {
+                        if (hy41_split_enabled()) { err = rerr; return false; }
                         static int said = 0;
                         if (said++ == 0)
                             std::fprintf(stderr, "hy4_flash: the prompt expert ring is off: %s\n",

@@ -12,6 +12,9 @@
 #include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
+#ifdef STRATA_HY41_SM86_MOE
+#include "own/dfly_q8.cuh"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -182,6 +185,9 @@ struct DflyDrafter::Impl {
     Wt layer[5][L_COUNT];
     Wt glob[G_COUNT];
     bool is_loaded = false, v21 = false;
+#ifdef STRATA_HY41_SM86_MOE
+    bool packed = false;
+#endif
 
     // ---- the binding
     const DenseResidency* res = nullptr;
@@ -493,10 +499,23 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
             return false;
         }
         m.arena_bytes = total;
+#ifdef STRATA_HY41_SM86_MOE
+        const char* enable = std::getenv("STRATA_HY41_DFLY_Q8");
+        m.packed = m.v21 && n_embd == 3072 && n_head == 32 && enable && std::atoi(enable) != 0;
+        std::vector<char> packed;
+#endif
         for (const Expect& x : want) {
             const strata::TensorInfo* t = f.find(x.name);
             char* dst = (char*) m.arena + offset[x.name];
-            if (cudaMemcpy(dst, f.tensor_data(*t), (std::size_t) tensor_payload_bytes(*t), cudaMemcpyHostToDevice) !=
+            const void* src = f.tensor_data(*t);
+#ifdef STRATA_HY41_SM86_MOE
+            // Head-local K/V are 3-D, consumed by the regular grouped kernel.
+            if (m.packed && t->type == kQ8_0 && t->shape.size() == 2) {
+                sm86::draft::pack(packed, src, tensor_payload_bytes(*t));
+                src = packed.data();
+            }
+#endif
+            if (cudaMemcpy(dst, src, (std::size_t) tensor_payload_bytes(*t), cudaMemcpyHostToDevice) !=
                 cudaSuccess) {
                 cudaGetLastError();
                 err = P + "upload of " + x.name + " failed";
@@ -763,6 +782,10 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         own::rms_norm_block(e0, F(G_F_ENORM), f_in, 1, n, eps, s);            // E first
         own::rms_norm_block(graph ? source_hidden : ctx.hidden, F(G_F_HNORM), f_in + n, 1, n, eps, s); // then H
         own::quantize_act(f_in, f_q8, 2 * n, 1, s);
+#ifdef STRATA_HY41_SM86_MOE
+        if (packed) sm86::draft::apply<6144>(glob[G_F_EH].p, f_q8, f_delta, n, s);
+        else
+#endif
         own::mmvq(glob[G_F_EH].type, glob[G_F_EH].p, f_q8, f_delta, 2 * n, n, 1, s);
         gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x, f_delta, F(G_F_GATE), n);
 
@@ -775,7 +798,10 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
             const Wt* L = layer[i];
             const int blk = layers[(std::size_t) i];
             norm_q8(x, (const float*) L[L_ATTN_NORM].p, u, u_q8, w, n);
-            const MatIn u_in = mat_q8_only(u_q8, n);
+            MatIn u_in = mat_q8_only(u_q8, n);
+#ifdef STRATA_HY41_SM86_MOE
+            u_in.packed_draft = packed;
+#endif
             MlaProjected pj{};
             mla_project(u, L[L_Q_A].p, L[L_Q_A].type, (const float*) L[L_Q_A_NORM].p, L[L_Q_B].p, L[L_Q_B].type,
                         L[L_KV_A].p, L[L_KV_A].type, (const float*) L[L_KV_NORM].p, n, q_lora, kv_lora, qk, n_rot,
@@ -824,6 +850,10 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
             kernels::add_inplace(x, attn_out, (int64_t) w * n, s);
             // the MLP: no post-FFN norm, so not dense_ffn
             norm_q8(x, (const float*) L[L_FFN_NORM].p, t, t_q8, w, n);
+#ifdef STRATA_HY41_SM86_MOE
+            if (packed) sm86::draft::window<3072>(w, L[L_FFN_GATE].p, t_q8, gate, n_ff, s, L[L_FFN_UP].p, up);
+            else
+#endif
             if (L[L_FFN_GATE].type != L[L_FFN_UP].type ||
                 !own::mmvq_pair(L[L_FFN_GATE].type, L[L_FFN_GATE].p, L[L_FFN_UP].p, t_q8, gate, up, n, n_ff,
                                            w, s)) {
@@ -831,6 +861,10 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                 own::mmvq(L[L_FFN_UP].type, L[L_FFN_UP].p, t_q8, up, n, n_ff, w, s);
             }
             own::swiglu_quantize_act(gate, up, ff_q8, n_ff, w, s);
+#ifdef STRATA_HY41_SM86_MOE
+            if (packed) sm86::draft::window<9216>(w, L[L_FFN_DOWN].p, ff_q8, ffn_out, n, s);
+            else
+#endif
             own::mmvq(L[L_FFN_DOWN].type, L[L_FFN_DOWN].p, ff_q8, ffn_out, n_ff, n, w, s);
             kernels::add_inplace(x, ffn_out, (int64_t) w * n, s);
         }
@@ -861,6 +895,10 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
             own::rms_norm_block(hj, F(G_C_HNORM), c_in, 1, n, eps, s);       // H first
             own::rms_norm_block(prev, F(G_C_ENORM), c_in + n, 1, n, eps, s); // then E
             own::quantize_act(c_in, c_q8, 2 * n, 1, s);
+#ifdef STRATA_HY41_SM86_MOE
+            if (packed) sm86::draft::apply<6144>(glob[G_C_GATE].p, c_q8, cg, n_corr, s, glob[G_C_UP].p, cu);
+            else
+#endif
             if (!v21 || !own::mmvq_pair(kQ8_0, glob[G_C_GATE].p, glob[G_C_UP].p, c_q8, cg, cu, 2 * n, n_corr, 1, s)) {
                 own::mmvq(glob[G_C_GATE].type, glob[G_C_GATE].p, c_q8, cg, 2 * n, n_corr, 1, s);
                 own::mmvq(glob[G_C_UP].type, glob[G_C_UP].p, c_q8, cu, 2 * n, n_corr, 1, s);
@@ -870,9 +908,17 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                 // Confidence sees the concatenated hidden and slot-scaled residual.
                 float* rank = h_corr + n;
                 check(cudaMemcpyAsync(h_corr, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "lc hidden");
+#ifdef STRATA_HY41_SM86_MOE
+                if (packed) sm86::draft::apply<3072>(glob[G_C_DOWN].p, cff_q8, rank, kRank, s);
+                else
+#endif
                 own::mmvq(kQ8_0, glob[G_C_DOWN].p, cff_q8, rank, n_corr, kRank, 1, s);
                 scale_rank_k<<<1, kRank, 0, s>>>(rank, F(G_LC_SCALE), j - 1);
                 own::quantize_act(rank, c_q8, kRank, 1, s);
+#ifdef STRATA_HY41_SM86_MOE
+                if (packed) sm86::draft::apply<128>(glob[G_LC_OUT].p, c_q8, lc_logits, vocab, s);
+                else
+#endif
                 own::mmvq(kQ8_0, glob[G_LC_OUT].p, c_q8, lc_logits, kRank, vocab, 1, s);
                 kernels::add_inplace(scores, lc_logits, vocab, s);
             } else {

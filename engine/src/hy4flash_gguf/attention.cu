@@ -12,7 +12,7 @@
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #include "own/device.hpp"
 #ifdef STRATA_HY41_SM86_MOE
-#include "own/hy41_moe.hpp"
+#include "own/hy41_hybrid.hpp"
 #endif
 #include "own/host_alloc.hpp"
 #include "peer_team.hpp"
@@ -391,7 +391,8 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
     own::quantize_act(out.q_resid, q8, q_lora, n_tok, stream);
     // Only stage the FP16 image here. The previous step already produced Q8_1.
     out.q_resid_q8 = cur_in.q8 != nullptr ? q8 : nullptr;
-    const MatIn qr = mat_staged(cur_in.mc, out.q_resid, q8, q_lora, n_tok, stream, kSiteQB);
+    MatIn qr = mat_staged(cur_in.mc, out.q_resid, q8, q_lora, n_tok, stream, kSiteQB);
+    qr.packed_draft = cur_in.packed_draft;
     mat_apply(qr, wq_b_type, wq_b, out.q, q_lora, qk_head * n_head, n_tok, stream, kSiteQB);
 
     // The rope half is channels [qk_head - n_rot, qk_head) of each head. Gathered contiguous first, which is
@@ -1898,7 +1899,8 @@ void mla_output(float* attn_kqv, const float* cur, const void* w_gate, int w_gat
                static_cast<cudaStream_t>(stream), attn_kqv, gate, (long long) attn_width * n_tok);
 
     // Apply the gate before projecting with wo.
-    const MatIn kqv = mat_stage(cur_in.mc, attn_kqv, q8, attn_width, n_tok, stream, kSiteWO);
+    MatIn kqv = mat_stage(cur_in.mc, attn_kqv, q8, attn_width, n_tok, stream, kSiteWO);
+    kqv.packed_draft = cur_in.packed_draft;
     if (!team || mat_gemm_path(cur_in.mc, n_tok, kSiteWO) ||
         !team->project(block, false, wo_type, wo, kqv.q8, out, attn_width, n_embd, n_tok, stream))
         mat_apply(kqv, wo_type, wo, out, attn_width, n_embd, n_tok, stream, kSiteWO);
@@ -2627,7 +2629,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     if (cur == nullptr || out == nullptr || scratch == nullptr || stream == nullptr || w.gate_inp == nullptr ||
         w.routed_down == nullptr || w.routed_up == nullptr || w.gate_shexp == nullptr ||
         w.up_shexp == nullptr || w.down_shexp == nullptr || w.post_norm == nullptr ||
-        (!w.team && !w.host_parts && !windowed && !fetched && !resident && !asynchronous && (w.gate_exps == nullptr || w.up_exps == nullptr || w.down_exps == nullptr)))
+        (!w.team && !w.hybrid && !w.host_parts && !windowed && !fetched && !resident && !asynchronous && (w.gate_exps == nullptr || w.up_exps == nullptr || w.down_exps == nullptr)))
         throw std::invalid_argument("latent_moe: a stream and every weight (the expert tensors unless "
                                     "fetch_experts or resident is given)");
     if (n_embd <= 0 || expert_dim <= 0 || expert_ff <= 0 || n_expert <= 0 || k <= 0 || n_tok <= 0)
@@ -2885,7 +2887,10 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
                          resident ? 1 : 0, w.resident_base, w.resident_slot_of != nullptr ? 1 : 0,
                          w.fetch_experts != nullptr ? 1 : 0, asynchronous ? 1 : 0,
                          w.gate_exps != nullptr ? 1 : 0, n_tok, k,
-                         w.host_parts ? "CPU reference"
+                         w.hybrid ? "sm86 hits + masked CPU misses"
+                         : native && w.stage_experts ? "sm86 grouped staging"
+                         : native && resident ? "sm86 resident"
+                         : w.host_parts ? "CPU reference"
                          : (resident && w.resident_base >= 0) ? "BATCHED-MMQ"
                          : resident                        ? "per-token resident"
                          : w.fetch_experts != nullptr      ? "per-token fetch"
@@ -2906,7 +2911,13 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
                   parts, n_tok, swiglu_clamp, mmq_scratch, stream);
         return true;
     };
-    if (!batched && native && !windowed && !asynchronous && !fetched) {
+    if (!batched && w.hybrid) {
+        if (!native || windowed || asynchronous || fetched || resident || n_tok > 8 ||
+            !w.hooks || w.hooks->cache != w.hybrid)
+            throw std::invalid_argument("invalid Hy4.1 hybrid execution mode");
+        w.hybrid->execute(routed_in, parts, latent, mmq_scratch);
+        batched = true;
+    } else if (!batched && native && !windowed && !asynchronous && !fetched) {
         ExpertGroup direct{w.gate_exps,gu_b,w.up_exps,up_b,w.down_exps,dn_b};
         native_parts(resident ? *w.resident : direct, resident ? w.resident_slot_of : nullptr);
         sm86::combine(parts, rw, latent, n_tok, stream);
@@ -3408,7 +3419,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
 
     if (trace != nullptr) {
         trace->routed_in = routed_in;
-        trace->parts = w.team ? nullptr : parts;
+        trace->parts = (w.team || w.hybrid) ? nullptr : parts;
         trace->latent = latent;
         trace->shexp = shexp;
         trace->ids = ids;

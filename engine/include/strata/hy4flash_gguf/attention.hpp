@@ -180,6 +180,7 @@ struct LatentMoeTile {
     float* shared;
 };
 
+namespace sm86 { class Hybrid; }
 struct LatentMoeWeights {
     const Hooks* hooks = nullptr;
     int block = 0, position = 0;
@@ -242,6 +243,7 @@ struct LatentMoeWeights {
     /// For full residency, block_base locates the layer's first pool-local slot.
     int resident_base = -1;
     const LatentMoeTile* collect = nullptr;
+    sm86::Hybrid* hybrid = nullptr;
 };
 
 void latent_moe_finish(const LatentMoeWeights& w, const float* latent, const float* shared,

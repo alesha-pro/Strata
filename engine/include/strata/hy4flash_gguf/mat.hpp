@@ -48,6 +48,7 @@ struct MatIn {
     /// Staging generations distinguish different activations that reuse the same address.
     std::uint64_t stamp = 0;
     std::int64_t n = 0;                  ///< the row length both images describe (a check, not an index)
+    bool packed_draft = false;           ///< DFly2.1 uses split Q8_0 code and scale planes
 };
 
 /// Reset the FP16 arena. Once at the top of a chunk, before any staging.

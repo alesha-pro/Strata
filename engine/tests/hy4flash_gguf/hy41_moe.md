@@ -107,3 +107,101 @@ counts each distinct active expert's packed bytes once, excluding activation tra
 It is a lower bound on useful weight traffic per second, not a DRAM counter. TFLOP/s counts
 6 x M x 16 x 1536 squared useful operations. Optional loop_us times M calls to the same M=1 path
 plus one reduction. It is not the stock engine baseline.
+
+## Single-GPU hybrid execution
+
+Add `STRATA_HY41_HYBRID=1` to the build above at runtime. Use a mapped direct
+GGUF, a partial `--expert-vram` tier, and eager execution. Leave
+`--resident-experts`, `--hy41-cpu-experts`, layer-major and async MoE off.
+The environment switches are read once per process.
+
+For M=1..8 the cache callback snapshots the pool-local slot map for this
+layer. It forwards the route to any caller-supplied observer. The GPU
+computes ranks with a nonnegative slot. A CUDA event fences only the
+input and route transfers, so the persistent 16-worker CPU pool can
+compute the complementary ranks while the GPU runs. Each CPU row returns
+one weighted binary16 vector, which is added in FP32 to the GPU sum.
+A change in residency can change rounding. The per-expert trace is
+unavailable for this mode. A fully resident tier keeps its GPU path.
+
+Larger prompts reuse two pinned banks. The default total is 32 slots.
+Set `STRATA_HY4_FLASH_PREFILL_OFFLOAD_MMQ` to an even total of at least
+two to tune it. Each bank reserves the maximum per-plane stride across
+pools. Each transfer uses the current pool's stride. The next upload
+waits for the bank's previous consumer, while the host can refill its
+pinned source after the previous DMA. Each staged pass writes only the
+matching ranks. M >= 256 selects the grouped tensor-core kernel.
+
+## DFly2.1
+
+`STRATA_HY41_DFLY_Q8=1` enables a lossless load-time layout change for
+45 two-dimensional Q8_0 matrices. Set `STRATA_HY4_FLASH_DFLY_PROPOSAL_GRAPH=1`
+for graph replay. The ten head-local three-dimensional K/V tensors keep
+their GGUF layout. The seven proposal columns share the weight loads.
+The logit correction still depends on the previous token.
+
+The tested GGUF contains 96 tensors with 905,285,632 bytes of Q8_0 weights.
+Each of five layers has the following input and output widths.
+
+| Projection | Input | Output |
+|---|---:|---:|
+| Q A, Q B | 3072, 1024 | 1024, 8192 |
+| KV A | 3072 | 576 |
+| K B, V B per head, 32 heads | 192, 512 | 512, 256 |
+| Attention gate, output | 3072, 8192 | 8192, 3072 |
+| FFN gate and up | 3072 | 9216 |
+| FFN down | 9216 | 3072 |
+
+The five global Q8_0 matrices are fusion and correction gate/up
+(6144 to 3072), correction down (3072 to 128) and correction output
+(128 to 120832).
+
+On one RTX 3090, CUDA 12.8, sm_86, 300 W, with a real Schema 2 draft,
+real Q3_K target embedding and output, and synthetic context, the K=7
+graph results were as follows. The FFN test uses synthetic activations
+and CUDA events for 50 replays. The proposal test measures 32 calls by
+wall clock including proposal readback.
+
+| Work | Original ms | Packed ms |
+|---|---:|---:|
+| Five FFNs | 2.23472 | 0.76153 |
+| Proposal, no index selection | 6.1288 | 4.4708 |
+| Proposal, 2048 selections | 6.4804 | 4.8488 |
+
+Even one cold read of the 451,215,360 FFN bytes takes 0.482 ms at
+936 GB/s. A full proposal in 0.4 ms exceeds the single-card bandwidth
+budget. These times exclude target verification.
+
+## Additional checks
+
+Enable `STRATA_BUILD_TESTS` when configuring. Use the same CUDA toolkit
+for nvcc, cudart and cuBLAS. Check the linked libraries with `ldd` on
+hosts with multiple toolkits. Run the following from the repository root
+with the build directory in `B`, extracted triplets in `SAMPLES` and a
+fresh scratch directory in `TMPDIR`.
+
+```sh
+cmake --build "$B" --target hy41_hybrid_test hy41_ring_test hy41_draft_test hy4_flash_dfly21_proposal
+for pair in 11-12 12-12 12-14 13-13 16-12 16-16 16-18 18-18 23-23 40-40; do
+    "$B/hy41_hybrid_test" "${pair%-*}" "${pair#*-}" "$SAMPLES/$pair.bin"
+done
+python3 -B engine/tests/hy4flash_gguf/hy41_ring_fixture.py "$SAMPLES" "$TMPDIR/ring.gguf"
+"$B/hy41_ring_test" "$TMPDIR/ring.gguf" 256
+"$B/hy41_ring_test" "$TMPDIR/ring.gguf" 4096
+"$B/hy41_draft_test" "$STRATA_DFLY_GGUF"
+export STRATA_DFLY_BENCH=1 STRATA_DFLY_GGUF STRATA_HY4_FLASH_GGUF
+for mode in 0 1; do
+    STRATA_HY41_DFLY_Q8=$mode "$B/hy4_flash_dfly21_proposal" > "$TMPDIR/draft-$mode.log"
+    grep '^draft ' "$TMPDIR/draft-$mode.log" > "$TMPDIR/ids-$mode.txt"
+done
+diff "$TMPDIR/ids-0.txt" "$TMPDIR/ids-1.txt"
+```
+
+The mixed test compares 128 CPU rows per plane with the scalar tier
+and dequantized dot products, then checks all widths and 0, 7 and 16 hits
+against serial GPU and CPU execution. The sparse ring fixture populates
+16 of 512 experts per layer with rotated samples. Three visits alternate
+IQ2/IQ3 and Q4_K/Q6_K. Six batches per visit exercise reuse and a short
+tail. Every routed output must equal the resident result. The proposal
+test checks eager versus graph IDs, confidence and KV tails for K=1..7.
+The final diff compares all 42 ID and hexadecimal confidence traces.

@@ -20,7 +20,7 @@ __host__
 #endif
 HY4_ROW constexpr int bytes(int t) {
     return t == 11 ? 110 : t == 16 ? 66 : t == 17 ? 74 : t == 18 ? 98 :
-           t == 21 ? 110 : t == 22 ? 82 : 0;
+           t == 21 ? 110 : t == 22 ? 82 : t == 13 ? 176 : t == 23 ? 136 : t == 40 ? 144 : 0;
 }
 
 HY4_ROW uint16_t u16(const uint8_t* p) { return p[0] | (uint16_t(p[1]) << 8); }
@@ -38,12 +38,32 @@ template<int T> HY4_ROW int scale(const uint8_t* p, int g, int half) {
         return ((p[96 + (i & 7)] >> (4 * (i >> 3))) & 15) +
                16 * ((p[104 + (i & 3)] >> (2 * (i >> 2))) & 3) - 32;
     }
+    if constexpr (T == 13) {
+        const uint8_t* s = p + 4;
+        return g < 4 ? s[g] & 63 : (s[g+4] & 15) | ((s[g-4] >> 6) << 4);
+    }
+    if constexpr (T == 23)
+        return (((p[4+g/2] >> (4*(g&1))) & 15) | (((u16(p+2) >> (2*g)) & 3) << 4)) - 32;
     int q=0;
     if constexpr (T == 16) q = p[9 + 8*g] >> 4;
     if constexpr (T == 18) q = p[69 + 4*g] >> 4;
     if constexpr (T == 21) q = (p[106 + g/2] >> (4*(g & 1))) & 15;
     if constexpr (T == 17 || T == 22) q = (p[(T == 17 ? 66 : 74) + g] >> (4*half)) & 15;
     return 2*q + 1;
+}
+
+HY4_ROW int q5_min(const uint8_t* p, int g) {
+    const uint8_t* s = p + 4;
+    return g < 4 ? s[g+4] & 63 : (s[g+4] >> 4) | ((s[g] >> 6) << 4);
+}
+
+// Four 64-element NVFP4 blocks per 256 weights. The codebook stores
+// doubled E2M1 values, so the unsigned E4M3 multiplier includes 1/2.
+HY4_ROW float nv_scale(const uint8_t* p, int g, int part) {
+    int v = p[36*(g/2) + 2*(g&1) + part] & 127;
+    int e = v >> 3;
+    if (v == 127) return 0.f;
+    return float(e ? (8 + (v&7)) << (e-1) : (v&7)) * (1.f / 1024);
 }
 
 struct Grid8 { uint64_t mag; uint8_t neg; };
@@ -76,6 +96,20 @@ template<int T> HY4_ROW uint32_t word(const uint8_t* p, int g, int i) {
         for (int j = 0; j < 4; ++j) {
             const int l = 4*i+j;
             const int q = ((p[32 + 32*(g/4) + l] >> (2*(g&3))) & 3) - ((p[l] >> g) & 1 ? 0 : 4);
+            out |= uint32_t(uint8_t(q)) << (8*j);
+        }
+    } else if constexpr (T == 13 || T == 23 || T == 40) {
+        for (int j = 0; j < 4; ++j) {
+            const int l = 4*i + j;
+            int q;
+            if constexpr (T == 13)
+                q = ((p[48+32*(g/2)+l] >> (4*(g&1))) & 15) | (((p[16+l] >> g) & 1) << 4);
+            if constexpr (T == 23)
+                q = kvalues_iq4nl[(p[8+16*g+(l&15)] >> (4*(l/16))) & 15];
+            if constexpr (T == 40) {
+                const auto byte = p[36*(g/2)+4+16*(g&1)+8*(l/16)+(l&7)];
+                q = kvalues_fp4[(byte >> (4*((l/8)&1))) & 15];
+            }
             out |= uint32_t(uint8_t(q)) << (8*j);
         }
     } else {
