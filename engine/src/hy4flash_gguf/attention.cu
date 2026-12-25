@@ -2757,9 +2757,9 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
 
     // Keep GEMM on its bound stream when processing prompt chunks.
     ShexpStream* fork = nullptr;
-    if (!w.collect && !asynchronous && shexp_stream_on() && cur_in.q8 != nullptr && !mat_gemm_path(cur_in.mc, n_tok))
+    if (!asynchronous && shexp_stream_on() && cur_in.q8 != nullptr && !mat_gemm_path(cur_in.mc, n_tok))
         fork = shexp_stream();
-    if (fork != nullptr) {
+    if (fork != nullptr && !w.collect) {
         if (cudaEventRecord(fork->fork, static_cast<cudaStream_t>(stream)) != cudaSuccess ||
             cudaStreamWaitEvent(fork->stream, fork->fork, 0) != cudaSuccess)
             throw std::runtime_error("latent_moe: the shared expert's stream could not join the pass");

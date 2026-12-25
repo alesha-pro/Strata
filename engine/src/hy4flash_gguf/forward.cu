@@ -3906,16 +3906,16 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         wk.slices.prefill_all(gg, prefixes);
     }
 
-    static const bool pin_expert_mmap = [] {
+    static const bool pin_requested = [] {
         const char* p = std::getenv("STRATA_HY4_FLASH_PIN_EXPERT_MMAP");
         return p && std::atoi(p) != 0;
     }();
+    const bool pin_expert_mmap = pin_requested || collecting_experts();
     static const bool prefill_direct_dma = [] {
         const char* v=std::getenv("STRATA_HY4_FLASH_PREFILL_DIRECT_DMA");
-        return v && std::atoi(v)!=0;
+        return expert_major_on() || (v && std::atoi(v)!=0);
     }();
-    if (!opt.resident_experts && (pin_expert_mmap || collecting_experts()) &&
-        (async_option || (nt>1 && prefill_direct_dma) || collecting_experts()) &&
+    if (!opt.resident_experts && pin_expert_mmap && (async_option || (nt>1 && prefill_direct_dma)) &&
         !wk.slices.pools_full && !gg.expert_pin_attempted()) {
         std::vector<std::pair<uint64_t, std::size_t>> tensors;
         const char* roles[] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
