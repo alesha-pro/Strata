@@ -5,7 +5,7 @@ The diagnostic relinks a separate executable. It needs Python and tokenizers.
 From tools/hy4_flash, run these commands inside the appropriate resource allocation.
 
 ```sh
-python build_dfly_trace.py "$build" "$scratch"
+python build_dfly_trace.py "$build" "$scratch" --device-top3
 python capture_dfly.py dev "$tokenizer" "$scratch/dev.jsonl" 256 \
   "$scratch/trace-strata" --model "$target" --hy41-direct --serve --context 16384 \
   --expert-vram 12.5 --draft dfly --draft-model "$draft" --draft-max 7
@@ -20,6 +20,11 @@ the test split and a fresh output path. Use the same target, layout and
 software for paired conclusions. Ignore EOS is set for fixed-length continuations.
 Math uses the native opening reasoning tag. Inspect the decoded answers for
 end markers, repetition and language drift.
+
+The optional device reduction uses eight tiles per column and checks the
+winner against the drafter before saving. It reuses the finished screen's
+key buffer. Omit --device-top3 to transfer the whole head for a CPU sort.
+Compare the two binary traces on identical inputs to check this optimization.
 
 The server verifies one anchor per invocation (DFLY_KV_SEQ=0). The trace
 runs the same proposer twice on that committed prefix. The second call

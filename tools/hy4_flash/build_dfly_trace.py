@@ -9,6 +9,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("build", type=Path)
 parser.add_argument("out", type=Path)
 parser.add_argument("--contexts", action="store_true", help="use CPU contexts and the proposal fixture")
+parser.add_argument("--device-top3", action="store_true", help="reduce the logits before copying to host")
 args = parser.parse_args()
 build, out = args.build.resolve(), args.out.resolve()
 out.mkdir(parents=True, exist_ok=True)
@@ -23,6 +24,8 @@ source = src.read_text()
 if source.count(call) != 1:
     raise ValueError("unexpected proposal implementation")
 hook = Path(__file__).with_name("dfly_head_trace.inc").resolve()
+if args.device_top3:
+    source = f'#define DFLY_TRACE_TOP3 1\n#include "{hook.with_name("dfly_trace_top3.cuh")}"\n' + source
 (out / "trace.cu").write_text(source.replace(call, f'#include "{hook}"'))
 obj = str(out / "trace.o")
 subprocess.run(compile_cmd[:compile_cmd.index("-MD")] +
