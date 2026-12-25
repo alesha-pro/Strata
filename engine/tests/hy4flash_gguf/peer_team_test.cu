@@ -58,6 +58,9 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
     auto* dl = gpu(lat.size(), lat.data());
     auto* dp = gpu(pe.size(), pe.data());
     auto* ds = gpu(sink.size(), sink.data());
+    std::vector<int32_t> positions(stride);
+    std::iota(positions.begin(),positions.end(),0);
+    auto* kp = gpu(stride, positions.data());
     for (int m : {128,8}) {
         int ne = heads*m;
         std::vector<float> q(ne*256), rope(ne*64), ref(ne*256), got(ne*256);
@@ -79,12 +82,12 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
         const auto* pq = m == 8 ? &meta : nullptr;
         const int ring = window ? stride-1 : 0;
         mla_absorb(dq,k,8,256,192,512,heads,m,qa,sc,stream,pq);
-        mla_attention(qa,dr,dl,dp,kKvQ8,ds,v,8,512,64,256,heads,m,stride,at,nullptr,
+        mla_attention(qa,dr,dl,dp,kKvQ8,ds,v,8,512,64,256,heads,m,stride,at,kp,
                       window,1.f/16,out,sc,stream,stride,nullptr,nullptr,0,0,pq,ring,true,false);
         check(cudaMemcpyAsync(ref.data(),out,ref.size()*4,cudaMemcpyDeviceToHost,stream), "heads reference");
         check(cudaMemsetAsync(out,0xff,got.size()*4,stream), "heads poison");
         team.attend({heads,heads,m,stride,stride,window,ring,dq,dr,ds,k,v,dl,dp,8,8,
-                     at,nullptr,nullptr,nullptr,0,0,true,false,pq,out},stream);
+                     at,kp,nullptr,nullptr,0,0,true,false,pq,out},stream);
         check(cudaMemcpyAsync(got.data(),out,got.size()*4,cudaMemcpyDeviceToHost,stream), "heads result");
         check(cudaStreamSynchronize(stream), "heads join");
         float delta = 0;
@@ -96,7 +99,7 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
         if (delta != 0) throw std::runtime_error("peer head mismatch with fixed split count");
         for (void* p : std::vector<void*>{dq,dr,qa,out,sc,at,ends,map}) check(cudaFree(p), "free");
     }
-    for (void* p : std::vector<void*>{k,v,dl,dp,ds}) check(cudaFree(p), "free");
+    for (void* p : std::vector<void*>{k,v,dl,dp,ds,kp}) check(cudaFree(p), "free");
 }
 
 int main() try {
