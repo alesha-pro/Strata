@@ -66270,9 +66270,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Override the percentage tolerance for near ties when selecting a balanced split.",
    "retire_after": "",
    "retired_in": ""
   },
