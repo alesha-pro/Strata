@@ -42,6 +42,7 @@
 #else
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include "sm86_flash_mla.cuh"
 #endif
 
 namespace strata::hy4_flash {
@@ -533,6 +534,10 @@ void mla_absorb(const float* q, const void* wk_b, int wk_b_type, int qk_head, in
                static_cast<cudaStream_t>(stream), q, gathered, qk_head, 0, nope, n_head, n_tok);
     if (teacher_fp32)
         return teacher_product(wk_b_type, wk_b, gathered, out, nope, kv_lora, n_tok, n_head, stream);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    if (!per_query && flash86::product(wk_b, wk_b_type, gathered, out, nope, kv_lora,
+                                       n_head, n_tok, static_cast<cudaStream_t>(stream))) return;
+#endif
     quantize_cols(gathered, q8, nope, n_head * n_tok, stream);
 
     const std::size_t head_stride = wk_b_type == 30 ? (std::size_t) nope * kv_lora * 2 :
@@ -1404,6 +1409,7 @@ void mma_launch(int prec, int max_kv, const float* q_absorbed, const float* q_pe
     a.bit_exact_per_query = per_query;
     a.precision = prec <= 1 ? sk::MlaPrecision::kTcFast : sk::MlaPrecision::kTcSplit;
     a.use_pdl = true;
+    if (flash86::launch(a, static_cast<cudaStream_t>(stream))) return;
     const cudaError_t e = sk::mla_latent_attn_partials(a, static_cast<cudaStream_t>(stream));
     if (e != cudaSuccess)
         throw std::runtime_error(std::string("mla_attention: mla_latent_attn_partials failed: ") + cudaGetErrorString(e));
@@ -1797,6 +1803,14 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     }
 
     // Apply the head-specific value projection to the compressed latent.
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    if (!teacher_fp32 && !pq && flash86::product(wv_b, wv_b_type, latent, head_out, kv_lora, v_head,
+                                                 n_head, n_tok, static_cast<cudaStream_t>(stream))) {
+        launch_pdl(scatter_heads_k, grid_for((long long) v_head * n_tok * n_head), kBlock, 0,
+                   static_cast<cudaStream_t>(stream), head_out, out, v_head, n_head, n_tok);
+        return;
+    }
+#endif
     quantize_cols(latent, q8, kv_lora, n_head * n_tok, stream);
     const std::size_t head_stride = wv_b_type == 30 ? (std::size_t) kv_lora * v_head * 2 :
         own::mmvq_weight_bytes(wv_b_type, kv_lora, v_head);
