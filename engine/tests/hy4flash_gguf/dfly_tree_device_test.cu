@@ -142,7 +142,7 @@ void attention_test(cudaStream_t stream, bool sliding) {
     const int mask = sliding ? 15 : 0;
     struct Buffers {
         DflyTree t;
-        float qa[heads * tokens * R], qr[heads * tokens * P];
+        alignas(16) float qa[heads * tokens * R], qr[heads * tokens * P];
         __half lat[cap][R], pe[cap][P], linear[cap][R];
         int sel[tokens][cap], pos[cap];
         float out[tokens][heads * R], ref[heads * R];
