@@ -82,6 +82,12 @@ arena bytes, tile and bank size. All-row hidden export or
 a short tail requiring different arithmetic uses the prior implementation.
 Unsupported kernels fail explicitly. This path is not expert parallelism.
 
+When the expert tier lends space, `HY4_FLASH_PREFILL_REUSE` reports the
+attention scratch bytes placed in the routed output buffer. The first
+`kv_reserved` bytes remain available for the tiered KV image. The expert
+kernels overwrite both regions only after the last tile finishes attention.
+Changing the superblock size rebuilds these temporary addresses.
+
 `STRATA_HY4_FLASH_PREFILL_PROFILE=1` records CUDA events for weight H2D
 only, the grouped expert kernels after each bank wait, and attention
 including the indexer. `h2d_GBs` uses decimal bytes per second, not the

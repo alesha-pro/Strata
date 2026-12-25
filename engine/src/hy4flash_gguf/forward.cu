@@ -3217,6 +3217,45 @@ int attention_stride(int kv_stride, const KvCache* cache) {
     return cache ? std::max(kv_stride, cache->dsa_gather_max_rows) : kv_stride;
 }
 
+// All attention tiles finish before run_sorted writes the routed FP32
+// results. Keep the layer's tiered KV image at the start of that storage
+// and put short-lived, disjoint attention workspaces in its unused tail.
+// The next layer waits for the rank reduction on the same compute stream.
+struct AttentionLoan {
+    using Plan = std::array<std::size_t, Scratch::kCount>;
+    Plan sizes{};
+    std::size_t start = 0, bytes = 0;
+
+    AttentionLoan() = default;
+    AttentionLoan(const ExpertMajor& block, const Geometry& g, const KvCache& c, Plan& plan) {
+        const auto capacity = sizeof(float) * block.tokens * block.k * block.dim;
+        if (c.dsa_recent_slots) {
+            const auto format = kv_format(c);
+            const auto row = kv_cache_lat_row_bytes(g.kv_lora_rank, format) +
+                             kv_cache_pe_row_bytes(g.rope_dim, format);
+            start = (row * c.max_tokens + 255) & ~std::size_t(255);
+        }
+        for (auto slot : {Scratch::kAttnSc, Scratch::kIndexerSc, Scratch::kAbsorbed,
+                          Scratch::kProjSc, Scratch::kAbsorbSc, Scratch::kKqv, Scratch::kOutSc}) {
+            const auto n = (plan[slot] + 255) & ~std::size_t(255);
+            if (start + bytes + n <= capacity) {
+                sizes[slot] = plan[slot];
+                plan[slot] = 0;
+                bytes += n;
+            }
+        }
+    }
+
+    void bind(Scratch& scratch, float* parts) const {
+        auto* p = reinterpret_cast<char*>(parts) + start;
+        for (int i = 0; i < Scratch::kCount; ++i) if (sizes[i]) {
+            scratch.buf[i] = Buf::borrowed(p);
+            scratch.cap[i] = sizes[i];
+            p += (sizes[i] + 255) & ~std::size_t(255);
+        }
+    }
+};
+
 std::array<std::size_t,Scratch::kCount> prefill_workspace_plan(Gguf& gg, const Geometry& g,
         int nt, int kv_stride, int base_pos, int head_rows, int mmq_slots, bool full_rows, int logit_rows,
         const KvCache* cache, bool plan_grouped = false) {
@@ -3655,16 +3694,18 @@ int prefill_prompt_chunk(const Geometry& g, ForwardOptions& opt, std::size_t tok
         if (size < tile) continue;
         probe.tokens = (int)std::min(tokens, (std::size_t)size);
         const auto workspace = scratch + probe.layout();
+        auto borrowed_plan = plan;
+        const AttentionLoan reuse(probe, g, *opt.cache, borrowed_plan);
         for (int width : {64, 32}) {
             if (banks && width != expert_major_width()) continue;
             const auto need = workspace + 2*(width*(widest[0]+widest[1]+widest[2])+pgemm::kSlotGuard+255);
-            const bool lend = (!borrow || std::atoi(borrow)) && need <= loan;
+            const bool lend = (!borrow || std::atoi(borrow)) && need - reuse.bytes <= loan;
             if (!lend && ((borrow && std::atoi(borrow)) || need > spare)) continue;
             opt.prompt_bank_width = width;
             opt.prompt_loan = lend;
             std::fprintf(stderr, "HY4_FLASH_PREFILL_AUTO tokens=%zu tile=%d superchunk=%d mmq=%d "
                          "free=%zu live_tier=%zu lendable=%zu need=%zu borrow=%d\n",
-                         tokens, tile, size, width*2, free, live, loan, need, (int)lend);
+                         tokens, tile, size, width*2, free, live, loan, lend ? need - reuse.bytes : need, (int)lend);
             return size;
         }
         if (cap) break;
@@ -3688,7 +3729,7 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
 
         if(wk.borrow_phase!=phase || (phase && (nt>wk.borrow_tokens ||
            wk.borrowed_super != collecting_experts() ||
-           (collecting_experts() && g_layer_major->super_bytes > wk.borrowed_layer_bytes)))) {
+           (collecting_experts() && g_layer_major->super_bytes != wk.borrowed_layer_bytes)))) {
             const auto began=std::chrono::steady_clock::now();
             if(!wk.slices.drain_window()){err="prefill borrow: verify window drain failed";return false;}
             wk.slices.stop_window();
@@ -3734,12 +3775,14 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
                 smallest=std::min(smallest,bs.per[0]+bs.per[1]+bs.per[2]);
             }
             std::array<std::size_t,Scratch::kCount> plan{};std::size_t need=0,scratch_need=0,layer_need=0;
+            AttentionLoan reuse;
             if(phase){
                 // MTP prefill needs a hidden row per prompt token, including on a later layer.
                 const int head_rows=opt.hidden_all_rows?std::max(nt,kGemmT):kGemmT;
                 plan=prefill_workspace_plan(gg,g,nt,opt.cache->max_tokens,base_pos,head_rows,
                     (int)(opt.expert_vram_bytes/smallest),true,kGemmT,opt.cache);
                 plan[Scratch::kPos]=std::max(plan[Scratch::kPos],(std::size_t)opt.cache->max_tokens*4);
+                if (collecting_experts()) reuse = AttentionLoan(g_layer_major->super, g, *opt.cache, plan);
                 for(auto n:plan)scratch_need+=(n+255)&~std::size_t(255);
                 if (collecting_experts()) layer_need = g_layer_major->super_bytes;
                 else for(const auto& b:sizes)layer_need=std::max(layer_need,(b.per[0]+b.per[1]+b.per[2])*experts);
@@ -3960,6 +4003,13 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
                 wk.borrowed_layer=static_cast<char*>(es.tier.p)+prefix+scratch_need;
                 wk.borrowed_layer_bytes=layer_need;
                 if (collecting_experts()) {
+                    if (reuse.bytes) {
+                        auto& block = g_layer_major->super;
+                        block.layout(wk.borrowed_layer);
+                        reuse.bind(sc_pool, block.parts);
+                        std::fprintf(stderr, "HY4_FLASH_PREFILL_REUSE attention_bytes=%zu kv_reserved=%zu\n",
+                                     reuse.bytes, reuse.start);
+                    }
                     es.prefill_banks = static_cast<char*>(wk.borrowed_layer) + layer_need;
                     es.prefill_bank_bytes = (need - scratch_need - layer_need) / 2;
                 }
