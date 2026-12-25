@@ -131,6 +131,10 @@ to zero to return to ordinary EP.
   sums directly into disjoint primary rows. One rank-ordered kernel
   consumes those rows after the graph join. Independent rank graphs
   keep the tagged stores because they have no cross-device join.
+  STRATA_HY4_FLASH_PREFILL_PROFILE=1 also reports HY4_FLASH_EP_REPLAY.
+  Its device_ms is a CUDA event interval around one whole verifier graph
+  replay, including the peer join. DFLY_WIDTH counts host elapsed time
+  for the entire verification call.
 - STRATA_HY4_FLASH_EP_DMA=1 with EP_ROOT moves prefill packets and return
   vectors to a separate nonblocking stream per remote rank. The primary's
   expert kernel can run during transfers. The local product waits for the

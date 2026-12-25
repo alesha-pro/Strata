@@ -8237,7 +8237,13 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     }
     // Time only replay. The existing pass drain completes both events.
     // Host setup, prompt work, capture and logits download are excluded.
-    const bool time_graph = token_replay && graph_census >= 2;
+    // The primary replay includes the rank join. Reuse one event pair
+    // even when both graph and peer timing are requested.
+    const char* ep_profile = wk.team && verify_replay ?
+        std::getenv("STRATA_HY4_FLASH_PREFILL_PROFILE") : nullptr;
+    const bool time_replay = ep_profile && std::atoi(ep_profile);
+    const bool time_graph = token_replay && (graph_census >= 2 || time_replay);
+    float replay_ms = 0.f;
     if (token_capturing || token_replay) {
         if (profile::active) profile::launch(whole_entry ? whole_entry->exec : pass_graph, token_capturing);
         if (time_graph &&
@@ -8287,12 +8293,12 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         return false;
     }
     if (time_graph) {
-        float elapsed = 0.f;
-        if (cudaEventElapsedTime(&elapsed, wk.replay_start, wk.replay_end) != cudaSuccess) {
+        if (cudaEventElapsedTime(&replay_ms, wk.replay_start, wk.replay_end) != cudaSuccess) {
             err = "forward_prefill: graph timing unavailable";
             return false;
         }
-        std::fprintf(stderr, "HY41_REPLAY nt=%d position=%d gpu_ms=%.6f\n", nt, base_pos, elapsed);
+        if (graph_census >= 2)
+            std::fprintf(stderr, "HY41_REPLAY nt=%d position=%d gpu_ms=%.6f\n", nt, base_pos, replay_ms);
     }
 #ifdef STRATA_HY41_SM86_MOE
     if (wk.hybrid && !wk.hybrid->finish(err)) { logits_out.clear(); return false; }
@@ -8382,6 +8388,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     if (wk.team && (!collecting_experts() || (g_layer_major->layer+1==n_blocks &&
         g_layer_major->state_offset+size_t(nt)*n_embd*hc==g_layer_major->state_bytes/sizeof(float)))) {
         const auto s = wk.team->finish(verify_replay ? nt : 0);
+        if (time_replay)
+            std::fprintf(stderr, "HY4_FLASH_EP_REPLAY pos=%d rows=%d device_ms=%.4f\n",
+                         base_pos, nt, replay_ms);
         if (peer_timing) {
             auto& p = *peer_timing;
             std::fprintf(stderr, "HY4_FLASH_EP_TIMING pos=%d rows=%d attn_ms=%.3f project_ms=%.3f "
