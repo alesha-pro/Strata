@@ -10,6 +10,9 @@
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #include "own/device.hpp"
+#ifdef STRATA_HY41_SM86_MOE
+#include "own/hy41_moe.hpp"
+#endif
 #include "own/host_alloc.hpp"
 #include "strata/kernels/mla_latent_attn.hpp"
 #include "strata/kernels/pdl.hpp"
@@ -2536,6 +2539,13 @@ std::size_t latent_moe_scratch_bytes(int n_embd, int expert_dim, int expert_ff, 
     b += 2 * (std::size_t) k * expert_ff * f;                    // all k experts' gate / up, in one block
     // Reserve grouped prompt scratch only above the batching threshold.
     b += latent_moe_mmq_scratch_bytes(expert_dim, expert_ff, std::max(n_expert, mmq_slots), k, n_tok, mmq_rows);
+#ifdef STRATA_HY41_SM86_MOE
+    // The custom path and MMQ never run concurrently.
+    if (expert_dim == sm86::D && expert_ff == sm86::D && k == sm86::K && n_expert == sm86::E) {
+        const auto old = latent_moe_mmq_scratch_bytes(expert_dim, expert_ff, std::max(n_expert, mmq_slots), k, n_tok, mmq_rows);
+        b += std::max(old, sm86::scratch(n_tok)) - old;
+    }
+#endif
     // Append window scratch only when this execution path is enabled.
     if (resident_stripe_groups() > 0 && n_tok > 1) {
         const std::size_t wn = (std::size_t) k * (std::size_t) n_tok;
@@ -2633,9 +2643,17 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     void* q8_ff = take((std::size_t) k * own::act_size(expert_ff, 1));
     // Route tables are indexed by physical pool slots for the resident pass, not by model expert ID.
     // The caller reserves this extent separately from the model's n_expert dimension.
-    const std::size_t mmq_scratch_bytes =
+    std::size_t mmq_scratch_bytes =
         latent_moe_mmq_scratch_bytes(expert_dim, expert_ff,
                                     std::max(n_expert, w.stage_scratch_slots), k, n_tok, w.stage_scratch_rows);
+#ifdef STRATA_HY41_SM86_MOE
+    const bool native = expert_dim == sm86::D && expert_ff == sm86::D && k == sm86::K && n_expert == sm86::E &&
+        w.gate_exps_type == w.up_exps_type && sm86::bytes(w.gate_exps_type) && sm86::bytes(w.down_exps_type) &&
+        !w.draft_cpu;
+    if (native) mmq_scratch_bytes = std::max(mmq_scratch_bytes, sm86::scratch(n_tok));
+#else
+    constexpr bool native = false;
+#endif
     void* mmq_scratch = mmq_scratch_bytes != 0 ? take(mmq_scratch_bytes) : nullptr;
     // Append resident-window buffers in the order used by the scratch size calculation.
     const int w_entries = k * n_tok;
@@ -2674,9 +2692,16 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
             w_inv = (int32_t*) take(g * sizeof(int32_t));
         }
     }
-    const std::size_t gu_b = w.host_parts ? 0 : own::mmvq_weight_bytes(w.gate_exps_type, expert_dim, expert_ff);
-    const std::size_t up_b = w.host_parts ? 0 : own::mmvq_weight_bytes(w.up_exps_type, expert_dim, expert_ff);
-    const std::size_t dn_b = w.host_parts ? 0 : own::mmvq_weight_bytes(w.down_exps_type, expert_ff, expert_dim);
+    const auto expert_bytes = [&](int type, int cols, int rows) -> std::size_t {
+        if (w.host_parts) return 0;
+#ifdef STRATA_HY41_SM86_MOE
+        if (native) return sm86::bytes(type);
+#endif
+        return own::mmvq_weight_bytes(type, cols, rows);
+    };
+    const std::size_t gu_b = expert_bytes(w.gate_exps_type, expert_dim, expert_ff);
+    const std::size_t up_b = expert_bytes(w.up_exps_type, expert_dim, expert_ff);
+    const std::size_t dn_b = expert_bytes(w.down_exps_type, expert_ff, expert_dim);
 
     // ---- the router scores the FULL-WIDTH cur. gate_inp is F32 here, so this is a plain GEMV, not a matvec
     // through the quantised path.
@@ -2814,8 +2839,22 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         own::moe_combine_multi(parts, rw, nullptr, latent, expert_dim, k, n_tok, stream);
         batched = true;
     }
+#ifdef STRATA_HY41_SM86_MOE
+    auto native_parts = [&](ExpertGroup planes, const int* map) {
+        planes.index = nullptr;
+        sm86::run(planes, w.gate_exps_type, w.down_exps_type, routed_in, ids, map,
+                  parts, n_tok, swiglu_clamp, mmq_scratch, stream);
+        return true;
+    };
+    if (!batched && native && !windowed && !asynchronous && !fetched) {
+        ExpertGroup direct{w.gate_exps,gu_b,w.up_exps,up_b,w.down_exps,dn_b};
+        native_parts(resident ? *w.resident : direct, resident ? w.resident_slot_of : nullptr);
+        sm86::combine(parts, rw, latent, n_tok, stream);
+        batched = true;
+    }
+#endif
     if(windowed) {
-        window_experts(routed_in,parts,w,expert_dim,expert_ff,n_tok,swiglu_clamp,stream);
+        window_experts(routed_in,parts,w,expert_dim,expert_ff,n_tok,swiglu_clamp,stream,ids,native ? mmq_scratch : nullptr);
         own::moe_combine_multi(parts,rw,nullptr,latent,expert_dim,k,n_tok,stream);
         batched=true;
     }
@@ -2832,7 +2871,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         own::moe_combine_multi(parts,rw,nullptr,latent,expert_dim,k,n_tok,stream);
         batched=true;
     }
-    if (resident && n_tok > 1 && w.resident_base >= 0) {
+    if (!native && resident && n_tok > 1 && w.resident_base >= 0) {
         const std::size_t need =
             latent_moe_mmq_scratch_bytes(expert_dim, expert_ff, n_expert, k, n_tok);
         if (need != 0 && mmq_scratch != nullptr && mmq_scratch_bytes >= need)
@@ -2914,12 +2953,12 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     // with inv == -1. Accumulate each batch into latent to recover the full sum.
     bool staged_batched = false;
     if (fetched && w.stage_experts != nullptr && w.stage_batch_max > 0 && n_tok > 1 &&
-        moe_mmq_usable(w.gate_exps_type, w.up_exps_type, w.down_exps_type, expert_dim, expert_ff, n_tok)) {
+        (native || moe_mmq_usable(w.gate_exps_type, w.up_exps_type, w.down_exps_type, expert_dim, expert_ff, n_tok))) {
         // The ring's slot count is the launch's expert count, so the scratch is sized for THAT, not for
         // `n_expert` - a 64-slot ring needs far less than 512 experts' worth of bounds and cursors.
         const std::size_t need =
             latent_moe_mmq_scratch_bytes(expert_dim, expert_ff, w.stage_n_slot, k, n_tok, w.stage_scratch_rows);
-        const bool room = need != 0 && mmq_scratch != nullptr && mmq_scratch_bytes >= need;
+        const bool room = native || (need != 0 && mmq_scratch != nullptr && mmq_scratch_bytes >= need);
         // The distinct routed experts of this chunk, in ascending order so the partition is deterministic
         // and a batch's contents do not depend on routing order.
         std::vector<int32_t> distinct;
@@ -2964,15 +3003,16 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
             if (!resident_ids.empty()) {
                 const std::size_t rneed = latent_moe_mmq_scratch_bytes(expert_dim, expert_ff,
                     w.stage_resident_slots, k, n_tok, w.stage_scratch_rows);
-                if (rneed == 0 || mmq_scratch_bytes < rneed) {
+                if (!native && (rneed == 0 || mmq_scratch_bytes < rneed)) {
                     miss_ids.insert(miss_ids.end(), resident_ids.begin(), resident_ids.end());
                     std::sort(miss_ids.begin(), miss_ids.end()); resident_ids.clear();
                 }
             }
-            static const bool plan_on = [] {
+            static const bool plan_requested = [] {
                 const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_ROW_PLAN");
                 return v != nullptr && std::atoi(v) != 0;
             }();
+            const bool plan_on = plan_requested && !native;
             std::vector<MoeBatchPlan> row_plans;
             std::size_t plan_at = 0;
             if (plan_on) {
@@ -2992,7 +3032,11 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
             if (!resident_ids.empty()) {
                 const std::size_t rneed = latent_moe_mmq_scratch_bytes(expert_dim, expert_ff,
                                                                        w.stage_resident_slots, k, n_tok, w.stage_scratch_rows);
-                if (rneed != 0 && mmq_scratch != nullptr && mmq_scratch_bytes >= rneed) {
+                if (native || (rneed != 0 && mmq_scratch != nullptr && mmq_scratch_bytes >= rneed)) {
+#ifdef STRATA_HY41_SM86_MOE
+                    if (native) ok = native_parts(*w.stage_resident, w.stage_slot_of);
+                    else
+#endif
                     ok = latent_moe_experts_mmq(routed_in, *w.stage_resident, 0, w.gate_exps_type,
                                                 w.up_exps_type, w.down_exps_type, expert_dim, expert_ff,
                                                 n_expert, k, n_tok, ids, rw, swiglu_clamp, latent,
@@ -3020,6 +3064,10 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
                     ok = false;
                     break;
                 }
+#ifdef STRATA_HY41_SM86_MOE
+                if (native) ok = native_parts(rg, slot_dev);
+                else
+#endif
                 ok = latent_moe_experts_mmq(routed_in, rg, 0, w.gate_exps_type, w.up_exps_type,
                                             w.down_exps_type, expert_dim, expert_ff, n_expert, k, n_tok,
                                             ids, rw, swiglu_clamp, latent, mmq_scratch, mmq_scratch_bytes,
@@ -3142,8 +3190,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     for (int t = 0; t < ((window || wide_ok) ? 0 : n_tok); ++t) {
         // Token t's column is already contiguous in routed_in.
         (void) one_in;
-        own::quantize_act(routed_in + (std::size_t) t * expert_dim, q8_in, expert_dim, 1,
-                                      stream);
+        if (!native) own::quantize_act(routed_in + (std::size_t) t * expert_dim, q8_in, expert_dim, 1, stream);
 
         // Resolve the selected experts to their resident or staged slots.
         ExpertGroup grp;
@@ -3196,6 +3243,14 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
             }
             grp.index=phase==0?w.async_group->hit_index:w.async_group->miss_index;
         }
+#ifdef STRATA_HY41_SM86_MOE
+        if (native) {
+            sm86::run(grp, w.gate_exps_type, w.down_exps_type, routed_in + t*expert_dim, nullptr,
+                      nullptr, parts + t*k*expert_dim, 1, swiglu_clamp, mmq_scratch, stream);
+            if (early_shared && phase == 0) shared_expert(stream, q8_sh);
+            continue;
+        }
+#endif
         // w13: gate and up in one launch when they are the same type. Same activation, same shape, same
         // expert index - only the bank and the output differ.
         static const bool compact_pair_gu=[] {
@@ -3299,8 +3354,9 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         trace->ids = ids;
         trace->weights = rw;
         trace->logits = logits;
-        trace->first_gate = trace_gate;
-        trace->first_up = trace_up;
+        // on_routing consumes ids. Fused kernels never materialize either projection.
+        trace->first_gate = native ? nullptr : trace_gate;
+        trace->first_up = native ? nullptr : trace_up;
     }
 
     // ---- JOIN, before `shexp` is read.

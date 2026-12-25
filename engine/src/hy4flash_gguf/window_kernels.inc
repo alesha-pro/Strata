@@ -111,7 +111,8 @@ struct WindowConditional {
 struct WindowConditional {cudaStream_t begin(cudaStream_t s,const int*,int){return s;}void finish(){}};
 #endif
 void window_experts(const float* input,float* parts,const LatentMoeWeights& w,
-                    int dim,int ff,int nt,float clamp,void* stream) {
+                    int dim,int ff,int nt,float clamp,void* stream,const int* ids,void* native_scratch) {
+    (void)ids;
     auto& d=*w.window;const int n=nt*kWindowTopK;
     const int batches=(n+kWindowStage-1)/kWindowStage;
     auto s=static_cast<cudaStream_t>(stream);
@@ -123,8 +124,10 @@ void window_experts(const float* input,float* parts,const LatentMoeWeights& w,
     const auto xb=own::act_size(dim,1),hb=own::act_size(ff,1);
     void* xq=take(n*xb);void* hq=take(n*hb);
     if(d.cpu_input)window_cpu_input_k<<<1,256,0,s>>>(d.mailbox,input,d.cpu_input,nt*dim);
-    window_repeat_k<<<grid_for((long long)n*dim),kBlock,0,s>>>(input,x,dim,n);
-    own::quantize_act(x,xq,dim,n,stream);
+    if (!native_scratch) {
+        window_repeat_k<<<grid_for((long long)n*dim),kBlock,0,s>>>(input,x,dim,n);
+        own::quantize_act(x,xq,dim,n,stream);
+    }
     window_plan_k<<<1,128,0,s>>>(d.mailbox,d.index,(batches+1)*kWindowEntries);
     static const bool pair=[] {const char* e=std::getenv("STRATA_HY4_FLASH_WINDOW_PAIR");return !e||std::atoi(e)!=0;}();
     static const bool grouped=[] {const char* e=std::getenv("STRATA_HY4_FLASH_WINDOW_GROUPED");return e&&std::atoi(e)!=0;}();
@@ -137,6 +140,15 @@ void window_experts(const float* input,float* parts,const LatentMoeWeights& w,
         WindowConditional conditional;
         const auto main=s;
         if(ph){s=conditional.begin(s,index,n);stream=s;}
+#ifdef STRATA_HY41_SM86_MOE
+        if (native_scratch) {
+            ExpertGroup group{d.gate,d.gate_stride,d.up,d.up_stride,d.down,d.down_stride,index};
+            sm86::run(group,w.gate_exps_type,w.down_exps_type,input,ids,nullptr,parts,nt,clamp,native_scratch,stream);
+            conditional.finish();s=main;stream=main;
+            if(ph)window_consumed_k<<<1,32,0,s>>>(d.mailbox,ph-1);
+            continue;
+        }
+#endif
         if(compact_rows && ph) {
             for(int t=0;t<nt;++t) {
                 const int off=t*kWindowTopK;const auto* qi=(char*)xq+off*xb;

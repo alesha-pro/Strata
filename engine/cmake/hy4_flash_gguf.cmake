@@ -40,6 +40,11 @@ add_library(strata_hy4_flash STATIC src/hy4flash_gguf/cpu_experts.cpp src/hy4fla
                                   src/hy4flash_gguf/prefill_moe.cu src/hy4flash_gguf/indexer.cu
                                   src/hy4flash_gguf/sampler.cpp src/hy4flash_gguf/conversation_cache.cpp src/hy4flash_gguf/serve.cpp src/hy4flash_gguf/mtp.cu
                                   src/hy4flash_gguf/dfly.cu src/hy4flash_gguf/dfly_loop.cpp src/hy4flash_gguf/dfly_policy.cpp)
+option(STRATA_HY41_SM86_MOE "Use experimental native GGUF Hy4.1 routed experts on Ampere" OFF)
+if(STRATA_HY41_SM86_MOE)
+  target_sources(strata_hy4_flash_own PRIVATE src/hy4flash_gguf/own/hy41_moe.cu)
+  target_compile_definitions(strata_hy4_flash PRIVATE STRATA_HY41_SM86_MOE=1)
+endif()
 target_include_directories(strata_hy4_flash PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                            PRIVATE ${_strata_gpu_include_directories})
 target_link_libraries(strata_hy4_flash PUBLIC strata_engine PRIVATE strata_hy4_flash_cpu strata_hy4_flash_own strata_warnings

@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: MIT
+// Native GGUF LatentMoE on GA102. No global weight expansion.
+#include "hy41_moe.hpp"
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <mma.h>
+#include <stdexcept>
+#include <algorithm>
+#include <type_traits>
+#define GGML_COMMON_DECL_CUDA
+#define GGML_COMMON_IMPL_CUDA
+#include "strata/quant/strata-quant-common.h"
+
+namespace strata::hy4_flash::sm86 {
+namespace {
+using U = unsigned char;
+using Ptr = const U*;
+constexpr int B = D / 32;
+// At low occupancy a 64-column MMA would compute mostly discarded lanes.
+// Split long runs of a hot expert into consecutive 16-column tiles.
+constexpr int FirstMma = 256;
+struct Q8 { int q[8]; half d, sum; };
+static_assert(sizeof(Q8) == 36);
+struct Tile { int slot, start, count; };
+
+__device__ inline unsigned short u16(Ptr p) { return *reinterpret_cast<const unsigned short*>(p); }
+__device__ inline unsigned u32(Ptr p) { return u16(p) | (unsigned(u16(p+2)) << 16); }
+__device__ inline float fp(Ptr p) { return __half2float(__ushort_as_half(u16(p))); }
+
+// A half-subblock is always affine in 16 signed codes. Packing four
+// together serves both dp4a and the shared-memory tensor core tile.
+struct Codes { int q[4]; float d, bias; };
+template<int T>
+__device__ __forceinline__ Codes read16(Ptr row, int k) {
+    Ptr p = row + (k / 256) * block_bytes(T);
+    int h = (k >> 4) & 1, i = (k >> 5) & 7, j = i * 2 + h;
+    Codes w{};
+    if constexpr (T == 16 || T == 18 || T == 22) {
+        unsigned bits = 0;
+        if constexpr (T == 22) {
+            w.d = fp(p) * (1 + 2 * ((p[74+i] >> (4*h)) & 15)) * 0.125f;
+        } else {
+            bits = u32(p + (T == 16 ? 6 + 8*i : 66 + 4*i));
+            w.d = fp(p) * (1 + 2 * (bits >> 28)) * (T == 16 ? 0.125f : 0.25f);
+        }
+        #pragma unroll
+        for (int a=0; a<2; ++a) {
+            int l = 2*h + a;
+            unsigned sign;
+            uint64_t mag;
+            if constexpr (T == 22) {
+                sign = p[34+4*i+l];
+                int code = p[2+4*i+l] | (((p[66+i] >> (2*l)) & 3) << 8);
+                mag = iq2s_grid[code];
+            } else {
+                sign = ksigns_iq2xs[(bits >> (7*l)) & 127];
+                Ptr q = p + 2 + 8*i;
+                if constexpr (T == 16) mag = iq2xxs_grid[q[l]];
+                else mag = iq3xxs_grid[q[2*l]] | (uint64_t(iq3xxs_grid[q[2*l+1]]) << 32);
+            }
+            #pragma unroll
+            for (int n=0; n<2; ++n) {
+                unsigned v = unsigned(mag >> (32*n));
+                unsigned mask = __vcmpeq4(((sign >> (4*n)) * 0x01010101u) & 0x08040201u, 0);
+                w.q[2*a+n] = (v & mask) | (__vsub4(0,v) & ~mask);
+            }
+        }
+    } else {
+        if constexpr (T == 11) {
+            int s = ((p[96+j%8] >> (4*(j/8))) & 15) | (((p[104+j%4] >> (2*(j/4))) & 3) << 4);
+            w.d = fp(p+108) * (s-32);
+        } else if constexpr (T == 12 || T == 13) {
+            Ptr s = p+4;
+            int sc = i<4 ? s[i]&63 : (s[i+4]&15) | ((s[i-4]>>6)<<4);
+            int mn = i<4 ? s[i+4]&63 : (s[i+4]>>4) | ((s[i]>>6)<<4);
+            w.d = fp(p)*sc;
+            w.bias = -fp(p+2)*mn;
+        } else if constexpr (T == 14) {
+            w.d = fp(p+208) * static_cast<signed char>(p[192+j]);
+        } else if constexpr (T == 23) {
+            int sc = ((p[4+i/2] >> (4*(i%2))) & 15) | (((u16(p+2) >> (2*i)) & 3) << 4);
+            w.d = fp(p)*(sc-32);
+        } else if constexpr (T == 40) {
+            p += 36*(j/4);
+            int v = p[j%4] & 127, e = v>>3;
+            w.d = v==127 ? 0.f : (e ? __int_as_float((e+119)<<23) * (1.f+(v&7)*0.125f)
+                                    : (v&7)*0x1p-10f);
+        }
+        #pragma unroll
+        for (int a=0; a<4; ++a) {
+            unsigned word=0;
+            #pragma unroll
+            for (int b=0; b<4; ++b) {
+                int r=4*a+b, l=h*16+r, v;
+                if constexpr (T == 11)
+                    v = ((p[32+32*(i/4)+l] >> (2*(i%4))) & 3) - (((p[l]>>i)&1) ? 0 : 4);
+                if constexpr (T == 12 || T == 13) {
+                    v = (p[(T==12?16:48)+32*(i/2)+l] >> (4*(i%2))) & 15;
+                    if constexpr (T == 13) v |= ((p[16+l]>>i)&1)<<4;
+                }
+                if constexpr (T == 14)
+                    v = (((p[64*(i/4)+32*(i%2)+l] >> (4*((i/2)%2))) & 15)
+                         | (((p[128+32*(i/4)+l] >> (2*(i%4))) & 3)<<4)) - 32;
+                if constexpr (T == 23) v = kvalues_iq4nl[(p[8+16*i+r] >> (4*h)) & 15];
+                if constexpr (T == 40) v = kvalues_fp4[(p[4+8*(j%4)+r%8] >> (4*(r/8))) & 15];
+                word |= unsigned(v & 255) << (8*b);
+            }
+            w.q[a]=word;
+        }
+    }
+    return w;
+}
+
+__device__ inline float activate(float g, float u, float c) {
+    g = fminf(c,g);
+    return (g/(1.f+expf(-g))) * fminf(c,fmaxf(-c,u));
+}
+
+__device__ inline void pack(float v, Q8* out) {
+    int lane = threadIdx.x%32;
+    float peak=fabsf(v);
+    #pragma unroll
+    for (int d=16; d; d/=2) peak=fmaxf(peak,__shfl_xor_sync(~0u,peak,d));
+    float scale=peak/127.f;
+    int q=peak ? __float2int_rn(v*(127.f/peak)) : 0;
+    reinterpret_cast<signed char*>(out->q)[lane]=q;
+    #pragma unroll
+    for (int d=16; d; d/=2) q+=__shfl_xor_sync(~0u,q,d);
+    if (!lane) { out->d=__float2half(scale); out->sum=__float2half(q*scale); }
+}
+
+__global__ void quant(const float* x, Q8* y) {
+    int t=blockIdx.x*256+threadIdx.x;
+    pack(x[t],y+t/32);
+}
+
+// One device-side counting sort. Tiles retain the pair index, so even
+// unordered scatter gives the same top-k reduction order.
+__global__ void route(const int* ids, const int* map, const int* index, int n, int width, int* pairs, Tile* tiles, int* size) {
+    __shared__ int count[E], start[E], cursor[E];
+    int t=threadIdx.x;
+    count[t]=0;
+    __syncthreads();
+    for (int i=t;i<n;i+=E) if (!index || index[i]>=0) atomicAdd(&count[ids[i]],1);
+    __syncthreads();
+    if (!t) {
+        int p=0;
+        for (int i=0;i<E;i++) {
+            cursor[i]=start[i]=p;
+            p+=count[i];
+        }
+        *size=0;
+    }
+    __syncthreads();
+    for (int i=t;i<n;i+=E) if (!index || index[i]>=0) pairs[atomicAdd(&cursor[ids[i]],1)]=i;
+    __syncthreads();
+    int slot=map ? map[t] : t;
+    if (index && count[t]) slot=index[pairs[start[t]]];
+    if (count[t] && slot>=0) {
+        int pos=atomicAdd(size,(count[t]+width-1)/width);
+        for (int i=0;i<count[t];i+=width)
+            tiles[pos++]={slot,start[t]+i,min(width,count[t]-i)};
+    }
+}
+
+__device__ inline float dot16(Codes w, const Q8& x, int h) {
+    int sum=0;
+    #pragma unroll
+    for (int i=0;i<4;i++) sum=__dp4a(w.q[i],x.q[h*4+i],sum);
+    return __fmul_rn(w.d,float(sum));
+}
+
+// Eight lanes own one row. For a repeated expert the weights stay in
+// registers while the columns of its verify window pass through.
+template<int T,bool GU,int N>
+__device__ __forceinline__ void small_rows(Tile tile, const int* pairs, Ptr a, Ptr b,
+        const Q8* x, Q8* hidden, float* parts, float clamp, float* tmp) {
+    int t=threadIdx.x, lane=t%8, r=blockIdx.x*32+t/8;
+    constexpr int stride=6*block_bytes(T);
+    float g[N]={},u[N]={};
+    #pragma unroll 1
+    for (int k=lane;k<B;k+=8) {
+        Codes g0=read16<T>(a+r*stride,32*k),g1=read16<T>(a+r*stride,32*k+16);
+        Codes u0{},u1{};
+        if constexpr (GU) {
+            u0=read16<T>(b+r*stride,32*k);
+            u1=read16<T>(b+r*stride,32*k+16);
+        }
+        #pragma unroll
+        for (int j=0;j<N;j++) if (j<tile.count) {
+            int p=pairs ? pairs[tile.start+j] : tile.start;
+            const Q8& q=x[(GU?p/K:p)*B+k];
+            float d=__half2float(q.d),s=__half2float(q.sum);
+            // Fix the order of contraction for single- and multi-column paths.
+            // Otherwise NVCC can choose different FMAs after unrolling the verify loop.
+            float gd=__fadd_rn(dot16(g0,q,0),dot16(g1,q,1));
+            g[j]=__fmaf_rn(d,gd,__fmaf_rn(g0.bias,s,g[j]));
+            if constexpr (GU) {
+                float ud=__fadd_rn(dot16(u0,q,0),dot16(u1,q,1));
+                u[j]=__fmaf_rn(d,ud,__fmaf_rn(u0.bias,s,u[j]));
+            }
+        }
+    }
+    #pragma unroll
+    for (int j=0;j<N;j++) if (j<tile.count) {
+        int p=pairs ? pairs[tile.start+j] : tile.start;
+        #pragma unroll
+        for (int i=4;i;i/=2) {
+            g[j]+=__shfl_xor_sync(~0u,g[j],i);
+            if constexpr (GU) u[j]+=__shfl_xor_sync(~0u,u[j],i);
+        }
+        if (!lane) {
+            if constexpr (GU) tmp[j*32+t/8]=activate(g[j],u[j],clamp);
+            else parts[p*D+r]=g[j];
+        }
+    }
+    if constexpr (GU) {
+        __syncthreads();
+        for (int j=t/32;j<tile.count;j+=8) {
+            int p=pairs ? pairs[tile.start+j] : tile.start;
+            pack(tmp[j*32+t%32],hidden+p*B+blockIdx.x);
+        }
+    }
+}
+
+template<int T,bool GU>
+__global__ void small(ExpertGroup w, const int* ids, const int* map, const Tile* tiles, const int* size,
+        const int* pairs, const Q8* x, Q8* hidden, float* parts, float clamp) {
+    __shared__ float tmp[16*32];
+    int y=blockIdx.y;
+    Tile tile;
+    if (tiles) {
+        if (y>=*size) return;
+        tile=tiles[y];
+    } else {
+        int e=ids ? ids[y] : y;
+        tile={w.index ? w.index[y] : (map ? map[e] : e),y,1};
+        if (tile.slot<0) return;
+    }
+    Ptr a=GU ? Ptr(w.gate)+w.gate_stride*tile.slot : Ptr(w.down)+w.down_stride*tile.slot;
+    Ptr b=Ptr(w.up)+w.up_stride*tile.slot;
+    if (tile.count==1) small_rows<T,GU,1>(tile,pairs,a,b,x,hidden,parts,clamp,tmp);
+    else small_rows<T,GU,16>(tile,pairs,a,b,x,hidden,parts,clamp,tmp);
+}
+
+// 64 feature rows (32 gate and 32 up, or 64 down) x 64 token columns.
+// Each warp owns two 16x16 fragments. Double buffer the activation plane.
+// No half weight ever leaves the CTA. WMMA lowers to ldmatrix and
+// mma.sync.m16n8k16 on sm_86. Keep FP32 accumulators through all 24 steps.
+constexpr int LD=72;
+struct Stage { alignas(32) half x[2][64*LD], w[64*LD]; };
+union Shared { Stage s; float result[64*64]; };
+
+template<bool GU>
+__device__ inline void prefetch(half* dst, const half* x, const int* pairs, int n, int k) {
+    int t=threadIdx.x;
+    #pragma unroll
+    for (int b=0;b<2;b++) {
+        int col=t/8+b*32, off=(t%8)*8;
+        int p=col<n ? pairs[col] : 0;
+        const half* src=x+(GU?p/K:p)*D+k+off;
+        half* target=dst+col*LD+off;
+#if __CUDA_ARCH__ >= 800
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::
+                     "r"(unsigned(__cvta_generic_to_shared(target))),"l"(src) : "memory");
+#else
+        *reinterpret_cast<int4*>(target)=*reinterpret_cast<const int4*>(src);
+#endif
+    }
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
+}
+
+template<int T,bool GU>
+__global__ void grouped(ExpertGroup w, const Tile* tiles, const int* size, const int* pairs,
+                        const half* x, half* hidden, float* parts, float clamp) {
+    using namespace nvcuda::wmma;
+    if (blockIdx.y>=*size) return;
+    Tile tile=tiles[blockIdx.y];
+    pairs+=tile.start;
+    int t=threadIdx.x, row=t/4, lane=t%4, warp=t/32;
+    int base=blockIdx.x*(GU?32:64);
+    Ptr a=GU ? (row<32 ? Ptr(w.gate)+w.gate_stride*tile.slot : Ptr(w.up)+w.up_stride*tile.slot)
+             : Ptr(w.down)+w.down_stride*tile.slot;
+    a+=(base+(GU?row%32:row))*6*block_bytes(T);
+    __shared__ Shared sm;
+    fragment<accumulator,16,16,16,float> acc[2];
+    fill_fragment(acc[0],0.f);
+    fill_fragment(acc[1],0.f);
+    prefetch<GU>(sm.s.x[0],x,pairs,tile.count,0);
+    #pragma unroll 1
+    for (int k=0;k<D;k+=64) {
+        int stage=(k/64)%2;
+        Codes c=read16<T>(a,k+16*lane);
+        #pragma unroll
+        for (int i=0;i<4;i++) {
+            half2* dst=reinterpret_cast<half2*>(sm.s.w+row*LD+lane*16+4*i);
+            #pragma unroll
+            for (int j=0;j<2;j++) {
+                int lo=static_cast<signed char>(c.q[i]>>(16*j));
+                int hi=static_cast<signed char>(c.q[i]>>(16*j+8));
+                dst[j]=__floats2half2_rn(c.d*lo+c.bias,c.d*hi+c.bias);
+            }
+        }
+#if __CUDA_ARCH__ >= 800
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+#endif
+        __syncthreads();
+        if (k+64<D) prefetch<GU>(sm.s.x[1-stage],x,pairs,tile.count,k+64);
+        #pragma unroll
+        for (int i=0;i<64;i+=16) {
+            fragment<matrix_b,16,16,16,half,col_major> fb;
+            load_matrix_sync(fb,sm.s.x[stage]+(warp%4)*16*LD+i,LD);
+            #pragma unroll
+            for (int r=0;r<2;r++) {
+                fragment<matrix_a,16,16,16,half,row_major> fa;
+                load_matrix_sync(fa,sm.s.w+((warp/4)*16+r*32)*LD+i,LD);
+                mma_sync(acc[r],fa,fb,acc[r]);
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int r=0;r<2;r++)
+        store_matrix_sync(sm.result+(warp%4)*16*64+(warp/4)*16+r*32,acc[r],64,mem_col_major);
+    __syncthreads();
+    for (int i=t;i<tile.count*(GU?32:64);i+=256) {
+        int col=i/(GU?32:64), f=i%(GU?32:64);
+        int out=pairs[col]*D+base+f;
+        float v=sm.result[col*64+f];
+        if constexpr (GU) hidden[out]=__float2half(activate(v,sm.result[col*64+32+f],clamp));
+        else parts[out]=v;
+    }
+}
+
+__global__ void to_half(const float* x, half* h) {
+    int i=blockIdx.x*256+threadIdx.x;
+    h[i]=__float2half(x[i]);
+}
+__global__ void reduce(const float* parts,const float* weights,float* y) {
+    int i=blockIdx.x*256+threadIdx.x, t=i/D;
+    float sum=0;
+    #pragma unroll
+    for (int j=0;j<K;j++) sum=fmaf(weights[t*K+j],parts[(t*K+j)*D+i%D],sum);
+    y[i]=sum;
+}
+
+struct Layout {
+    int* pairs;
+    int* size;
+    Tile* tiles;
+    int capacity;
+    void *x,*h;
+    size_t bytes;
+
+    Layout(int m,void* base) {
+        int n=m*K;
+        capacity=m<=16 ? std::min(n,E) : E+n/(m<FirstMma ? 16 : 64);
+        // Integers keep the same sizing code valid with a null base.
+        uintptr_t p=reinterpret_cast<uintptr_t>(base);
+        pairs=reinterpret_cast<int*>(p);
+        size=reinterpret_cast<int*>(p+n*4);
+        tiles=reinterpret_cast<Tile*>(p+n*4+4);
+        size_t off=(n*4+4+capacity*sizeof(Tile)+15)&~size_t(15);
+        size_t step=m<FirstMma ? B*sizeof(Q8) : D*sizeof(half);
+        x=reinterpret_cast<void*>(p+off);
+        h=reinterpret_cast<void*>(p+off+m*step);
+        bytes=off+(m+n)*step;
+    }
+};
+
+template<bool GU>
+void project(int type, ExpertGroup planes, int m, const int* ids, const int* map, Layout l,
+             float* parts, float clamp, cudaStream_t st) {
+    void* x=GU ? l.x : l.h;
+    auto launch=[&](auto format) {
+        constexpr int T=decltype(format)::value;
+        if (m<FirstMma)
+            small<T,GU><<<dim3(D/32,l.capacity),256,0,st>>>(planes,ids,map,m==1?nullptr:l.tiles,l.size,
+                m==1?nullptr:l.pairs,static_cast<Q8*>(x),static_cast<Q8*>(l.h),parts,clamp);
+        else
+            grouped<T,GU><<<dim3(D/(GU?32:64),l.capacity),256,0,st>>>(planes,l.tiles,l.size,l.pairs,
+                static_cast<half*>(x),static_cast<half*>(l.h),parts,clamp);
+    };
+    switch (type) {
+#define HY41_CASE(t) case t: launch(std::integral_constant<int,t>{}); break
+        HY41_CASE(11); HY41_CASE(12); HY41_CASE(13); HY41_CASE(14);
+        HY41_CASE(16); HY41_CASE(18); HY41_CASE(22); HY41_CASE(23); HY41_CASE(40);
+#undef HY41_CASE
+        default: throw std::invalid_argument("unsupported Hy4.1 expert format");
+    }
+}
+} // namespace
+
+size_t scratch(int m) { return Layout(m,nullptr).bytes; }
+
+void run(ExpertGroup planes,int gu,int dn,const float* x,const int* ids,const int* slot_of,
+         float* parts,int m,float clamp,void* workspace,void* stream) {
+    if (m<1 || m>65536 || (!ids && m!=1) || !bytes(gu) || !bytes(dn) || !workspace ||
+        !planes.gate || !planes.up || !planes.down || planes.gate_stride<bytes(gu) ||
+        planes.up_stride<bytes(gu) || planes.down_stride<bytes(dn))
+        throw std::invalid_argument("invalid Hy4.1 expert parameters");
+    auto st=static_cast<cudaStream_t>(stream);
+    Layout l(m,workspace);
+    if (m>1) route<<<1,E,0,st>>>(ids,slot_of,planes.index,m*K,m<FirstMma?16:64,l.pairs,l.tiles,l.size);
+    if (m<FirstMma) quant<<<m*D/256,256,0,st>>>(x,static_cast<Q8*>(l.x));
+    else to_half<<<m*D/256,256,0,st>>>(x,static_cast<half*>(l.x));
+    project<true>(gu,planes,m,ids,slot_of,l,parts,clamp,st);
+    project<false>(dn,planes,m,ids,slot_of,l,parts,clamp,st);
+}
+void combine(const float* parts,const float* weights,float* y,int m,void* stream) {
+    reduce<<<m*D/256,256,0,static_cast<cudaStream_t>(stream)>>>(parts,weights,y);
+}
+}  // namespace strata::hy4_flash::sm86

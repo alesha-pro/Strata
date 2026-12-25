@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include "strata/hy4flash_gguf/attention.hpp"
+
+namespace strata::hy4_flash::sm86 {
+constexpr int D = 1536, E = 512, K = 16;
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr int block_bytes(int t) {
+    // Storage per 256 elements. NVFP4 has four 64-element blocks.
+    switch (t) {
+        case 11: return 110;
+        case 12: return 144;
+        case 13: return 176;
+        case 14: return 210;
+        case 16: return 66;
+        case 18: return 98;
+        case 22: return 82;
+        case 23: return 136;
+        case 40: return 144;
+        default: return 0;
+    }
+}
+constexpr size_t bytes(int t) { return size_t(D) * D / 256 * block_bytes(t); }
+size_t scratch(int m);
+
+// Planes must be at least two-byte aligned. ids[m,16] are router expert ids,
+// slot_of[512] optionally maps them into a larger pool. Negative slots skip
+// the pair, leaving parts untouched. All top-16 picks per token are distinct.
+// planes.index can instead supply m*16 physical slots
+// directly (including masked hit / miss phases). No host sync or allocation.
+void run(ExpertGroup planes, int gu, int dn, const float* x, const int* ids, const int* slot_of,
+         float* parts, int m, float clamp, void* workspace, void* stream);
+void combine(const float* parts, const float* weights, float* y, int m, void* stream);
+}  // namespace strata::hy4_flash::sm86
