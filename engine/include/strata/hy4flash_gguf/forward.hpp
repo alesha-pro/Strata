@@ -131,6 +131,7 @@ struct ForwardOptions {
     const Hooks* hooks = nullptr;
     bool host_reference = false;
     const uint16_t* engram_scales = nullptr; // borrowed host BF16, one per global FP8 row
+    bool low_ram_direct = false;            // --hy41-direct: low-RAM shard path, picked by provider "auto"
 };
 
 /// Preload the ordinary host copy or seed the bounded GPU/RAM pools before the first request.
@@ -213,6 +214,9 @@ struct DenseResidency {
     Work* work = nullptr;
     /// The Engram token map, 120,832 entries, read from the pack once instead of once per step.
     std::vector<int32_t> token_map;
+    /// Borrowed host BF16 Engram scales (--hy41-scales), for the device-loop Engram service path.
+    const uint16_t* engram_scales = nullptr;
+    uint64_t engram_scale_rows = 0;
     /// One per trunk block, and one more at the end for the embedding and output head.
     std::vector<Slot*> slots;
     bool kv_pos_filled = false;    ///< kv_pos[i] == i, so it is written once for the whole reservation

@@ -146,7 +146,9 @@ bool forward_device_loop(DenseResidency& dense,KvCache& cache,const Geometry& g,
                     auto* rows=r.pinned+(size_t)il*T*cols*dim;auto* val=r.pinned+row_count+(size_t)il*T*cols;
                     std::copy(valid.begin(),valid.end(),val);
                     for(int j=0;j<T*cols;++j){const auto* raw=static_cast<const uint8_t*>(gg.at(gg.data_start()+table->offset+(uint64_t)ids[j]*dim,dim));
-                        if(!raw)throw std::runtime_error("loop Engram mapping unavailable");dequant_f8_e4m3_row(raw,dim,rows+j*dim);}
+                        if(!raw)throw std::runtime_error("loop Engram mapping unavailable");dequant_f8_e4m3_row(raw,dim,rows+j*dim);
+                        if(dense.engram_scales!=nullptr){if(ids[j]<0||(uint64_t)ids[j]>=dense.engram_scale_rows)throw std::runtime_error("loop Engram scale row outside table");
+                            const float s=engram_bf16_to_f32(dense.engram_scales[ids[j]]);for(int c=0;c<dim;++c)rows[j*dim+c]*=s;}}
                     ck(cudaMemcpyAsync(w.async_engram_rows[il].p,rows,(size_t)T*cols*dim*4,cudaMemcpyHostToDevice,r.copy));
                     ck(cudaMemcpyAsync(w.async_engram_valid[il].p,val,(size_t)T*cols*4,cudaMemcpyHostToDevice,r.copy));
                 }

@@ -44,6 +44,10 @@ enum class EngramProviderMode {
 /// Reads STRATA_HY4_FLASH_ENGRAM_PROVIDER: "ram", "direct", anything else (or unset) is Off. The default is Off,
 /// so a build or run without the variable takes the original path.
 EngramProviderMode engram_provider_mode();
+/// Resolve the provider mode for forward.cu. Explicit "ram"/"direct" behave like engram_provider_mode();
+/// "auto", "1" or "on" pick Direct when the caller is in low-RAM/--hy41-direct mode or when the host cannot hold
+/// the table plus a 16 GiB headroom, and Ram otherwise. Unset/off/0 stay Off so the default path is unchanged.
+EngramProviderMode engram_provider_resolve_mode(uint64_t required_bytes, bool direct_weights);
 const char* engram_provider_mode_name(EngramProviderMode mode);
 
 enum class EngramRowFormat {
@@ -76,6 +80,10 @@ struct EngramProviderOptions {
     double keepalive_ms = 0;      ///< Direct: SSD keep-alive period (0 = off; PleReader::set_keepalive)
     bool lock = false;            ///< Ram: mlock the mapped tables at open (512 GB rig mode)
     bool prefetch = false;        ///< Ram: ask the kernel to fault the mapped tables in at open
+    /// Borrowed host BF16 scales, one per GLOBAL row (forward.cu's --hy41-scales buffer). F8_E4M3 tables only; when
+    /// non-null it replaces scales_path and each table must end within the first scales_rows entries.
+    const uint16_t* scales_host = nullptr;
+    uint64_t scales_rows = 0;
 };
 
 class EngramRowProvider

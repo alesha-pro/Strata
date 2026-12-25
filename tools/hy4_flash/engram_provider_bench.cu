@@ -104,6 +104,8 @@ struct Args {
     bool lock = false;
     bool prefetch = false;
     int ram_iters = 0; // 0 = per-token defaults
+    int chunk_tokens = 2048; // double-buffered chunked prefill for M > chunk_tokens; 0 = single-shot ring
+    int proxy_blocks = 32;   // full-model proxy passes per chunk in the chunked run
 };
 
 void usage() {
@@ -133,7 +135,9 @@ void usage() {
         "  --lock                  mlock mapped tables in Ram mode\n"
         "  --prefetch              madvise(WILLNEED) mapped tables in Ram mode\n"
         "  --json <path>           write the measurements as JSON\n"
-        "  --hidden <n> --ff <n>   dense FFN proxy dims (default 3072, 13824)\n",
+        "  --hidden <n> --ff <n>   dense FFN proxy dims (default 3072, 13824)\n"
+        "  --chunk-tokens <n>      double-buffered prefill chunk for M > n (default 2048, 0 = off)\n"
+        "  --proxy-blocks <n>      proxy layer passes per prefill chunk (default 32)\n",
         Args{}.dir.c_str());
 }
 
@@ -197,6 +201,8 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--json") a.json_path = need("--json");
         else if (k == "--hidden") a.hidden = parse_int(need("--hidden"));
         else if (k == "--ff") a.ff = parse_int(need("--ff"));
+        else if (k == "--chunk-tokens") a.chunk_tokens = parse_int(need("--chunk-tokens"));
+        else if (k == "--proxy-blocks") a.proxy_blocks = parse_int(need("--proxy-blocks"));
         else if (k == "--help" || k == "-h") {
             usage();
             std::exit(0);
@@ -405,6 +411,7 @@ struct OverlapRow {
     double ready_rel_ms[4] = {0, 0, 0, 0}; // mean device-timeline ready(l) - l0_end
     uint64_t ring_bytes = 0;
     double ring_copy_ms = 0; // mean time from l0 end to last copy done (device timeline)
+    int chunk_tokens = 0;    // nonzero for the double-buffered chunked pipeline
 };
 
 std::vector<FetchRow> g_fetch;
@@ -666,6 +673,146 @@ OverlapRow run_overlap(EngramRowProvider& p, const Args& a, const Workload& w, H
     return r;
 }
 
+// ---- chunked double-buffered prefill ----------------------------------------------------------------
+//
+// One prompt of M tokens is processed as chunk_tokens-token chunks. Two host row buffers and two device
+// ring slots alternate: chunk c+1's provider tickets are issued and its rows collected/uploaded while the
+// GPU runs the proxy passes of chunk c. Exposed time is the GPU idle gap between chunks plus the first
+// chunk's host preparation, measured from stream events, so it is the prefill stall the model would see.
+OverlapRow run_overlap_chunked(EngramRowProvider& p, const Args& a, const Workload& w, Gpu& g,
+                               const std::string& mode, const std::string& kind, int iters, int chunk_tokens) {
+    const int L = a.layers, M = w.tokens, hd = a.head_dim, cols = a.columns;
+    const int chunk_rows = chunk_tokens * cols;
+    const size_t chunk_floats = (size_t) chunk_rows * (size_t) hd;
+    const uint64_t ring_bytes = 2ull * (uint64_t) L * (uint64_t) chunk_floats * sizeof(float);
+    float* ring = nullptr;
+    CUDA_CHECK(cudaMalloc(&ring, ring_bytes));
+    HostBufs hb[2];
+    for (int i = 0; i < 2; ++i) {
+        if (!hb[i].alloc(L, chunk_floats, true)) {
+            std::fprintf(stderr, "chunked pinned host buffer allocation failed\n");
+            std::exit(1);
+        }
+    }
+    const int chunks = (M + chunk_tokens - 1) / chunk_tokens;
+    std::vector<cudaEvent_t> up_start((size_t) chunks), up_end((size_t) chunks), ch_start((size_t) chunks),
+        ch_end((size_t) chunks);
+    for (int c = 0; c < chunks; ++c) {
+        CUDA_CHECK(cudaEventCreate(&up_start[(size_t) c]));
+        CUDA_CHECK(cudaEventCreate(&up_end[(size_t) c]));
+        CUDA_CHECK(cudaEventCreate(&ch_start[(size_t) c]));
+        CUDA_CHECK(cudaEventCreate(&ch_end[(size_t) c]));
+    }
+    cudaEvent_t ev_iter_start;
+    CUDA_CHECK(cudaEventCreate(&ev_iter_start));
+    double sum_gpu = 0, sum_exp = 0, sum_host = 0, sum_copy = 0, min_exp = 1e30;
+    float sample_host[8] = {0}, sample_dev[8] = {0};
+    const int last_slot0 = ((chunks - 1) % 2 == 0) ? chunks - 1 : chunks - 2;
+    std::vector<EngramRowProvider::Ticket> tk((size_t) L);
+    p.reset_stats();
+    for (int it = 0; it < iters; ++it) {
+        const double th0 = now_ms();
+        CUDA_CHECK(cudaEventRecord(ev_iter_start, g.s));
+        // First chunk: issue all tables, then the loop collects, uploads and launches it.
+        int m0 = std::min(chunk_tokens, M);
+        for (int l = 0; l < L; ++l)
+            tk[(size_t) l] = p.issue(w.layer_ids(it, l), m0 * cols, hd, hb[0].p[(size_t) l]);
+        for (int c = 0; c < chunks; ++c) {
+            const int slot = c & 1;
+            const int tok0 = c * chunk_tokens;
+            const int m_c = std::min(chunk_tokens, M - tok0);
+            const int n_rows = m_c * cols;
+            const size_t copy_bytes = (size_t) n_rows * (size_t) hd * sizeof(float);
+            for (int l = 0; l < L; ++l) {
+                std::string err;
+                if (!p.collect(tk[(size_t) l], err)) {
+                    std::fprintf(stderr, "chunked collect failed: %s\n", err.c_str());
+                    std::exit(1);
+                }
+            }
+            // The last chunk that lands in slot 0 is still there after the iteration; verify its copy.
+            if (it == 0 && c == last_slot0)
+                std::memcpy(sample_host, hb[slot].p[0], sizeof(sample_host));
+            CUDA_CHECK(cudaEventRecord(up_start[(size_t) c], g.scopy));
+            // Slot is reused every two chunks: do not overwrite it until the GPU finished reading it.
+            if (c >= 2) CUDA_CHECK(cudaStreamWaitEvent(g.scopy, ch_end[(size_t) (c - 2)], 0));
+            for (int l = 0; l < L; ++l)
+                CUDA_CHECK(cudaMemcpyAsync(ring + ((size_t) slot * (size_t) L + (size_t) l) * chunk_floats,
+                                           hb[slot].p[(size_t) l], copy_bytes, cudaMemcpyHostToDevice, g.scopy));
+            CUDA_CHECK(cudaEventRecord(up_end[(size_t) c], g.scopy));
+            // GPU work of chunk c starts only once its rows are on the device.
+            CUDA_CHECK(cudaStreamWaitEvent(g.s, up_end[(size_t) c], 0));
+            CUDA_CHECK(cudaEventRecord(ch_start[(size_t) c], g.s));
+            for (int b = 0; b < a.proxy_blocks; ++b) layer0_pass(g, m_c);
+            CUDA_CHECK(cudaEventRecord(ch_end[(size_t) c], g.s));
+            // Issue the next chunk now so its read/decode runs while the GPU executes chunk c.
+            if (c + 1 < chunks) {
+                const int ns = (c + 1) & 1;
+                const int ntok = (c + 1) * chunk_tokens;
+                const int nm = std::min(chunk_tokens, M - ntok);
+                if (c >= 1) CUDA_CHECK(cudaEventSynchronize(up_end[(size_t) (c - 1)]));
+                for (int l = 0; l < L; ++l)
+                    tk[(size_t) l] = p.issue(w.layer_ids(it, l) + (size_t) ntok * (size_t) cols, nm * cols, hd,
+                                             hb[ns].p[(size_t) l]);
+            }
+        }
+        CUDA_CHECK(cudaStreamSynchronize(g.scopy));
+        CUDA_CHECK(cudaStreamSynchronize(g.s));
+        sum_host += now_ms() - th0;
+        double gpu_it = 0, exp_it = 0, copy_it = 0;
+        for (int c = 0; c < chunks; ++c) {
+            float ms = 0, gap = 0;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, ch_start[(size_t) c], ch_end[(size_t) c]));
+            gpu_it += ms;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, up_start[(size_t) c], up_end[(size_t) c]));
+            copy_it += ms;
+            if (c == 0) CUDA_CHECK(cudaEventElapsedTime(&gap, ev_iter_start, ch_start[0]));
+            else CUDA_CHECK(cudaEventElapsedTime(&gap, ch_end[(size_t) (c - 1)], ch_start[(size_t) c]));
+            if (gap < 0) gap = 0;
+            exp_it += gap;
+        }
+        sum_gpu += gpu_it;
+        sum_exp += exp_it;
+        sum_copy += copy_it;
+        min_exp = std::min(min_exp, exp_it);
+        if (it == 0) {
+            CUDA_CHECK(cudaMemcpy(sample_dev, ring, sizeof(sample_dev), cudaMemcpyDeviceToHost));
+            if (std::memcmp(sample_host, sample_dev, sizeof(sample_host)) != 0) {
+                std::fprintf(stderr, "chunked ring copy verification failed for %s M=%d\n", mode.c_str(), M);
+                std::exit(1);
+            }
+        }
+    }
+    OverlapRow r;
+    r.mode = mode;
+    r.kind = kind;
+    r.tokens = M;
+    r.iters = iters;
+    r.reps = 1;
+    r.chunk_tokens = chunk_tokens;
+    r.l0_ms = sum_gpu / iters;
+    r.exposed_ms = sum_exp / iters;
+    r.exposed_min_ms = min_exp;
+    r.host_ms = sum_host / iters;
+    r.ring_bytes = ring_bytes;
+    r.ring_copy_ms = sum_copy / iters;
+    std::printf("overlap %-6s %-9s M=%-5d chunk=%-5d chunks=%-3d blocks=%-3d iters=%-2d gpu=%.3f ms "
+                "exposed=%.3f ms (min %.3f) ring=%.1f MiB copy=%.3f ms host=%.3f ms\n",
+                mode.c_str(), kind.c_str(), M, chunk_tokens, chunks, a.proxy_blocks, iters, r.l0_ms,
+                r.exposed_ms, r.exposed_min_ms, (double) ring_bytes / (1024.0 * 1024.0), r.ring_copy_ms,
+                r.host_ms);
+    std::fflush(stdout);
+    for (int c = 0; c < chunks; ++c) {
+        cudaEventDestroy(up_start[(size_t) c]);
+        cudaEventDestroy(up_end[(size_t) c]);
+        cudaEventDestroy(ch_start[(size_t) c]);
+        cudaEventDestroy(ch_end[(size_t) c]);
+    }
+    cudaEventDestroy(ev_iter_start);
+    cudaFree(ring);
+    return r;
+}
+
 // ---- parity ----------------------------------------------------------------------------------------------
 
 // Scalar reference: same sequence as fp8.hpp / forward.cu (the test covers all 256 F8 values).
@@ -850,9 +997,10 @@ void write_json(const Args& a) {
         std::fprintf(f,
                      "    {\"mode\": \"%s\", \"kind\": \"%s\", \"tokens\": %d, \"iters\": %d, \"reps\": %d, "
                      "\"layer0_ms\": %.6f, \"exposed_ms\": %.6f, \"exposed_min_ms\": %.6f, \"host_ms\": %.6f, "
-                     "\"ring_bytes\": %llu, \"copy_tail_ms\": %.6f, \"ready_rel_ms\": [%.6f, %.6f, %.6f, %.6f]}%s\n",
+                     "\"ring_bytes\": %llu, \"copy_tail_ms\": %.6f, \"chunk_tokens\": %d, "
+                     "\"ready_rel_ms\": [%.6f, %.6f, %.6f, %.6f]}%s\n",
                      r.mode.c_str(), r.kind.c_str(), r.tokens, r.iters, r.reps, r.l0_ms, r.exposed_ms,
-                     r.exposed_min_ms, r.host_ms, (unsigned long long) r.ring_bytes, r.ring_copy_ms,
+                     r.exposed_min_ms, r.host_ms, (unsigned long long) r.ring_bytes, r.ring_copy_ms, r.chunk_tokens,
                      r.ready_rel_ms[0], r.ready_rel_ms[1], r.ready_rel_ms[2], r.ready_rel_ms[3],
                      i + 1 < g_overlap.size() ? "," : "");
     }
@@ -1060,14 +1208,22 @@ int main(int argc, char** argv) {
         // GPU overlap runs.
         if (gpu_ok) {
             for (const WItem& wi : works) {
+                const int M = wi.w.tokens;
+                const int ov_iters = M <= 1 ? 30 : (M <= 8 ? 20 : 2);
+                // Large prefills run as the double-buffered chunked pipeline: a single ring for M=32768 would
+                // be 768 MiB and its 104 ms (Ram) / 8.6 s (Direct) fetch would all be exposed.
+                if (a.chunk_tokens > 0 && M > a.chunk_tokens && a.proxy_blocks > 0) {
+                    OverlapRow rc = run_overlap_chunked(p, a, wi.w, gpu, mname, "chunked", ov_iters,
+                                                        a.chunk_tokens);
+                    g_overlap.push_back(rc);
+                    continue;
+                }
                 HostBufs out;
                 const size_t floats_per_layer = (size_t) wi.w.n_rows * (size_t) a.head_dim;
                 if (!out.alloc(a.layers, floats_per_layer, true)) {
                     std::fprintf(stderr, "pinned host buffer allocation failed\n");
                     return 1;
                 }
-                const int M = wi.w.tokens;
-                const int ov_iters = M <= 1 ? 30 : (M <= 8 ? 20 : 2);
                 // Bare GEMM pass (reps = 1).
                 OverlapRow r1 = run_overlap(p, a, wi.w, out, gpu, mname, "proxy", 1, ov_iters);
                 g_overlap.push_back(r1);

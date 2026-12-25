@@ -26,6 +26,7 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #include "strata/hy4flash_gguf/dfly.hpp"
 
 #include "strata/hy4flash_gguf/engram_io.hpp"
+#include "strata/hy4flash_gguf/engram_provider.hpp"
 #include "hy41_cpu.hpp"
 #include "strata/ngram/ple_reader.hpp"
 
@@ -3229,6 +3230,11 @@ struct DenseResidency::Work {
     /// The Engram row reader, when `--engram-io direct` asked for one. HERE and not in the pass, because it
     /// owns a file handle, an I/O worker and a row cache and none of them pay for themselves inside a call.
     std::unique_ptr<EngramRows> engram;
+    /// Zero-VRAM Engram row provider (STRATA_HY4_FLASH_ENGRAM_PROVIDER=ram|direct|auto). Opened once, kept with the
+    /// resident dense set like `engram`; `engram_provider_ready` records that the open was attempted so a failure
+    /// is reported once and the original read path runs instead.
+    std::unique_ptr<EngramRowProvider> engram_provider;
+    bool engram_provider_ready = false;
     std::vector<uint8_t> engram_raw;   ///< the reader's destination, one step's rows, reused
     /// Keep row-reader threads alive across decode steps.
     std::unique_ptr<Pool> engram_pool, host_workers;
@@ -4662,6 +4668,93 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         err = "forward_prefill: unsupported Engram encoding"; return false;
     }
     const int head_dim = g.engram_head_dim, columns = g.engram_heads;
+    const uint64_t table_rows = table->shape.size() > 1 ? (uint64_t) table->shape[1] : 0;
+
+    // Optional Engram row provider. Off unless STRATA_HY4_FLASH_ENGRAM_PROVIDER selects it, in which case it
+    // replaces the per-row GGUF reads (and the EngramRows reader) with one resident provider: mmap over the table
+    // in Ram mode, O_DIRECT through PleReader in Direct mode. Nothing table-sized ever enters VRAM.
+    EngramRowProvider* engram_provider = nullptr;
+    if (res != nullptr && !(opt.hooks && opt.hooks->engram)) {
+        if (!wk.engram_provider_ready) {
+            wk.engram_provider_ready = true;
+            const uint64_t table_bytes = table_rows * (uint64_t) row_bytes;
+            const EngramProviderMode pm = engram_provider_resolve_mode(table_bytes, opt.low_ram_direct);
+            if (pm != EngramProviderMode::Off) {
+                std::string table_path, e;
+                uint64_t physical_base = 0;
+                if (!gg.physical(table_base, (std::size_t) tensor_payload_bytes(*table), table_path, physical_base)) {
+                    e = "Engram table is outside the GGUF shards";
+                } else {
+                    EngramTableFile tf;
+                    tf.path = table_path;
+                    tf.offset = physical_base;
+                    tf.row_base = 0;
+                    tf.n_rows = table_rows;
+                    tf.row_bytes = (uint32_t) row_bytes;
+                    tf.format = table->type == 43 ? EngramRowFormat::F8_E4M3 : EngramRowFormat::Q8_0;
+                    EngramProviderOptions po;
+                    po.mode = pm;
+                    if (table->type == 43 && opt.engram_scales != nullptr) {
+                        po.scales_host = opt.engram_scales;
+                        po.scales_rows = (uint64_t) g.engram_total_rows;
+                    }
+                    static const bool prefetch_off = [] {
+                        const char* v = std::getenv("STRATA_HY4_FLASH_ENGRAM_PREFETCH");
+                        return v != nullptr && std::atoi(v) == 0;
+                    }();
+                    po.prefetch = pm == EngramProviderMode::Ram && !prefetch_off;
+                    std::unique_ptr<EngramRowProvider> p(new EngramRowProvider);
+                    if (!p->open({tf}, head_dim, po, e)) {
+                        e = "EngramRowProvider: " + e;
+                    } else {
+                        std::fprintf(stderr,
+                                     "HY41_ENGRAM_PROVIDER mode=%s rows=%llu row_bytes=%d head_dim=%d scales=%d prefetch=%d\n",
+                                     engram_provider_mode_name(pm), (unsigned long long) table_rows, row_bytes, head_dim,
+                                     po.scales_host != nullptr ? 1 : 0, po.prefetch ? 1 : 0);
+                        wk.engram_provider = std::move(p);
+                    }
+                }
+                if (!e.empty()) std::fprintf(stderr, "hy4_flash: %s (falling back to GGUF rows)\n", e.c_str());
+            }
+        }
+        if (wk.engram_provider && wk.engram_provider->is_open()) engram_provider = wk.engram_provider.get();
+    }
+    // Provider requests are issued for every table before block 0. Captured/preuploaded paths collect them
+    // before their upload; the eager path collects a table's ticket at its block, so the read and decode
+    // overlap the GPU work of the blocks already enqueued ahead of it.
+    std::vector<std::vector<int64_t>> eng_prov_ids((std::size_t) n_blocks);
+    std::vector<EngramRowProvider::Ticket> eng_prov_tickets((std::size_t) n_blocks);
+    bool eng_prov_used = false;
+    auto collect_eng_prov = [&](int il) -> bool {
+        EngramRowProvider::Ticket& tk = eng_prov_tickets[(std::size_t) il];
+        if (tk.serial == 0) return true;
+        const auto t_c = std::chrono::steady_clock::now();
+        std::string e;
+        if (!wk.engram_provider->collect(tk, e)) {
+            tk = {};
+            err = "forward_prefill: Engram provider: " + e;
+            return false;
+        }
+        tk = {};
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_c).count();
+        g_engram_secs += secs;
+        if (pt != nullptr) tick(pt->engram_read, t_c);
+        return true;
+    };
+    struct EngramTicketDrain {
+        DenseResidency::Work* wk = nullptr;
+        std::vector<EngramRowProvider::Ticket>* tickets = nullptr;
+        ~EngramTicketDrain() {
+            if (wk == nullptr || !wk->engram_provider) return;
+            for (auto& tk : *tickets) {
+                if (tk.serial != 0) {
+                    std::string ignored;
+                    (void) wk->engram_provider->collect(tk, ignored);
+                    tk = {};
+                }
+            }
+        }
+    } eng_ticket_drain{&wk, &eng_prov_tickets};
 
     // Collect Engram row requests for every table before running the first block.
     auto engram_ids_for = [&](int il, std::vector<int64_t>& ids, std::vector<float>& valid,
@@ -4715,6 +4808,19 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 break;
             }
             engram_rows[(std::size_t) il].assign((std::size_t) head_dim * columns * nt, 0.0f);
+            if (engram_provider != nullptr) {
+                eng_prov_ids[(std::size_t) il] = ids;
+                EngramRowProvider::Ticket tk = engram_provider->issue(
+                    eng_prov_ids[(std::size_t) il].data(), nt * columns, head_dim,
+                    engram_rows[(std::size_t) il].data());
+                if (tk.serial == 0) {
+                    err = "forward_prefill: Engram provider rejected the batch";
+                    return false;
+                }
+                eng_prov_tickets[(std::size_t) il] = tk;
+                eng_prov_used = true;
+                continue;
+            }
             for (int t = 0; t < nt; ++t)
                 for (int c = 0; c < columns; ++c)
                     jobs.push_back({il, t, c, ids[(std::size_t) (t * columns + c)]});
@@ -4725,6 +4831,16 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 if (uint64_t(j.id) >= g.engram_total_rows) {
                     err = "Engram scale row outside table";
                     return false;
+                }
+            }
+            if (eng_prov_used) {
+                for (const auto& v : eng_prov_ids) {
+                    for (int64_t id : v) {
+                        if (uint64_t(id) >= g.engram_total_rows) {
+                            err = "Engram scale row outside table";
+                            return false;
+                        }
+                    }
                 }
             }
         }
@@ -4741,7 +4857,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         };
 
         // Use the persistent direct-I/O row reader.
-        bool read = false;
+        bool read = eng_prov_used;
         if (opt.hooks && opt.hooks->engram && !jobs.empty()) {
             std::vector<int64_t> ids;
             ids.reserve(jobs.size());
@@ -4822,7 +4938,17 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         if (pt != nullptr) tick(pt->engram_read, t_pf);
         // S1: the same interval, with no CUDA call in it, so a graph-capturing run reports it too.
-        if (!jobs.empty()) {
+        if (eng_prov_used) {
+            long nreq = 0;
+            for (const auto& v : eng_prov_ids) nreq += (long) v.size();
+            g_engram_secs += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf).count();
+            ++g_engram_steps;
+            g_engram_requests += nreq;
+            if (engram_stats_on())
+                for (const auto& v : eng_prov_ids)
+                    for (int64_t id : v)
+                        if (!g_engram_seen.insert((uint64_t) id).second) ++g_engram_recur;
+        } else if (!jobs.empty()) {
             g_engram_secs += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf).count();
             ++g_engram_steps;
             g_engram_requests += (long) jobs.size();
@@ -4836,6 +4962,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // stable buffer: no default-stream pageable memcpy occurs between asynchronous MoE graphs.
     if(async_option || verify_prepare) {
         if(!wk.slices.drain_async()){err="async Engram upload drain";return false;}
+        // Captured and verify graphs read stable device buffers filled here, so every provider ticket must be
+        // complete before the upload below - a deferred host copy cannot run inside a replayed graph.
+        for(int ei=0;ei<n_blocks;++ei)if(!collect_eng_prov(ei))return false;
         if(wk.async_engram_rows.size()!=(std::size_t)n_blocks) {
             wk.async_engram_rows.resize(n_blocks);wk.async_engram_valid.resize(n_blocks);
             wk.async_engram_rows_cap.resize(n_blocks);wk.async_engram_valid_cap.resize(n_blocks);
@@ -5254,6 +5383,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // --- Engram first, where the reference puts it: it writes into the streams BEFORE the attention
         // pre-mix reads them, so a table block's input is engram(previous l_out).
         if (spec.engram_table >= 0) {
+            // A provider ticket issued before block 0 is collected here: the direct read and host decode
+            // overlap the GPU work already enqueued for the blocks ahead of this table block.
+            if (!collect_eng_prov(il)) return false;
             // Already read, above, together with every other table block's rows.
             const std::vector<float>& rows = engram_rows[(std::size_t) il];
             const std::vector<float>& valid = engram_valid[(std::size_t) il];

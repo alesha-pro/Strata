@@ -450,6 +450,104 @@ void test_split_tables(const std::string& dir) {
     std::remove(pb.c_str());
 }
 
+// Host BF16 scales (the buffer forward.cu loads for --hy41-scales) match the sidecar-scale path bitwise, and a
+// batch larger than 64 rows exercises Direct's sorted read + scatter back to request order.
+void test_host_scales(const std::string& dir) {
+    const uint64_t n_rows = 4096;
+    const int head_dim = 96;
+    TableData t = make_table(n_rows, EngramRowFormat::F8_E4M3, head_dim, true);
+    const std::string path = dir + "/host_scales.bin";
+    CHECK(write_file(path, t.rows));
+    std::vector<uint16_t> host_scales(n_rows);
+    for (uint64_t r = 0; r < n_rows; ++r) std::memcpy(&host_scales[(std::size_t) r], t.scales.data() + r * 2, 2);
+
+    std::vector<int64_t> ids = {0, 4095, 17, 17, 4096, 5000, -1, 2048, 3, 0, 4094};
+    for (int i = 0; i < 300; ++i) ids.push_back((int64_t) (next_u64() % n_rows));
+    ids.push_back(1234); // last request: compared to forward.cu's dequant_job formula below
+    const int n = (int) ids.size();
+    const int fwd_slot = n - 1;
+    std::vector<float> ref((std::size_t) n * head_dim);
+    reference_rows(t, head_dim, ids.data(), n, ref.data());
+
+    // forward.cu's dequant_job for one row: dequant_f8_e4m3_row (fp8.hpp LUT), then dst[c] *= bf16 scale in fp32.
+    std::vector<float> fwd_row(head_dim);
+    dequant_f8_e4m3_row(t.rows.data() + (std::size_t) (1234 * t.row_bytes), head_dim, fwd_row.data());
+    const float fwd_scale = bf16_to_f32(host_scales[1234]);
+    for (int e = 0; e < head_dim; ++e) fwd_row[(std::size_t) e] *= fwd_scale;
+
+    for (EngramProviderMode mode : {EngramProviderMode::Ram, EngramProviderMode::Direct}) {
+        EngramTableFile f;
+        f.path = path;
+        f.offset = 0;
+        f.row_base = 0;
+        f.n_rows = n_rows;
+        f.row_bytes = (uint32_t) head_dim;
+        f.format = EngramRowFormat::F8_E4M3; // no scales_path: scales come only from scales_host
+
+        EngramProviderOptions opt;
+        opt.mode = mode;
+        opt.threads = 4;
+        opt.cache_rows = 1024;
+        opt.scales_host = host_scales.data();
+        opt.scales_rows = n_rows;
+
+        EngramRowProvider p;
+        std::string err;
+        CHECK(p.open({f}, head_dim, opt, err));
+        if (!p.is_open()) {
+            std::printf("host scales open failed: %s\n", err.c_str());
+            continue;
+        }
+        std::vector<float> out(ref.size(), -1.0f);
+        const auto tk = p.issue(ids.data(), n, head_dim, out.data());
+        CHECK(tk.serial != 0);
+        CHECK(p.collect(tk, err));
+        CHECK(same_bits(ref.data(), out.data(), ref.size()));
+        CHECK(same_bits(fwd_row.data(), out.data() + (std::size_t) fwd_slot * head_dim, (std::size_t) head_dim));
+        CHECK(p.stats().rows == (uint64_t) n);
+        p.close();
+
+        // Too few host scales is rejected rather than reading past the caller's buffer.
+        opt.scales_rows = n_rows - 1;
+        EngramRowProvider bad;
+        CHECK(!bad.open({f}, head_dim, opt, err));
+        CHECK(!err.empty());
+        opt.scales_rows = 0;
+        CHECK(!bad.open({f}, head_dim, opt, err));
+    }
+    std::remove(path.c_str());
+}
+
+void test_resolve_mode() {
+    auto set = [](const char* v) {
+        if (v == nullptr) unsetenv("STRATA_HY4_FLASH_ENGRAM_PROVIDER");
+        else setenv("STRATA_HY4_FLASH_ENGRAM_PROVIDER", v, 1);
+    };
+    set(nullptr);
+    CHECK(engram_provider_resolve_mode(1024, false) == EngramProviderMode::Off);
+    set("");
+    CHECK(engram_provider_resolve_mode(1024, false) == EngramProviderMode::Off);
+    set("off");
+    CHECK(engram_provider_resolve_mode(1024, false) == EngramProviderMode::Off);
+    set("0");
+    CHECK(engram_provider_resolve_mode(1024, false) == EngramProviderMode::Off);
+    set("bogus");
+    CHECK(engram_provider_resolve_mode(1024, false) == EngramProviderMode::Off);
+    set("ram");
+    CHECK(engram_provider_resolve_mode(std::numeric_limits<uint64_t>::max(), true) == EngramProviderMode::Ram);
+    set("direct");
+    CHECK(engram_provider_resolve_mode(1024, false) == EngramProviderMode::Direct);
+    for (const char* v : {"auto", "1", "on"}) {
+        set(v);
+        CHECK(engram_provider_resolve_mode(1024, true) == EngramProviderMode::Direct);
+        CHECK(engram_provider_resolve_mode(std::numeric_limits<uint64_t>::max(), false) ==
+              EngramProviderMode::Direct);
+        const EngramProviderMode m = engram_provider_resolve_mode(1024, false);
+        CHECK(m == EngramProviderMode::Ram || m == EngramProviderMode::Direct);
+    }
+    set(nullptr);
+}
+
 } // namespace
 
 int main() {
@@ -470,6 +568,8 @@ int main() {
     test_single_table(g_dir, EngramProviderMode::Ram, "q8_ram", EngramRowFormat::Q8_0, 96, false);
     test_single_table(g_dir, EngramProviderMode::Direct, "q8_direct", EngramRowFormat::Q8_0, 96, false);
     test_split_tables(g_dir);
+    test_host_scales(g_dir);
+    test_resolve_mode();
     ::rmdir(g_dir.c_str());
 
     std::printf("engram_provider_test: %d checks, %d failures\n", g_checks, g_failures);

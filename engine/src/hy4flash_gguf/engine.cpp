@@ -711,6 +711,7 @@ int run_impl(int argc, char** argv) {
         return 2;
     }
 
+    fo.low_ram_direct = direct;
     std::vector<uint16_t> engram_scales;
     if (scale_file) {
         if (!direct || g.engram_table_type != 43) {
@@ -905,6 +906,8 @@ int run_impl(int argc, char** argv) {
     // of what it buys. The first step fills it; every step after reads it.
     DenseResidency dense;
     fo.dense = &dense;
+    dense.engram_scales = fo.engram_scales;
+    dense.engram_scale_rows = engram_scales.size();
     // ---- THE SAMPLER. Greedy by default, which is exactly what this engine did before it existed.
     SamplerConfig sc{};
     {

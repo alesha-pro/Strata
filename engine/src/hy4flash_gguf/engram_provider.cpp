@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -138,6 +139,7 @@ struct Table {
     EngramTableFile desc;
     Mapped rows;
     Mapped scales;
+    const uint16_t* scales_host = nullptr; ///< borrowed host BF16 scales, indexed by global row (wins over scales_path)
     bool has_scales = false;
     uint64_t end() const { return desc.row_base + desc.n_rows; }
 };
@@ -190,8 +192,11 @@ struct EngramRowProvider::Impl {
     bool reader_open = false;
     struct DirectTicket {
         ngram::PleReader::Ticket inner{};
-        std::vector<uint32_t> rows32;
-        std::unique_ptr<uint8_t[]> raw;
+        std::vector<uint32_t> rows32; ///< rows handed to PleReader (sorted order when `sorted`)
+        std::vector<uint32_t> perm;   ///< sorted position k holds request row perm[k]
+        std::unique_ptr<uint8_t[]> raw;     ///< rows as read (sorted order when `sorted`)
+        std::unique_ptr<uint8_t[]> ordered; ///< rows scattered back to request order (only when `sorted`)
+        bool sorted = false;
         const int64_t* ids = nullptr;
         int n_rows = 0;
         int head_dim = 0;
@@ -212,8 +217,14 @@ struct EngramRowProvider::Impl {
     void dequant_row(const Table& t, const uint8_t* src, uint64_t global_row, float* dst, int n) const {
         if (t.desc.format == EngramRowFormat::F8_E4M3) {
             if (t.has_scales) {
-                uint16_t bits;
-                std::memcpy(&bits, t.scales.ptr + (global_row - t.desc.row_base) * 2, 2);
+                const uint16_t bits = t.scales_host != nullptr ? t.scales_host[global_row]
+                                                               : [&] {
+                                                                     uint16_t b;
+                                                                     std::memcpy(&b, t.scales.ptr +
+                                                                                        (global_row - t.desc.row_base) * 2,
+                                                                                 2);
+                                                                     return b;
+                                                                 }();
                 const float s = engram_bf16_to_f32(bits);
                 if (avx2) engram_dequant_f8_e4m3_row_avx2(src, n, s, dst);
                 else engram_dequant_f8_e4m3_scaled_row(src, n, s, dst);
@@ -406,6 +417,19 @@ struct EngramRowProvider::Impl {
             dt->rows32[(size_t) i] =
                 (r >= 0 && (uint64_t) r < table_rows) ? (uint32_t) r : (uint32_t) table_rows;
         }
+        // Chunked prefill asks for thousands of random rows in one ticket. Sorting them by row id turns the
+        // O_DIRECT issue stream into ascending offsets, which is friendlier to the SSD and the page cache.
+        if (n_rows > 64) {
+            dt->sorted = true;
+            dt->perm.resize((size_t) n_rows);
+            for (int i = 0; i < n_rows; ++i) dt->perm[(size_t) i] = (uint32_t) i;
+            std::stable_sort(dt->perm.begin(), dt->perm.end(), [&](uint32_t a, uint32_t b) {
+                return dt->rows32[a] < dt->rows32[b];
+            });
+            std::vector<uint32_t> io_rows((size_t) n_rows);
+            for (int k = 0; k < n_rows; ++k) io_rows[(size_t) k] = dt->rows32[dt->perm[(size_t) k]];
+            dt->rows32.swap(io_rows);
+        }
         std::lock_guard<std::mutex> lk(ticket_mu);
         if (n_rows > 0) dt->inner = reader.issue(dt->rows32.data(), (size_t) n_rows, dt->raw.get());
         direct.emplace(tk.serial, dt);
@@ -452,10 +476,21 @@ struct EngramRowProvider::Impl {
             error = io_error.empty() ? "Engram provider: direct read failed" : io_error;
             return false;
         }
+        const Table& tab = tables[0];
+        if (dt->sorted) {
+            // Scatter from sorted read order back to request order so every downstream index line up with ids.
+            dt->ordered.reset(new uint8_t[(size_t) dt->n_rows * tab.desc.row_bytes]);
+            for (int k = 0; k < dt->n_rows; ++k) {
+                const uint32_t i = dt->perm[(size_t) k];
+                std::memcpy(dt->ordered.get() + (std::size_t) i * tab.desc.row_bytes,
+                            dt->raw.get() + (std::size_t) k * tab.desc.row_bytes, tab.desc.row_bytes);
+            }
+            dt->raw.reset();
+        }
+        const uint8_t* src_raw = dt->sorted ? dt->ordered.get() : dt->raw.get();
         if (threads() <= 1 || dt->n_rows < 64) {
             // Small batches (decode) decode inline; skipping the queue is cheaper than a wake-up.
             const auto start = Clock::now();
-            const Table& tab = tables[0];
             for (int i = 0; i < dt->n_rows; ++i) {
                 const int64_t row = dt->ids[i];
                 float* dst = dt->out + (std::size_t) i * (std::size_t) dt->head_dim;
@@ -463,7 +498,7 @@ struct EngramRowProvider::Impl {
                     std::memset(dst, 0, sizeof(float) * (std::size_t) dt->head_dim);
                     continue;
                 }
-                dequant_row(tab, dt->raw.get() + (std::size_t) i * tab.desc.row_bytes, (uint64_t) row, dst,
+                dequant_row(tab, src_raw + (std::size_t) i * tab.desc.row_bytes, (uint64_t) row, dst,
                             dt->head_dim);
             }
             unpack_ns.fetch_add(
@@ -471,7 +506,7 @@ struct EngramRowProvider::Impl {
                 std::memory_order_relaxed);
             return true;
         }
-        auto p = enqueue(dt->ids, dt->n_rows, dt->head_dim, dt->out, dt->raw.get(), &tables[0], dt);
+        auto p = enqueue(dt->ids, dt->n_rows, dt->head_dim, dt->out, src_raw, &tab, dt);
         return wait_pending(p, error);
     }
 
@@ -492,6 +527,36 @@ EngramProviderMode engram_provider_mode() {
         return EngramProviderMode::Off;
     }();
     return mode;
+}
+
+EngramProviderMode engram_provider_resolve_mode(uint64_t required_bytes, bool direct_weights) {
+    const char* v = std::getenv("STRATA_HY4_FLASH_ENGRAM_PROVIDER");
+    if (v == nullptr || v[0] == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "0") == 0)
+        return EngramProviderMode::Off;
+    if (std::strcmp(v, "ram") == 0) return EngramProviderMode::Ram;
+    if (std::strcmp(v, "direct") == 0) return EngramProviderMode::Direct;
+    if (std::strcmp(v, "auto") != 0 && std::strcmp(v, "1") != 0 && std::strcmp(v, "on") != 0)
+        return EngramProviderMode::Off;
+    if (direct_weights) return EngramProviderMode::Direct;
+    // Ram needs the table resident plus room for the rest of the process; fall back to Direct when it will not fit.
+    constexpr uint64_t kHeadroom = (uint64_t) 16 << 30;
+    if (required_bytes > std::numeric_limits<uint64_t>::max() - kHeadroom) return EngramProviderMode::Direct;
+    uint64_t avail = 0;
+    bool have_avail = false;
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f) != nullptr) {
+            unsigned long long kb = 0;
+            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                avail = (uint64_t) kb * 1024u;
+                have_avail = true;
+                break;
+            }
+        }
+        std::fclose(f);
+    }
+    if (!have_avail) return EngramProviderMode::Ram;
+    return avail >= required_bytes + kHeadroom ? EngramProviderMode::Ram : EngramProviderMode::Direct;
 }
 
 const char* engram_provider_mode_name(EngramProviderMode mode) {
@@ -559,6 +624,13 @@ bool EngramRowProvider::open(const std::vector<EngramTableFile>& tables_in, int 
                 error = "Engram provider: scales byte size overflow";
                 break;
             }
+            if (options.scales_host != nullptr && d.format == EngramRowFormat::F8_E4M3 &&
+                (options.scales_rows == 0 || d.row_base + d.n_rows > options.scales_rows)) {
+                error = "Engram provider: supplied host scales do not cover the table (" +
+                        std::to_string(d.row_base + d.n_rows) + " rows need " + std::to_string(options.scales_rows) +
+                        ")";
+                break;
+            }
         }
         if (!error.empty()) break;
         if (options.mode == EngramProviderMode::Direct) {
@@ -578,7 +650,10 @@ bool EngramRowProvider::open(const std::vector<EngramTableFile>& tables_in, int 
             if (!t.rows.map(d.path, d.offset, d.n_rows * (uint64_t) d.row_bytes, options.lock, options.prefetch,
                             random, error))
                 break;
-            if (!d.scales_path.empty()) {
+            if (options.scales_host != nullptr && d.format == EngramRowFormat::F8_E4M3) {
+                t.scales_host = options.scales_host;
+                t.has_scales = true;
+            } else if (!d.scales_path.empty()) {
                 if (!t.scales.map(d.scales_path, d.scales_offset, d.n_rows * 2, options.lock, options.prefetch,
                                   random, error))
                     break;
