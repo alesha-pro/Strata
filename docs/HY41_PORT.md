@@ -139,6 +139,18 @@ all 120,832 logits for every position, computes KL from the CPU
 distribution to the GPU distribution and requires mean KL below 1e-4.
 It also prints maximum KL and both sets of top-1 IDs.
 
+Maya-S has a separate precision check for the FP32 CPU oracle. Add
+`--hy41-teacher-fp32` to **both** the batched logits and trace commands
+and use `STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR=1` in place of expert-major
+packing. This path uses FP32 KV, dequantized dense SGEMM and native
+IQ2_XXS and IQ3_XXS projections without Q8 or FP16 activation rounding.
+It requires the SM86 MoE build. The optional `--hy41-states states.f32`
+with `--hy41-all-logits` stores up to 16 tokens as [42,T,4,3072]. Pass
+`--states states.f32` to the checker with the corresponding 16-token
+oracle to report relative L2 per block. Report FP32 and fast-mode
+results separately. Only export a trace from a mode that passed the check.
+The FP32 teacher is unavailable for serving or speculative verification.
+
 ```sh
 STRATA_HY4_FLASH_PREFILL_EXPERT_MAJOR=1 STRATA_HY4_FLASH_PREFILL_CHUNK=1024 \
   STRATA_HY4_FLASH_PREFILL_SUPERCHUNK=5120 STRATA_HY41_TRACE_DIR="$TRACE" \
