@@ -247,8 +247,6 @@ double bench_ms(cudaStream_t s, int warmup, int iters, const std::function<void(
 // ===========================================================================
 // PART 1: Exact Q8/Q6/Q4 Bound-and-Recheck LM Head 0-ULP Verification
 // ===========================================================================
-// Exercise both ring destinations at a prefix, a wrap and a rewind using
-// the same executable graph. The reference stages the two matvecs separately.
 void test_sharded_head(cudaStream_t s, int ranks) {
     REQUIRE(ranks == 2 || ranks == 4, "TP head test needs two or four visible ranks");
     peer::Word* probe[4]{};
@@ -325,8 +323,10 @@ void test_sharded_head(cudaStream_t s, int ranks) {
     }
 }
 
+// Exercise both ring destinations at a prefix, a wrap and a rewind using
+// the same executable graph. The reference stages the two matvecs separately.
 void test_compact_mla(cudaStream_t s) {
-    constexpr int D = 256, M = 8;
+    constexpr int D = 512, H = 2, M = 8;
     std::mt19937 rng(93);
     std::normal_distribution<float> nd(0.f, 0.08f);
     auto values = [&](int n) {
@@ -340,8 +340,16 @@ void test_compact_mla(cudaStream_t s) {
     x.put(values(M * D));
     norm.put(std::vector<float>(512, 1.f));
     const void* kv = weights.as<char>() + own::mmvq_weight_bytes(own::kTypeQ6_K, D, D);
-    const auto size = mla_project_scratch_bytes(D, D, 512, D, 64, 1, M);
+    const auto size = mla_project_scratch_bytes(D, D, 512, D / H, 64, H, M);
     DevBuf refbuf(size), buf(size);
+    const auto wk = pack_weights(own::kTypeQ8_0, values(192 * 512 * H), 192, 512 * H);
+    DevBuf key(wk.size()), ref_sc(mla_absorb_scratch_bytes(192, M, H)), got_sc(ref_sc.n);
+    DevBuf absorbed(M * H * 512 * 4), check(absorbed.n), ids(M * H * 4);
+    key.put(wk);
+    std::vector<int> index(M * H);
+    for (int i = 0; i < M * H; ++i) index[i] = i / M;
+    ids.put(index);
+    const MlaPerQuery pq{nullptr, ids.as<int>()};
     std::string err;
     KvCache ref, got;
     for (auto* c : {&ref, &got}) {
@@ -352,9 +360,12 @@ void test_compact_mla(cudaStream_t s) {
     CK(cudaStreamSynchronize(s));
     auto project = [&](MlaProjected& pj, int layer, bool compact) {
         mla_project(x.as<float>(), weights.p, 14, norm.as<float>(), weights.p, 14, kv, 14,
-                    norm.as<float>(), D, D, 512, D, 64, 1, M, pos.as<int>(), 1e-6f, 10000.f,
+                    norm.as<float>(), D, D, 512, D / H, 64, H, M, pos.as<int>(), 1e-6f, 10000.f,
                     compact ? buf.p : refbuf.p, pj, compact ? input : MatIn{}, s, {},
-                    compact ? &got : nullptr, layer, pos.as<int>());
+                    compact ? &got : nullptr, layer, pos.as<int>(), compact ? got_sc.p : nullptr);
+        mla_absorb(pj.q, key.p, own::kTypeQ8_0, D / H, 192, 512, H, M,
+                   compact ? absorbed.as<float>() : check.as<float>(), compact ? got_sc.p : ref_sc.p,
+                   s, &pq, pj.nope_q8);
     };
     auto same = [](const void* a, const void* b, int at, int bytes) {
         std::vector<unsigned char> x(bytes), y(bytes);
@@ -369,7 +380,7 @@ void test_compact_mla(cudaStream_t s) {
         CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
         project(pj, layer, true);
         CK(cudaStreamEndCapture(s, &graph));
-        REQUIRE(pj.appended, "compact append was not selected");
+        REQUIRE(pj.appended && pj.nope_q8, "compact append was not selected");
         CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
         CK(cudaGraphDestroy(graph));
         for (int at : {0, 4093, 4089}) {
@@ -380,9 +391,12 @@ void test_compact_mla(cudaStream_t s) {
             project(expected, layer, false);
             REQUIRE(kv_cache_append(ref, layer, at, expected.kv_cmpr, expected.k_pe, M, err, s),
                     "compact reference append: %s", err.c_str());
+            CK(cudaMemsetAsync(got_sc.p, 0xff, got_sc.n, s));
             CK(cudaGraphLaunch(exec, s));
             CK(cudaStreamSynchronize(s));
             REQUIRE(same(expected.q, pj.q, 0, M * D * 4), "compact query mismatch");
+            REQUIRE(same(expected.q_pe, pj.q_pe, 0, M * H * 64 * 4), "compact Q RoPE mismatch");
+            REQUIRE(same(check.p, absorbed.p, 0, absorbed.n), "compact Q8 absorption mismatch");
             for (int p : positions) {
                 int slot = p & (got.cap_of(layer) - 1);
                 REQUIRE(same(ref.kv_cmpr[layer], got.kv_cmpr[layer], slot, 544) &&

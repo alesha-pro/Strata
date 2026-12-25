@@ -15,6 +15,7 @@
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #include "own/device.hpp"
+#include "own/act_quant.cuh"
 #ifdef STRATA_HY41_SM86_MOE
 #include "own/hy41_hybrid.hpp"
 #endif
@@ -381,7 +382,7 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
                  int q_lora, int kv_lora, int qk_head, int n_rot, int n_head, int n_tok,
                  const int32_t* positions, float rms_eps, float rope_base, void* scratch, MlaProjected& out,
                  const MatIn& cur_in,
-                 void* stream, ImageRope image, KvCache* cache, int layer, const int32_t* append_at) {
+                 void* stream, ImageRope image, KvCache* cache, int layer, const int32_t* append_at, void* absorb_q8) {
     if (cur == nullptr || wq_a == nullptr || wq_b == nullptr || wkv_a_mqa == nullptr || q_a_norm == nullptr ||
         kv_a_norm == nullptr || positions == nullptr || scratch == nullptr || stream == nullptr)
         throw std::invalid_argument("mla_project: a stream and non-null buffers");
@@ -441,18 +442,21 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
     // The rope half is channels [qk_head - n_rot, qk_head) of each head. Gathered contiguous first, which is
     // the shape the reference's roped view comes out as.
     const int nope = qk_head - n_rot;
-    rope_norm(out.q, out.q_pe, n_rot, n_rot, n_head, n_tok, positions, rope_base, stream, qk_head, nope, image);
+    out.appended = compact && cache && cache->q8 && layer >= 0 && layer < cache->n_blocks &&
+                   append_at && !image.axes && kv_lora == 512 && n_rot == 64 &&
+                   cache->kv_lora == kv_lora && cache->n_rot == n_rot;
+    out.nope_q8 = out.appended && nope == 192 && n_tok <= 8 ? absorb_q8 : nullptr;
+    if (!out.nope_q8)
+        rope_norm(out.q, out.q_pe, n_rot, n_rot, n_head, n_tok, positions, rope_base, stream, qk_head, nope, image);
 
     // ---- kv: one projection giving the latent and the rope part side by side. The same `cur` as the q
     // half, so the same Q8 - but `q8` now holds q_resid's, hence `curq` and not `q8`.
     if (cur_in.q8 == nullptr)
         cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteKVA);
     if (!joined) mat_apply(cur_im, wkv_a_mqa_type, wkv_a_mqa, kv_pe, n_embd, kv_width, n_tok, stream, kSiteKVA);
-    out.appended = compact && cache && cache->q8 && layer >= 0 && layer < cache->n_blocks &&
-                   append_at && !image.axes && kv_lora == 512 && n_rot == 64 &&
-                   cache->kv_lora == kv_lora && cache->n_rot == n_rot;
     if (out.appended) {
-        append_latent(*cache, layer, kv_pe, kv_a_norm, positions, append_at, n_tok, rms_eps, rope_base, stream);
+        append_latent(*cache, layer, kv_pe, kv_a_norm, positions, append_at, n_tok, rms_eps, rope_base, stream,
+                      n_head, out.q, out.q_pe, out.nope_q8 ? absorb_q8 : nullptr);
         out.kv_cmpr = out.k_pe = nullptr;
         return;
     }
@@ -542,7 +546,7 @@ std::size_t mla_absorb_scratch_bytes(int nope, int n_tok, int n_head) {
 }
 
 void mla_absorb(const float* q, const void* wk_b, int wk_b_type, int qk_head, int nope, int kv_lora,
-                int n_head, int n_tok, float* out, void* scratch, void* stream, const MlaPerQuery* per_query) {
+                int n_head, int n_tok, float* out, void* scratch, void* stream, const MlaPerQuery* per_query, const void* nope_q8) {
     if (q == nullptr || wk_b == nullptr || out == nullptr || scratch == nullptr || stream == nullptr)
         throw std::invalid_argument("mla_absorb: a stream and non-null buffers");
     if (qk_head <= 0 || nope <= 0 || nope > qk_head || kv_lora <= 0 || n_head <= 0 || n_tok <= 0)
@@ -551,20 +555,23 @@ void mla_absorb(const float* q, const void* wk_b, int wk_b_type, int qk_head, in
     char* p = static_cast<char*>(scratch);
     float* gathered = reinterpret_cast<float*>(p);
     p += ((std::size_t) nope * n_tok * n_head * sizeof(float) + 15) & ~(std::size_t) 15;
-    void* q8 = static_cast<void*>(p);
+    void* work_q8 = static_cast<void*>(p);
     p += ((std::size_t) n_head * n_tok * own::act_size(nope, 1) + 15) & ~(std::size_t) 15;
     void* gsc = static_cast<void*>(p);   // the batched per-head product's, sized above
 
-    // Respect the query and weight strides when indexing the per-head projections.
-    launch_pdl(gather_heads_k, grid_for((long long) nope * n_head * n_tok), kBlock, 0,
-               static_cast<cudaStream_t>(stream), q, gathered, qk_head, 0, nope, n_head, n_tok);
-    if (teacher_fp32)
-        return teacher_product(wk_b_type, wk_b, gathered, out, nope, kv_lora, n_tok, n_head, stream);
+    const bool staged = nope_q8 && (per_query || n_tok == 1) && !teacher_fp32 && own::mmvq_supported(wk_b_type);
+    const void* q8 = staged ? nope_q8 : work_q8;
+    if (!staged) {
+        launch_pdl(gather_heads_k, grid_for((long long) nope * n_head * n_tok), kBlock, 0,
+                   static_cast<cudaStream_t>(stream), q, gathered, qk_head, 0, nope, n_head, n_tok);
+        if (teacher_fp32)
+            return teacher_product(wk_b_type, wk_b, gathered, out, nope, kv_lora, n_tok, n_head, stream);
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
-    if (!per_query && flash86::product(wk_b, wk_b_type, gathered, out, nope, kv_lora,
-                                       n_head, n_tok, static_cast<cudaStream_t>(stream))) return;
+        if (!per_query && flash86::product(wk_b, wk_b_type, gathered, out, nope, kv_lora,
+                                           n_head, n_tok, static_cast<cudaStream_t>(stream))) return;
 #endif
-    quantize_cols(gathered, q8, nope, n_head * n_tok, stream);
+        quantize_cols(gathered, work_q8, nope, n_head * n_tok, stream);
+    }
 
     const std::size_t head_stride = wk_b_type == 30 ? (std::size_t) nope * kv_lora * 2 :
         own::mmvq_weight_bytes(wk_b_type, nope, kv_lora);
@@ -584,7 +591,7 @@ void mla_absorb(const float* q, const void* wk_b, int wk_b_type, int qk_head, in
     // Each head uses its own matrix and activation.
     const std::size_t gq = grouped_mmq_scratch_bytes(wk_b_type, nope, n_head, n_tok);
     const bool grouped_batched =
-        gq != 0 && gq <= grouped_mmq_scratch_bytes(12, nope, n_head, n_tok) &&
+        !staged && gq != 0 && gq <= grouped_mmq_scratch_bytes(12, nope, n_head, n_tok) &&
         grouped_product_mmq(wk_b, wk_b_type, head_stride, gathered, nope, kv_lora, n_head, n_tok, out, gsc,
                             gq, stream);
     if (n_tok > 8) {

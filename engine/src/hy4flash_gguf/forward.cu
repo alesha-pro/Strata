@@ -6906,13 +6906,6 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                    1. * n_head * (q_lora * qk_head + nope * kv_lora);
             profile::start("qkv_a_proj", stream, 2. * nt * weights);
         }
-        MlaProjected pj{};
-        if (profile) profile->project.mark(stream);
-        mla_project(reduced.as<float>(), qa.p, qa.type, qan.as<float>(), qb.p, qb.type, kvm.p, kvm.type,
-                    kvn.as<float>(), n_embd, q_lora, kv_lora, qk_head, n_rot, n_head, nt,
-                    query_pos, rms_eps, rope_base, p_sc.p, pj, cur_in, stream, opt.picture ? opt.picture->rope : ImageRope{},
-                    opt.ragged ? nullptr : opt.cache, il, d_len.as<int32_t>());
-        probe("mla_project");
         // Peer staging uses physical positions and cannot convey per-query ancestor masks.
         const bool shard_heads = !opt.ragged && !tree_mask && wk.team && opt.cache && kv_format(*opt.cache) == kKvQ8 &&
             (peer::attention_mode() & (nt > kWindowTokens ? 1 : 2)) && !opt.picture &&
@@ -6921,6 +6914,15 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             (pq_merged || !per_query) && nt <= std::max(9, std::min(4096, prefill_compute_chunk())) &&
             (window ? opt.cache->is_swa_ring(il) : !opt.cache->is_dsa_tiered(il)) &&
             !opt.on_attn && !opt.teacher_state && !opt.poison_scratch;
+        MlaProjected pj{};
+        if (profile) profile->project.mark(stream);
+        mla_project(reduced.as<float>(), qa.p, qa.type, qan.as<float>(), qb.p, qb.type, kvm.p, kvm.type,
+                    kvn.as<float>(), n_embd, q_lora, kv_lora, qk_head, n_rot, n_head, nt,
+                    query_pos, rms_eps, rope_base, p_sc.p, pj, cur_in, stream, opt.picture ? opt.picture->rope : ImageRope{},
+                    opt.ragged ? nullptr : opt.cache, il, d_len.as<int32_t>(),
+                    !shard_heads && !teacher_fp32 && (pq_merged || nt == 1) && own::mmvq_supported(kb.type)
+                        ? a_sc.p : nullptr);
+        probe("mla_project");
         if (shard_heads) {
             // Each rank absorbs only the heads it will score below.
         } else if (grouped_slots) {
@@ -6930,14 +6932,14 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         } else if (pq_merged) {
             // [kv_lora, nt, n_head], the batched layout, which is what the per-query attention reads.
             mla_absorb(pj.q, kb.p, kb.type, qk_head, nope, kv_lora, n_head, nt, absorbed.as<float>(), a_sc.p,
-                       stream, &pq_meta);
+                       stream, &pq_meta, pj.nope_q8);
         } else if (per_query) {
             for (int j = 0; j < nt; ++j)
                 mla_absorb(pj.q + (std::size_t) j * qk_head * n_head, kb.p, kb.type, qk_head, nope, kv_lora,
                            n_head, 1, absorbed.as<float>() + (std::size_t) j * kv_lora * n_head, a_sc.p, stream);
         } else {
             mla_absorb(pj.q, kb.p, kb.type, qk_head, nope, kv_lora, n_head, nt, absorbed.as<float>(), a_sc.p,
-                       stream);
+                       stream, nullptr, pj.nope_q8);
         }
         if (profile) profile->project.mark(stream);
         if (profile::active) profile::stop(stream);

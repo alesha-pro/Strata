@@ -33,6 +33,7 @@ std::size_t mla_project_scratch_bytes(int n_embd, int q_lora, int kv_lora, int q
 
 struct KvCache;
 struct MlaProjected {
+    const void* nope_q8 = nullptr; ///< optional head-major image staged in absorb scratch
     bool appended = false;      ///< direct Q8 append, kv_cmpr and k_pe unused
     float* q = nullptr;         ///< [qk_head * n_head, nt]; each head's nope part at offset 0, rope at `nope`
     float* q_pe = nullptr;      ///< [n_rot, n_head, nt], roped
@@ -50,7 +51,7 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
                  const int32_t* positions, float rms_eps, float rope_base, void* scratch, MlaProjected& out,
                  const MatIn& cur_in,
                  void* stream, ImageRope image = {}, KvCache* cache = nullptr, int layer = -1,
-                 const int32_t* append_at = nullptr);
+                 const int32_t* append_at = nullptr, void* absorb_q8 = nullptr);
 
 /// Absorb the per-head key projection into the query before scoring compressed keys.
 struct MlaPerQuery {
@@ -69,7 +70,7 @@ void mla_per_query_meta(const int32_t* d_len, int32_t* n_kv, int32_t* head_of, i
 
 void mla_absorb(const float* q, const void* wk_b, int wk_b_type, int qk_head, int nope, int kv_lora,
                 int n_head, int n_tok, float* out, void* scratch, void* stream,
-                const MlaPerQuery* per_query = nullptr);
+                const MlaPerQuery* per_query = nullptr, const void* nope_q8 = nullptr);
 
 /// Scratch for one mla_absorb call: the Q8_1 staging of one head's nope rows.
 std::size_t mla_absorb_scratch_bytes(int nope, int n_tok, int n_head);
