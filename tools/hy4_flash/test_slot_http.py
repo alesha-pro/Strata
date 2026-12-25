@@ -15,6 +15,23 @@ from slot_http import Server  # noqa: E402
 
 
 class Slots(unittest.TestCase):
+    def test_slot_draft_options(self):
+        worker = """
+line = input()
+assert line.startswith("SLOT 1 GEN 2 ") and line.endswith(" dfly_max=1 dfly_window=fixed 23")
+print("SLOT 1 DONE 2 1 0 0 length 0 0 0", flush=True)
+"""
+        with subprocess.Popen([sys.executable, "-c", worker], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as p:
+            with Server(p, 2) as server:
+                args = dict(ids=[23], max_tokens=2)
+                for opt in [dict(dfly_max=True), dict(dfly_max=8), dict(dfly_window="fixed\nQUIT")]:
+                    with self.assertRaises(ValueError):
+                        server.engine.submit({**args, **opt})
+                q = server.engine.submit(dict(args, dfly_max=1, dfly_window="fixed"))
+                self.assertTrue(q.get(timeout=5).startswith("DONE 2 "))
+                self.assertEqual(p.wait(timeout=5), 0)
+
     def test_interleaved(self):
         worker = """
 import sys

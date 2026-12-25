@@ -131,6 +131,10 @@ python3 tools/hy4_flash/session_probe.py --mode batch --ids corpus.ids --slots 1
 The commands inherit the placement and Engram shard from the environment.
 Add `--transition` before `--` and the DFly options to the worker command
 to test reactivation when one request finishes first.
+Use `--resume-k 1` to cap the surviving request at one neural draft.
+Both the native and HTTP requests accept `dfly_max` (1 through the worker
+limit) and `dfly_window` (fixed or confidence). These settings follow the
+request when other slots finish. Suffix copies have a separate limit.
 
 For ragged groups, `STRATA_HY4_FLASH_VERIFY_PQ_MERGED=1` can share the
 key and value head matrix products across rows. Each row still uses its

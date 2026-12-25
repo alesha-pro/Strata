@@ -54,9 +54,20 @@ class Engine:
             raise ValueError("invalid input IDs")
         if type(count) is not int or not 0 < count <= 1048576:
             raise ValueError("invalid max_tokens")
-        line = "GEN %d temperature=0 ignore_eos=%d cache_prompt=%d ckpt=%d %s\n" % (
+        draft = ""
+        if "dfly_max" in body:
+            k = body["dfly_max"]
+            if type(k) is not int or not 1 <= k <= 7:
+                raise ValueError("invalid dfly_max")
+            draft += f" dfly_max={k}"
+        if "dfly_window" in body:
+            window = body["dfly_window"]
+            if window not in ("fixed", "confidence"):
+                raise ValueError("invalid dfly_window")
+            draft += f" dfly_window={window}"
+        line = "GEN %d temperature=0 ignore_eos=%d cache_prompt=%d ckpt=%d%s %s\n" % (
             count, bool(body.get("ignore_eos")), bool(body.get("cache_prompt", True)),
-            bool(body.get("keep_turn", True)), ",".join(map(str, ids)))
+            bool(body.get("keep_turn", True)), draft, ",".join(map(str, ids)))
         with self.lock:
             if self.closed or len(self.waiting) >= self.slots:
                 return None

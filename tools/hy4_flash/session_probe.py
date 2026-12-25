@@ -4,10 +4,11 @@ import json
 import time
 
 
-def request(port, ids, count, reuse=True, barrier=None, *, keep_turn=True):
-    body = json.dumps(dict(ids=ids, max_tokens=count, cache_prompt=reuse, ignore_eos=True,
-                           keep_turn=keep_turn),
-                      separators=(",", ":")).encode()
+def request(port, ids, count, reuse=True, barrier=None, *, keep_turn=True, dfly_max=None):
+    payload = dict(ids=ids, max_tokens=count, cache_prompt=reuse, ignore_eos=True, keep_turn=keep_turn)
+    if dfly_max is not None:
+        payload["dfly_max"] = dfly_max
+    body = json.dumps(payload, separators=(",", ":")).encode()
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=900)
     start = time.monotonic_ns()
     if barrier:
@@ -110,7 +111,7 @@ def batch(port, ids, widths=(1, 2, 4, 8, 16), count=16, depth=64, reference=None
         raise RuntimeError(f"greedy mismatch at widths {failed}")
 
 
-def transition(port, prompts, references, short=4):
+def transition(port, prompts, references, short=4, *, dfly_max=None):
     """Two simultaneous requests. The longer one must offer drafts after compaction."""
     import concurrent.futures
     import threading
@@ -120,7 +121,8 @@ def transition(port, prompts, references, short=4):
     barrier = threading.Barrier(2, timeout=60)
     counts = [short, len(references[1])]
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
-        jobs = [pool.submit(request, port, p, n, False, barrier) for p, n in zip(prompts, counts)]
+        jobs = [pool.submit(request, port, p, n, False, barrier,
+                            dfly_max=dfly_max if n > short else None) for p, n in zip(prompts, counts)]
         results = [j.result() for j in jobs]
     offers = [int(r["done"].split()[-2]) for r in results]
     exact = [r["ids"] == ref[:n] for r, ref, n in zip(results, references, counts)]
@@ -192,6 +194,7 @@ def main():
     parser.add_argument("--new", type=int, default=128, help="additional prompt tokens in snap mode")
     parser.add_argument("--slots", type=int, help="total sessions including the live one")
     parser.add_argument("--transition", action="store_true", help="also check resuming DFly after compaction")
+    parser.add_argument("--resume-k", type=int, choices=range(1, 8), help="draft cap for the surviving request")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     options = parser.parse_args()
     cmd = options.command[1:] if options.command[:1] == ["--"] else options.command
@@ -205,6 +208,8 @@ def main():
         parser.error("check depth, slot count, additional token count and output count")
     if options.transition and (snap or count < 7 or "dfly" not in cmd):
         parser.error("--transition requires batch mode, --draft dfly and at least 7 tokens")
+    if options.resume_k and not options.transition:
+        parser.error("--resume-k requires --transition")
     ids = list(map(int, options.ids.read_text().replace(",", " ").split()))
     if len(ids) < depth + (options.new if snap else 14 * (slots-1)) or (snap and depth % 4):
         parser.error("need enough corpus IDs and a pool-aligned snap depth")
@@ -233,7 +238,7 @@ def main():
                         widths = sorted({w for w in (1, 2, 4, 8, 16, slots) if w <= slots})
                         batch(http.server_port, ids, widths, count, depth, lambda q, _: refs[tuple(q)])
                         if options.transition:
-                            transition(http.server_port, prompts[:2], first)
+                            transition(http.server_port, prompts[:2], first, dfly_max=options.resume_k)
                 finally:
                     http.shutdown()
         finally:

@@ -7,6 +7,8 @@ struct DecodeSlot {
     std::vector<int32_t> ids;
     std::string id;
     SamplerConfig config;
+    int draft_max = 0;
+    DflyWindow draft_window = DflyWindow::fixed;
     std::unique_ptr<Sampler> sampler;
     std::chrono::steady_clock::time_point start;
     int prompt = 0, count = 0, limit = 0;
@@ -25,6 +27,7 @@ struct DecodeSlot {
     }
 
     void finish(const char* reason) {
+        if (profile::active) profile::flush();
         if (admitting) admission(reason, false);
         else if (native)
             std::printf("BDONE %s %d %s %.1f drafts=%ld:%ld\n", id.c_str(), count, reason,
@@ -104,6 +107,8 @@ bool serve_slots(const ServeState& s, Lines& in, int capacity, std::string& firs
         const auto command = (native ? "GEN " : "") + line.substr(split + 1);
         if (!parse_gen(command, limit, sc, keep, reuse, ignore, ids, k, window, err))
             return reject(err.c_str());
+        if (k > s.dfly_k_max || (!s.dfly && window != s.dfly_window))
+            return reject("requested DFly window exceeds the configured drafter");
         if (ids.size() + size_t(limit) > size_t(s.max_context) ||
             std::any_of(ids.begin(), ids.end(), [&](int t){ return t < 0 || t >= s.vocab; }))
             return reject("token or context out of range");
@@ -130,6 +135,8 @@ bool serve_slots(const ServeState& s, Lines& in, int capacity, std::string& firs
         a.start = std::chrono::steady_clock::now();
         if (ignore) sc.excluded_token = s.g->eos_token_id;
         a.config = sc;
+        a.draft_max = k;
+        a.draft_window = window;
         a.sampler = std::make_unique<Sampler>(sc);
         a.ids = std::move(ids);
         a.prompt = int(a.ids.size());
@@ -168,8 +175,8 @@ bool serve_slots(const ServeState& s, Lines& in, int capacity, std::string& firs
         DflyRequest r;
         r.prompt = &prompt;
         r.max_new = a.limit - a.count;
-        r.k_max = s.dfly_k_max;
-        r.window = s.dfly_window;
+        r.k_max = a.draft_max;
+        r.window = a.draft_window;
         r.stop_tokens = a.ignore_eos ? &no_stops : &s.stop_tokens;
         r.sampler = a.config;
         r.draft_path = *s.dfly_model;
