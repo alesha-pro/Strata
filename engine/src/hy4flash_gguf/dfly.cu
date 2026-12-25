@@ -4,6 +4,7 @@
 #include "strata/hy4flash_gguf/attention.hpp"
 #include "strata/hy4flash_gguf/forward.hpp"
 #include "strata/hy4flash_gguf/geometry.hpp"
+#include "strata/hy4flash_gguf/head_screen.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/hy4flash_gguf/mat.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -235,10 +236,12 @@ struct DflyDrafter::Impl {
     float* lc_logits = nullptr;
     float *c_in = nullptr, *cg = nullptr, *cu = nullptr, *c_delta = nullptr, *h_corr = nullptr, *logits = nullptr,
           *conf = nullptr;
+    own::HeadScreenIndex head_screen;
 
     ~Impl() { release_binding(); if (arena) cudaFree(arena); }
 
     void release_binding() {
+        head_screen.release();
         if (stream) { cudaStreamSynchronize(stream); cudaStreamDestroy(stream); stream = nullptr; }
         for (auto& pair : graphs) for (auto& g : pair) {
             if (g.exec) cudaGraphExecDestroy(g.exec);

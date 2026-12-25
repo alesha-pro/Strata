@@ -37,6 +37,7 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #include "peer_team.hpp"
 #include "strata/core/host_graph_launch.hpp"
 #include "strata/hy4flash_gguf/attention.hpp"
+#include "strata/hy4flash_gguf/head_screen.hpp"
 #include "strata/hy4flash_gguf/window.hpp"
 #include "strata/hy4flash_gguf/round_state.hpp"
 #include "strata/hy4flash_gguf/mtp.hpp"
@@ -615,6 +616,17 @@ bool graphs_enabled() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_GRAPHS");
         return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+/// STRATA_HY4_FLASH_PERSISTENT_GRAPH=1 enables persistent stream + pinned host staging + multi-bucket
+/// whole-pass CUDA Graphs across M=1..8 (including embed_tokens_dev, dynamic vram_slot, SWA/DSA device
+/// pointers, and no invalidation on M switch or Turn-2 base_pos==0). Opt-in; default off.
+bool persistent_graph_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_PERSISTENT_GRAPH");
+        return v != nullptr && std::atoi(v) != 0;
     }();
     return on;
 }
@@ -3306,6 +3318,26 @@ struct DenseResidency::Work {
             g = {};
         }
     }
+    // Opt-in persistent multi-bucket whole-pass CUDA graphs (M=1..8 x engaged={0,1}).
+    // Survives M switches (M=1 <-> 4 <-> 8) and Turn-2 resets (base_pos==0) via pre-reserved scratch,
+    // device-side embed_tokens_dev, dynamic vram_slot pointers, and device-side SWA/DSA offsets.
+    static constexpr int kPersistentMaxM = 8;
+    std::array<VerifyGraph, (kPersistentMaxM + 1) * 2> persistent_graphs{};
+    uint64_t persistent_scratch_generation = 0;
+    std::vector<const void*> persistent_addresses;
+    std::vector<int> persistent_shape;
+    bool persistent_prewarmed = false;
+    cudaStream_t persistent_stream = nullptr;
+    int32_t* pinned_meta = nullptr; // [tokens(8), pos(8), len(2), pad(6)] pinned host staging
+    Buf d_tokens_fixed;             // [8] device token IDs for in-graph embed_tokens_dev
+    Buf router_fused_sc;            // dedicated zero-initialized scratch for fused single-launch router
+    own::HeadScreenIndex head_screen;
+    void invalidate_persistent_graphs() {
+        for (auto& g : persistent_graphs) {
+            if (g.exec) cudaGraphExecDestroy(g.exec);
+            g = {};
+        }
+    }
     /// Capture only after dense uploads finish and device pointers are stable.
     bool warm = false;
     /// Pinned staging for one pass's position/length metadata: async uploads on the compute stream
@@ -3334,6 +3366,10 @@ struct DenseResidency::Work {
         invalidate_window_graphs();
         invalidate_token_graph();
         invalidate_verify_graphs();
+        invalidate_persistent_graphs();
+        head_screen.release();
+        if (pinned_meta) { cudaFreeHost(pinned_meta); pinned_meta = nullptr; }
+        if (persistent_stream) { cudaStreamDestroy(persistent_stream); persistent_stream = nullptr; }
         for (cudaGraphExec_t g : attn_graph)
             if (g != nullptr) cudaGraphExecDestroy(g);
     }
@@ -3473,6 +3509,7 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
             wk.invalidate_token_graph();for(auto& graph:wk.attn_graph)if(graph){cudaGraphExecDestroy(graph);graph=nullptr;}
             wk.invalidate_window_graphs();
             wk.invalidate_verify_graphs();
+            wk.invalidate_persistent_graphs();
             const auto graph_end=std::chrono::steady_clock::now();
             wk.spec_warm_nt=0;
             wk.async_primed=false;
@@ -4135,6 +4172,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     };
     // The pass runs on the residency's persistent stream when there is one; only the stateless
     // per-call path still makes and destroys its own.
+    const bool want_persistent_stream = persistent_graph_enabled() && opt.dense != nullptr;
+    if (want_persistent_stream && opt.dense->work == nullptr) opt.dense->work = new DenseResidency::Work();
     cudaStream_t stream{};
     bool stream_owned_pass = false;
     if (opt.dense != nullptr && opt.dense->work != nullptr) {
@@ -4151,6 +4190,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         stream_owned_pass = true;
     }
+    }
     struct ForwardStreamScope {
         cudaStream_t previous;
         explicit ForwardStreamScope(cudaStream_t s) : previous(g_forward_stream_tls) { g_forward_stream_tls = s; }
@@ -4158,6 +4198,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     } stream_scope(stream);
     struct StreamGuard {
         cudaStream_t s;
+        bool owns = true;
         DenseResidency* packed_owner = nullptr;
         int exceptions = std::uncaught_exceptions();
         bool verify_barrier = false, completed = false, destroy_stream = true;
@@ -4281,6 +4322,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         opt.dfly != nullptr && opt.dfly->mode == DflyCapture::Mode::verify_window && nt >= 1 && nt <= DflyDrafter::kMaxK + 1 &&
         res != nullptr && opt.cache != nullptr && kv_format(*opt.cache) != kKvF32 && !g_layer_major &&
         !opt.on_block && !opt.on_attn && !opt.on_routing && !opt.teacher_state && !pt && !opt.poison_scratch;
+    const bool persistent_prepare = persistent_graph_enabled() && graphs_enabled() &&
+        nt >= 1 && nt <= DenseResidency::Work::kPersistentMaxM &&
+        res != nullptr && opt.cache != nullptr && kv_format(*opt.cache) != kKvF32 && !g_layer_major &&
+        !opt.picture && (opt.dfly == nullptr || opt.dfly->mode == DflyCapture::Mode::verify_window) &&
+        !opt.on_block && !opt.on_attn && !opt.on_routing && !opt.teacher_state && !pt && !opt.poison_scratch;
     if (base_pos == 0) wk.invalidate_verify_graphs();
     static const int cpu_requested=[] {
         const char* e=std::getenv("STRATA_HY4_FLASH_CPU_MISS_MAX");return e?std::atoi(e):0;
@@ -4371,6 +4417,49 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // Cached positions are absolute. Initialize the position table once to capacity.
     const int n_kv = opt.cache != nullptr ? opt.cache->len + nt : nt;
     const int kv_stride = opt.cache != nullptr ? opt.cache->max_tokens : n_kv;
+    if (persistent_prepare) {
+        if (!wk.pinned_meta) {
+            if (cudaHostAlloc(&wk.pinned_meta, 24 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+                err = "forward_prefill: pinned metadata allocation failed";
+                return false;
+            }
+        }
+        if (!wk.d_tokens_fixed.p) {
+            wk.d_tokens_fixed = Buf(DenseResidency::Work::kPersistentMaxM * sizeof(int32_t));
+            if (!wk.d_tokens_fixed.p) {
+                err = "forward_prefill: fixed token buffer allocation failed";
+                return false;
+            }
+        }
+        if (!wk.persistent_prewarmed) {
+            const auto plan = prefill_workspace_plan(gg, g, DenseResidency::Work::kPersistentMaxM, kv_stride,
+                                                     base_pos, DenseResidency::Work::kPersistentMaxM, 0, true,
+                                                     DenseResidency::Work::kPersistentMaxM);
+            for (int i = 0; i < Scratch::kCount; ++i) {
+                if (plan[i] > 0) sc_pool.get(i, plan[i]);
+            }
+            wk.persistent_prewarmed = true;
+        }
+    }
+    if (own::fused_router_enabled() && !wk.router_fused_sc.p && g.n_experts > 0) {
+        const std::size_t rbytes = own::router_fused_scratch_bytes(g.n_experts, DenseResidency::Work::kPersistentMaxM);
+        wk.router_fused_sc = Buf(rbytes);
+        if (wk.router_fused_sc.p) cudaMemset(wk.router_fused_sc.p, 0, rbytes);
+    }
+
+    S d_pos = sc_pool.get(Scratch::kPos, (std::size_t) nt * 4);
+    if (persistent_prepare && wk.pinned_meta != nullptr) {
+        std::memcpy(wk.pinned_meta, tokens.data(), (std::size_t) nt * sizeof(int32_t));
+        std::memcpy(wk.pinned_meta + 8, pos.data(), (std::size_t) nt * sizeof(int32_t));
+        cudaMemcpyAsync(wk.d_tokens_fixed.p, wk.pinned_meta, (std::size_t) nt * sizeof(int32_t),
+                        cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_pos.p, wk.pinned_meta + 8, (std::size_t) nt * sizeof(int32_t),
+                        cudaMemcpyHostToDevice, stream);
+    } else {
+        cudaMemcpy(d_pos.p, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice);
+    }
+
+    // Cached positions are absolute. Initialize the position table once to capacity.
     S d_kv_pos, d_len;
     if (opt.cache != nullptr) {
         if (opt.cache->len + nt > opt.cache->max_tokens) {
@@ -4394,6 +4483,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                             cudaMemcpyHostToDevice, stream) != cudaSuccess) {
             err = "forward_prefill: metadata upload failed";
             return false;
+        }
         }
     }
 
@@ -4685,19 +4775,28 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     }
     // ---- the embedding, broadcast into all hc streams
     S state = sc_pool.get(Scratch::kState, (std::size_t) n_embd * hc * nt * 4);
+    W te_persistent;
+    bool defer_embed_to_graph = false;
     if(g_layer_major && g_layer_major->layer>0){
         if(cudaMemcpyAsync(state.p,g_layer_major->state,(std::size_t)n_embd*hc*nt*4,g_layer_major->state_device?cudaMemcpyDeviceToDevice:cudaMemcpyHostToDevice,stream)!=cudaSuccess){err="layer-major: state upload failed";return false;}
     } else {
-        S sc = sc_pool.get(Scratch::kEmbedSc, embed_tokens_scratch_bytes(n_embd, nt));
         W te = take(gg, head_slot, budget, "token_embd.weight");
-        if (te.p == nullptr || sc.p == nullptr) {
+        if (te.p == nullptr) {
             err = "forward_prefill: cannot upload token_embd";
             return false;
         }
-        embed_tokens(te.p, te.type, tokens.data(), n_embd, hc, nt, state.as<float>(), sc.p, stream);
-        if (opt.picture) {
-            opt.picture->embed(state.as<float>(), base_pos, nt, stream);
-            // The text path has no host reader of `state`: the next kernels are stream-ordered.
+        if (persistent_prepare && wk.d_tokens_fixed.p != nullptr && !opt.picture) {
+            // Defer embed_tokens_dev into the persistent CUDA graph (or eager pass body below).
+            te_persistent = std::move(te);
+            defer_embed_to_graph = true;
+        } else {
+            embed_tokens(te.p, te.type, tokens.data(), n_embd, hc, nt, state.as<float>(), sc.p, stream);
+            if (opt.picture) {
+                opt.picture->embed(state.as<float>(), base_pos, nt, stream);
+                // The text path has no host reader of `state`: the next kernels are stream-ordered.
+                cudaStreamSynchronize(stream);
+            }
+        }
             cudaStreamSynchronize(stream);
         }
     }
@@ -5011,7 +5110,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
 
     // Upload all four Engram inputs before any GPU expert wait can execute. Each table owns a
     // stable buffer: no default-stream pageable memcpy occurs between asynchronous MoE graphs.
-    if(async_option || verify_prepare) {
+    if(async_option || verify_prepare || persistent_prepare) {
         if(!wk.slices.drain_async()){err="async Engram upload drain";return false;}
         // Captured and verify graphs read stable device buffers filled here, so every provider ticket must be
         // complete before the upload below - a deferred host copy cannot run inside a replayed graph.
@@ -5024,14 +5123,21 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         for(int ei=0;ei<n_blocks;++ei)if(!engram_rows[ei].empty()) {
             const std::size_t rb=engram_rows[ei].size()*sizeof(float),vb=engram_valid[ei].size()*sizeof(float);
-            if(wk.async_engram_rows_cap[ei]<rb || wk.async_engram_valid_cap[ei]<vb) {
+            const std::size_t want_rb = persistent_prepare
+                ? std::max(rb, (std::size_t) DenseResidency::Work::kPersistentMaxM * columns * head_dim * sizeof(float))
+                : rb;
+            const std::size_t want_vb = persistent_prepare
+                ? std::max(vb, (std::size_t) DenseResidency::Work::kPersistentMaxM * columns * sizeof(float))
+                : vb;
+            if(wk.async_engram_rows_cap[ei]<want_rb || wk.async_engram_valid_cap[ei]<want_vb) {
                 // A changed reservation must never leave captured pointers to an old buffer.
                 wk.invalidate_token_graph();
                 wk.invalidate_window_graphs();
                 wk.invalidate_verify_graphs();
+                wk.invalidate_persistent_graphs();
                 for(auto& graph:wk.attn_graph)if(graph){cudaGraphExecDestroy(graph);graph=nullptr;}
-                if(wk.async_engram_rows_cap[ei]<rb){wk.async_engram_rows[ei]=Buf(rb);wk.async_engram_rows_cap[ei]=rb;}
-                if(wk.async_engram_valid_cap[ei]<vb){wk.async_engram_valid[ei]=Buf(vb);wk.async_engram_valid_cap[ei]=vb;}
+                if(wk.async_engram_rows_cap[ei]<want_rb){wk.async_engram_rows[ei]=Buf(want_rb);wk.async_engram_rows_cap[ei]=want_rb;}
+                if(wk.async_engram_valid_cap[ei]<want_vb){wk.async_engram_valid[ei]=Buf(want_vb);wk.async_engram_valid_cap[ei]=want_vb;}
             }
             for(int part=0;part<2;++part) {
                 const std::size_t bytes=part==0?rb:vb;
@@ -5175,7 +5281,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     int pq_heads = 0;
     if (pq_window) {
         for (const auto& l : g.layers) pq_heads = std::max(pq_heads, (int) l.n_heads);
-        S d_meta = sc_pool.get(Scratch::kExactMeta, ((std::size_t) nt + (std::size_t) pq_heads * nt) * 4);
+        const int meta_nt = persistent_prepare ? DenseResidency::Work::kPersistentMaxM : nt;
+        S d_meta = sc_pool.get(Scratch::kExactMeta, ((std::size_t) meta_nt + (std::size_t) pq_heads * meta_nt) * 4);
         if (d_meta.p == nullptr) {
             err = "verify window: the per-query metadata allocation failed";
             return false;
@@ -5322,9 +5429,101 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     auto& wg=wk.window_graph[window_graph_path?nt:0][window_graph_path?base_pos%4:0];
     cudaGraphExec_t& pass_graph=window_graph_path?wg.exec:wk.token_graph;
     bool& pass_warm=window_graph_path?wg.warm:wk.token_warm;
+    // Build opt-in HeadScreenIndex BEFORE any whole-pass CUDA graph capture so its device
+    // addresses are fixed and included safely in captured graphs.
+    const own::HeadScreenMode head_screen_mode = own::head_screen_env_mode();
+    const int head_screen_topk = own::head_screen_env_topk();
+    const own::HeadScreenIndex* active_head_screen = nullptr;
+    if (head_screen_mode != own::HeadScreenMode::Off && res != nullptr && opt.want_logits &&
+        logit_rows >= 1 && logit_rows <= DenseResidency::Work::kPersistentMaxM) {
+        W ow_pre = take(gg, head_slot, budget, "output.weight");
+        if (ow_pre.p != nullptr &&
+            (ow_pre.type == own::kTypeBF16 || ow_pre.type == own::kTypeQ8_0 || ow_pre.type == own::kTypeQ6_K)) {
+            if (!wk.head_screen.matches(head_screen_mode, ow_pre.type, ow_pre.p, n_embd, vocab)) {
+                std::string hs_err;
+                if (!own::head_screen_build(wk.head_screen, head_screen_mode, ow_pre.type, ow_pre.p, n_embd, vocab,
+                                            DenseResidency::Work::kPersistentMaxM, own::head_screen_env_cap(),
+                                            /*alloc_topk_hist=*/head_screen_topk > 1, stream, hs_err)) {
+                    std::fprintf(stderr, "HY4_FLASH_HEAD_SCREEN build declined: %s\n", hs_err.c_str());
+                } else {
+                    std::fprintf(stderr, "HY4_FLASH_HEAD_SCREEN built mode=%d wtype=%d bytes=%zu topk=%d\n",
+                                 (int) head_screen_mode, ow_pre.type, wk.head_screen.screen_bytes, head_screen_topk);
+                }
+            }
+            if (wk.head_screen.matches(head_screen_mode, ow_pre.type, ow_pre.p, n_embd, vocab)) {
+                active_head_screen = &wk.head_screen;
+            }
+        }
+    }
+
+    // Opt-in persistent multi-bucket whole-pass CUDA graph (M=1..8 x engaged={0,1}).
+    // Covers full-resident decode (M=1) and spec-verify (M=2..8) with or without DFly,
+    // including device-side embed_tokens_dev, dynamic vram_slot tables, and SWA/DSA offsets.
+    bool persistent_geometry = persistent_prepare;
+    if (persistent_geometry && nt > 1 && pq_window) {
+        for (int il = 0; il < n_blocks; ++il) {
+            const auto* kb = gg.info(blk(il) + "attn_k_b.weight");
+            const auto* vb = gg.info(blk(il) + "attn_v_b.weight");
+            if (!kb || !vb || !mla_per_query_supported(g.kv_lora_rank, g.rope_dim,
+                    g.layers[il].n_heads, opt.cache->fp16, (int)kb->type, (int)vb->type)) {
+                persistent_geometry = false;
+                break;
+            }
+        }
+    }
+    const bool persistent_path = persistent_geometry && wk.warm && wk.slices.complete &&
+                                 !async_decode && !window_decode && opt.want_logits &&
+                                 (!opt.logits_last_only || nt == 1);
+    DenseResidency::Work::VerifyGraph* persistent_entry = nullptr;
+    if (persistent_path) {
+        d_logits = sc_pool.get(Scratch::kLogits, (std::size_t)vocab * DenseResidency::Work::kPersistentMaxM * 4);
+        if (wk.idx != nullptr) {
+            const int max_sel = g.idx_top_k + g.idx_kpool;
+            if (!sc_pool.get(Scratch::kIndexerSc, indexer_scratch_bytes(g.idx_heads, g.idx_key_dim,
+                    g.idx_kpool, DenseResidency::Work::kPersistentMaxM, wk.idx->max_pool, max_sel)).p ||
+                !sc_pool.get(Scratch::kIndexerSel, (std::size_t)max_sel * DenseResidency::Work::kPersistentMaxM * 4).p) {
+                err = "persistent graph: indexer scratch allocation failed";
+                return false;
+            }
+        }
+        std::vector<const void*> addresses{opt.cache, wk.idx.get(), wk.d_tokens_fixed.p,
+                                           wk.slices.slot_dev.p, wk.router_fused_sc.p,
+                                           active_head_screen ? active_head_screen->screen_data : nullptr,
+                                           opt.dfly ? opt.dfly->hidden : nullptr,
+                                           wk.idx ? wk.idx->counters : nullptr,
+                                           opt.hidden_out};
+        for (const auto& v : {opt.cache->kv_cmpr, opt.cache->k_pe})
+            addresses.insert(addresses.end(), v.begin(), v.end());
+        if (wk.idx != nullptr) {
+            for (const auto& v : {wk.idx->pooled, wk.idx->vg})
+                addresses.insert(addresses.end(), v.begin(), v.end());
+        }
+        if (opt.dfly != nullptr) {
+            for (const auto& v : {opt.dfly->sel, opt.dfly->vg})
+                addresses.insert(addresses.end(), v.begin(), v.end());
+        }
+        for (const auto& b : wk.async_engram_rows) addresses.push_back(b.p);
+        for (const auto& b : wk.async_engram_valid) addresses.push_back(b.p);
+        std::vector<int> shape{kv_stride, kv_format(*opt.cache), (int)opt.logits_last_only,
+                               (int)opt.hidden_all_rows, (int)opt.exact_columns,
+                               (int)head_screen_mode, head_screen_topk,
+                               (int)own::fused_glue_enabled(), (int)own::fused_router_enabled(),
+                               opt.dfly ? opt.dfly->capacity_rows : 0,
+                               opt.dfly ? opt.dfly->sel_cap : 0};
+        if (opt.dfly != nullptr) shape.insert(shape.end(), opt.dfly->sel_blocks.begin(), opt.dfly->sel_blocks.end());
+        if (addresses != wk.persistent_addresses || shape != wk.persistent_shape ||
+            wk.persistent_scratch_generation != sc_pool.generation) {
+            wk.invalidate_persistent_graphs();
+            wk.persistent_addresses = std::move(addresses);
+            wk.persistent_shape = std::move(shape);
+            wk.persistent_scratch_generation = sc_pool.generation;
+        }
+        persistent_entry = &wk.persistent_graphs[nt * 2 + (idx_engaged ? 1 : 0)];
+    }
+
     // The fallback attention loop bakes each query's host length. Capture only geometries that
     // use the merged, device-length implementation in every block.
-    bool verify_geometry = verify_prepare;
+    bool verify_geometry = !persistent_path && verify_prepare;
     if (verify_geometry && nt > 1) {
         for (int il = 0; il < n_blocks; ++il) {
             const auto* kb = gg.info(blk(il) + "attn_k_b.weight");
@@ -5386,8 +5585,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         verify_entry = &wk.verify_graphs[(nt - 1) * 2 + (idx_engaged ? 1 : 0)];
     }
-    const bool verify_replay = verify_entry && verify_entry->exec;
-    const bool verify_capturing = verify_entry && verify_entry->warm && !verify_replay;
+    DenseResidency::Work::VerifyGraph* whole_entry = persistent_entry ? persistent_entry : verify_entry;
+    const bool verify_replay = whole_entry && whole_entry->exec;
+    const bool verify_capturing = whole_entry && whole_entry->warm && !verify_replay;
     const bool token_replay = (token_path && pass_graph != nullptr) || verify_replay;
     const bool token_capturing = (token_path && pass_warm && !token_replay) || verify_capturing;
     struct TokenCaptureGuard {
@@ -5423,10 +5623,16 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     }
     auto t_hd = std::chrono::steady_clock::now();
     if (!token_replay) {
+    // Device-side embedding lookup inside the captured graph (eliminates per-step host sync and nt+1 launches).
+    if (defer_embed_to_graph) {
+        embed_tokens_dev(te_persistent.p, te_persistent.type, wk.d_tokens_fixed.as<int32_t>(),
+                         n_embd, hc, nt, state.as<float>(), stream);
+    }
     // Inside any whole-pass capture that began above, so a replay recomputes the counts from its own d_len.
     if (pq_dev != nullptr) mla_per_query_meta(d_len.as<int32_t>(), pq_dev, pq_dev + nt, nt, pq_heads, stream);
     const int first_layer=g_layer_major?g_layer_major->layer:0;
     const int end_layer=g_layer_major?first_layer+1:n_blocks;
+    bool hc_pre_staged = false;
     for (int il = first_layer; il < end_layer; ++il) {
         // Reuse the FP16 activation arena after each block finishes reading its inputs.
         mat_pass_begin(mc);
@@ -5457,7 +5663,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             const std::vector<float>& valid = engram_valid[(std::size_t) il];
             const auto t_eg = std::chrono::steady_clock::now();
             S d_rows,d_valid;
-            if(async_option || verify_prepare){d_rows.p=wk.async_engram_rows[il].p;d_valid.p=wk.async_engram_valid[il].p;}
+            if(async_option || verify_prepare || persistent_prepare){d_rows.p=wk.async_engram_rows[il].p;d_valid.p=wk.async_engram_valid[il].p;}
             else {
                 d_rows=sc_pool.get(Scratch::kEngramRows, rows.size()*4);
                 d_valid=sc_pool.get(Scratch::kEngramValid, valid.size()*4);
@@ -5586,7 +5792,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                              graphs_enabled() ? 1 : 0, wk.warm ? 1 : 0, wk.spec_warm_nt, verify_graph_max_nt, token_path ? 1 : 0,
                              g_layer_major ? 1 : 0, opt.cache != nullptr ? 1 : 0, base_pos);
         }
-        const bool can_capture = !wk.team && !observe_routes && !opt.picture && (!opt.speculative || spec_capture) && !g_layer_major && !token_path && opt.dfly == nullptr && res != nullptr && opt.cache != nullptr && (nt == 1 || spec_capture) && base_pos > 0 &&
+        const bool can_capture = !wk.team && !observe_routes && !opt.picture && (!opt.speculative || spec_capture) && !g_layer_major && !token_path && !persistent_path && opt.dfly == nullptr && res != nullptr && opt.cache != nullptr && (nt == 1 || spec_capture) && base_pos > 0 &&
                                  opt.on_block == nullptr && opt.teacher_state == nullptr &&
                                  opt.on_attn == nullptr &&
                                  opt.on_routing == nullptr && trace_dumper == nullptr && pt == nullptr && !opt.poison_scratch &&
@@ -5622,14 +5828,22 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             return false;
         }
         if (!replay) {
-        hc_pre(state.as<float>(), hcfn.p, hcs.as<float>(), hcb.as<float>(), n_embd, hc, nt, 2 * hc, rms_eps,
-               hc_eps, magnitude, scratch_hc.p, mixes.as<float>(), pre.as<float>(), post.as<float>(),
-               reduced.as<float>(), stream, mc, hcfn.type);
-        // The norm and the one Q8 of it that the whole half shares, in one launch. `reduced` stays F32:
-        // mla_output and the router read it as floats.
         S cur_q8 = sc_pool.get(Scratch::kCurQ8, own::act_size(n_embd, nt));
-        own::rms_norm_weighted_wide(reduced.as<float>(), anorm.as<float>(), nt, n_embd, rms_eps, stream);
-        own::quantize_act(reduced.as<float>(), cur_q8.p, n_embd, nt, stream);
+        if (own::fused_glue_enabled()) {
+            hc_pre_fused_norm_q8(state.as<float>(), hcfn.p, hcs.as<float>(), hcb.as<float>(), anorm.as<float>(),
+                                 n_embd, hc, nt, 2 * hc, rms_eps, hc_eps, magnitude, scratch_hc.p, mixes.as<float>(),
+                                 pre.as<float>(), post.as<float>(), reduced.as<float>(), cur_q8.p, stream, mc,
+                                 hcfn.type, hc_pre_staged && !capturing);
+            hc_pre_staged = false;
+        } else {
+            hc_pre(state.as<float>(), hcfn.p, hcs.as<float>(), hcb.as<float>(), n_embd, hc, nt, 2 * hc, rms_eps,
+                   hc_eps, magnitude, scratch_hc.p, mixes.as<float>(), pre.as<float>(), post.as<float>(),
+                   reduced.as<float>(), stream, mc, hcfn.type);
+            // The norm and the one Q8 of it that the whole half shares. `reduced` stays F32:
+            // mla_output and the router read it as floats.
+            own::rms_norm_weighted_wide(reduced.as<float>(), anorm.as<float>(), nt, n_embd, rms_eps, stream);
+            own::quantize_act(reduced.as<float>(), cur_q8.p, n_embd, nt, stream);
+        }
         // The pair this half's projections read `reduced` through: the Q8_1 above, plus the FP16 image on a
         // prompt chunk.
         const MatIn cur_in = mat_staged(mc, reduced.as<float>(), cur_q8.p, n_embd, nt, stream);
@@ -5943,8 +6157,18 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                    v_head * n_head, nt, rms_eps, attn_out.as<float>(), o_sc.p, stream, cur_in, gate_join, wk.team.get(), il);
         probe("mla_output");
         // The residual is the state the block RECEIVED - after Engram, where there is one.
-        hc_post(attn_out.as<float>(), state.as<float>(), post.as<float>(), n_embd, hc, nt, next.as<float>(),
-                stream);
+        if (own::fused_glue_enabled() && !partial_attn_graph && hc <= 16 && ((n_embd * hc) % 32) == 0) {
+            float* hc_norm = static_cast<float*>(scratch_hc.p);
+            void* hc_q8 = static_cast<void*>(hc_norm + (std::size_t) n_embd * hc * nt);
+            own::hc_post_flat_rms_quantize_act(attn_out.as<float>(), state.as<float>(), post.as<float>(),
+                                               n_embd, hc, nt, rms_eps, next.as<float>(),
+                                               mc != nullptr ? hc_norm : nullptr, hc_q8, stream);
+            hc_pre_staged = true;
+        } else {
+            hc_post(attn_out.as<float>(), state.as<float>(), post.as<float>(), n_embd, hc, nt, next.as<float>(),
+                    stream);
+            hc_pre_staged = false;
+        }
         probe("hc_post (end of the attention half)");
         }  // !replay
         // Partial residency: only the pure-GPU attention half is captured. Host expert planning and
@@ -5988,13 +6212,21 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         W hcfb = take(gg, rs, budget, blk(il) + "hc_ffn_base.weight");
         W fnorm = take(gg, rs, budget, blk(il) + "ffn_norm.weight");
         W pfn = take(gg, rs, budget, blk(il) + "post_ffw_norm.weight");
-        hc_pre(state.as<float>(), hcffn.p, hcfs.as<float>(), hcfb.as<float>(), n_embd, hc, nt, 2 * hc,
-               rms_eps, hc_eps, magnitude, scratch_hc.p, mixes.as<float>(), pre.as<float>(),
-               post.as<float>(), reduced.as<float>(), stream, mc, hcffn.type);
-        // And the same for this half: the router and the shared expert read one normed hidden and one Q8.
         S f_cur_q8 = sc_pool.get(Scratch::kCurQ8, own::act_size(n_embd, nt));
-        own::rms_norm_weighted_wide(reduced.as<float>(), fnorm.as<float>(), nt, n_embd, rms_eps, stream);
-        own::quantize_act(reduced.as<float>(), f_cur_q8.p, n_embd, nt, stream);
+        if (own::fused_glue_enabled()) {
+            hc_pre_fused_norm_q8(state.as<float>(), hcffn.p, hcfs.as<float>(), hcfb.as<float>(), fnorm.as<float>(),
+                                 n_embd, hc, nt, 2 * hc, rms_eps, hc_eps, magnitude, scratch_hc.p, mixes.as<float>(),
+                                 pre.as<float>(), post.as<float>(), reduced.as<float>(), f_cur_q8.p, stream, mc,
+                                 hcffn.type, hc_pre_staged);
+            hc_pre_staged = false;
+        } else {
+            hc_pre(state.as<float>(), hcffn.p, hcfs.as<float>(), hcfb.as<float>(), n_embd, hc, nt, 2 * hc,
+                   rms_eps, hc_eps, magnitude, scratch_hc.p, mixes.as<float>(), pre.as<float>(),
+                   post.as<float>(), reduced.as<float>(), stream, mc, hcffn.type);
+            // And the same for this half: the router and the shared expert read one normed hidden and one Q8.
+            own::rms_norm_weighted_wide(reduced.as<float>(), fnorm.as<float>(), nt, n_embd, rms_eps, stream);
+            own::quantize_act(reduced.as<float>(), f_cur_q8.p, n_embd, nt, stream);
+        }
         // The pair this half's projections read `reduced` through - the router, the shared expert and the
         // experts' down-projection all take it.
         const MatIn f_cur_in = mat_staged(mc, reduced.as<float>(), f_cur_q8.p, n_embd, nt, stream);
@@ -6350,6 +6582,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             mw.up_shexp = us.p;     mw.up_shexp_type = us.type;
             mw.down_shexp = ds.p;   mw.down_shexp_type = ds.type;
             mw.post_norm = pfn.as<float>();
+            mw.router_fused_scratch = wk.router_fused_sc.p;
             LatentMoeTrace tr{};
             latent_moe(reduced.as<float>(), mw, n_embd, expert_dim, expert_ff, n_expert, g.top_k, nt,
                        g.routed_scale, g.swiglu_clamp, rms_eps, ffn_out.as<float>(), m_sc.p, stream,
@@ -6423,9 +6656,25 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             tick(spec.expert_ordinal < 0 ? pt->dense_ffn : pt->moe, t_ff);
         }
         probe("the MoE half (latent_moe)");
-        if (pending_experts) std::swap(state, next); // cancel the common end-of-layer swap
-        else hc_post(ffn_out.as<float>(), state.as<float>(), post.as<float>(), n_embd, hc, nt,
-                     next.as<float>(), stream);
+        const bool stage_next_blk = !pending_experts && own::fused_glue_enabled() && !can_capture && !opt.on_block &&
+                                    !opt.teacher_state && (il + 1 < end_layer) &&
+                                    g.layers[(std::size_t) (il + 1)].engram_table < 0 &&
+                                    hc <= 16 && ((n_embd * hc) % 32) == 0;
+        if (pending_experts) {
+            std::swap(state, next); // cancel the common end-of-layer swap
+            hc_pre_staged = false;
+        } else if (stage_next_blk) {
+            float* hc_norm = static_cast<float*>(scratch_hc.p);
+            void* hc_q8 = static_cast<void*>(hc_norm + (std::size_t) n_embd * hc * nt);
+            own::hc_post_flat_rms_quantize_act(ffn_out.as<float>(), state.as<float>(), post.as<float>(),
+                                               n_embd, hc, nt, rms_eps, next.as<float>(),
+                                               mc != nullptr ? hc_norm : nullptr, hc_q8, stream);
+            hc_pre_staged = true;
+        } else {
+            hc_post(ffn_out.as<float>(), state.as<float>(), post.as<float>(), n_embd, hc, nt, next.as<float>(),
+                    stream);
+            hc_pre_staged = false;
+        }
         probe("the MoE hc_post - the whole block");
         }  // !replay
         if (capturing && !partial_attn_graph) {
@@ -6538,7 +6787,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     stream, mc, window_graph_path?static_cast<float*>(wk.window_hidden.p):opt.hidden_out, logit_rows,
                     opt.dfly != nullptr ? (float*) opt.dfly->hidden : nullptr,
                     opt.dfly == nullptr ? 0
-                        : (opt.dfly->mode == DflyCapture::Mode::prefill_tail ? 1 : nt));
+                        : (opt.dfly->mode == DflyCapture::Mode::prefill_tail ? 1 : nt),
+                    active_head_screen, head_screen_topk);
         // No drain here: the logits download and the end-of-pass sync below already bound the head's
         // completion, so a second per-pass drain at this point was pure pipeline bubble.
     }
@@ -6564,7 +6814,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         std::size_t nodes = 0;
         cudaGraphGetNodes(graph, nullptr, &nodes);
-        cudaGraphExec_t* destination = verify_capturing ? &verify_entry->exec : &pass_graph;
+        cudaGraphExec_t* destination = verify_capturing ? &whole_entry->exec : &pass_graph;
         const auto instantiate_start = std::chrono::steady_clock::now();
         const cudaError_t instantiated = cudaGraphInstantiate(destination, graph, nullptr, nullptr, 0);
         const auto instantiate_end = std::chrono::steady_clock::now();
@@ -6572,27 +6822,32 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if(window_graph_path&&loop_mode&&std::atoi(loop_mode))wg.source=graph;
         else cudaGraphDestroy(graph);
         if (instantiated != cudaSuccess) {
-            if (verify_capturing) wk.invalidate_verify_graphs();
+            if (verify_capturing) {
+                if (persistent_entry) wk.invalidate_persistent_graphs();
+                else wk.invalidate_verify_graphs();
+            }
             else if(window_graph_path)wk.invalidate_window_graphs();else wk.invalidate_token_graph();
             err = "forward_prefill: token graph instantiate failed";
             return false;
         }
         if (verify_capturing || smart_decode)
-        std::fprintf(stderr, "%s captured T=%d carry=%d nodes=%zu scratch_generation=%llu capture_ms=%.3f instantiate_ms=%.3f\n",
-                     verify_capturing ? "HY4_FLASH_DFLY_GRAPH" : window_graph_path ? "HY4_FLASH_WINDOW_GRAPH" : "HY4_FLASH_TOKEN_GRAPH",
-                     nt,base_pos%4,nodes,(unsigned long long)sc_pool.generation,
+        std::fprintf(stderr, "%s captured T=%d engaged=%d carry=%d nodes=%zu scratch_generation=%llu capture_ms=%.3f instantiate_ms=%.3f\n",
+                     persistent_entry ? "HY4_FLASH_PERSISTENT_GRAPH"
+                     : (verify_capturing ? "HY4_FLASH_DFLY_GRAPH" : (window_graph_path ? "HY4_FLASH_WINDOW_GRAPH" : "HY4_FLASH_TOKEN_GRAPH")),
+                     nt, (int)idx_engaged, base_pos%4, nodes, (unsigned long long)sc_pool.generation,
                      std::chrono::duration<double, std::milli>(capture_end-capture_start).count(),
                      std::chrono::duration<double, std::milli>(instantiate_end-instantiate_start).count());
     }
     if (token_capturing || token_replay) {
-        if (cudaGraphLaunch(verify_entry ? verify_entry->exec : pass_graph, stream) != cudaSuccess) {
+        if (cudaGraphLaunch(whole_entry ? whole_entry->exec : pass_graph, stream) != cudaSuccess) {
             err = "forward_prefill: token graph launch failed";
             return false;
         }
-        if (verify_replay && !verify_entry->replay_reported) {
-            std::fprintf(stderr, "HY4_FLASH_DFLY_GRAPH replay w=%d engaged=%d position=%d\n", nt,
-                         (int)idx_engaged, base_pos);
-            verify_entry->replay_reported = true;
+        if (verify_replay && !whole_entry->replay_reported) {
+            std::fprintf(stderr, "%s replay w=%d engaged=%d position=%d\n",
+                         persistent_entry ? "HY4_FLASH_PERSISTENT_GRAPH" : "HY4_FLASH_DFLY_GRAPH",
+                         nt, (int)idx_engaged, base_pos);
+            whole_entry->replay_reported = true;
         }
         if(window_graph_path || (verify_entry && window_verify)) {
             if(legacy_window && (window_last<0 || !slices.wait_window_layer(window_last,window_epoch) || !slices.drain_window())) {
@@ -6664,6 +6919,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     }
     if (pt != nullptr) tick(pt->head, t_hd);
     if(!wk.slices.drain_async() || wk.slices.async_error()){err="async MoE supply failed; output not committed";logits_out.clear();return false;}
+    if (persistent_path && !verify_capturing && !verify_replay) {
+        if (wk.persistent_scratch_generation != sc_pool.generation) wk.invalidate_persistent_graphs();
+        wk.persistent_scratch_generation = sc_pool.generation;
+        persistent_entry->warm = true;
+    }
     if (verify_path && !verify_capturing && !verify_replay) {
         if (wk.verify_scratch_generation != sc_pool.generation) wk.invalidate_verify_graphs();
         wk.verify_scratch_generation = sc_pool.generation;
@@ -6909,7 +7169,10 @@ DflyResetResult dfly_abort_reset(DenseResidency& res, KvCache& cache, std::strin
         err = "dfly_abort_reset: the device did not drain; restart the worker";
         return DflyResetResult::restart_worker;
     }
-    if (res.work != nullptr) res.work->invalidate_verify_graphs();
+    if (res.work != nullptr) {
+        res.work->invalidate_verify_graphs();
+        res.work->invalidate_persistent_graphs();
+    }
     if (res.work != nullptr && res.work->idx != nullptr && !indexer_force_reset(*res.work->idx, err))
         return DflyResetResult::restart_worker;
     cache.len = 0;

@@ -1124,12 +1124,16 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     // Derive pooled values and gates from the normalized key projection.
     const MatIn cur_in = mat_staged(mc, const_cast<float*>(cur_f16), cur_q8, n_embd, n_tok, stream, kSiteQA);
     mat_apply(cur_in, w.attn_k_type, w.attn_k, ik, n_embd, kd, n_tok, stream, kSiteQA);
-    own::rms_norm_weighted_wide(ik, w.k_norm, n_tok, kd, rms_eps, stream);
     // The hook that switched this site to another engine's matmul and pooling is gone: always the own paths.
     const bool reference = false;
     {
-        own::quantize_act(ik, ikq8, kd, n_tok, stream);
         const bool keep_float = w.value_type == 0 || w.gate_type == 0 || w.value_type == 30 || w.gate_type == 30;
+        if (own::fused_glue_enabled() && (kd % 32) == 0) {
+            own::rms_norm_quantize_act(ik, w.k_norm, (keep_float || mc != nullptr) ? ik : nullptr, ikq8, n_tok, kd, rms_eps, stream);
+        } else {
+            own::rms_norm_weighted_wide(ik, w.k_norm, n_tok, kd, rms_eps, stream);
+            own::quantize_act(ik, ikq8, kd, n_tok, stream);
+        }
         const MatIn ik_in = mat_staged(mc, keep_float ? ik : nullptr, ikq8, kd,
                                        n_tok, stream, kSiteQA);
         mat_apply(ik_in, w.value_type, w.value, iv, kd, kd, n_tok, stream, kSiteQA);
@@ -1142,9 +1146,19 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     carry_load_k<<<grid_for((long long) 2 * kd * kp), kBlock, 0, s>>>((const float*) c.vg[(std::size_t) layer],
                                                                      vgs, kd, kp, cnt);
     pack_vg<<<grid_for((long long)kd * n_tok), kBlock, 0, s>>>(iv, ig, vgs, kd, n_tok, cnt, reference);
-    if (c.verify_capacity && n_tok <= c.verify_capacity && !c.verify_vg.empty())
-        cudaMemcpyAsync(c.verify_vg[(std::size_t) layer], vgs,
-            (std::size_t) 2 * kd * (n_tok + base_pos % kp) * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    if (c.verify_capacity && n_tok <= c.verify_capacity && !c.verify_vg.empty()) {
+        static const bool persistent_dev_save = [] {
+            const char* v = std::getenv("STRATA_HY4_FLASH_PERSISTENT_GRAPH");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        if (persistent_dev_save) {
+            save_window_k<<<grid_for((long long) 2 * kd * (kp - 1 + n_tok)), kBlock, 0, s>>>(
+                vgs, static_cast<float*>(c.verify_vg[(std::size_t) layer]), kd, n_tok, cnt);
+        } else {
+            cudaMemcpyAsync(c.verify_vg[(std::size_t) layer], vgs,
+                (std::size_t) 2 * kd * (n_tok + base_pos % kp) * sizeof(float), cudaMemcpyDeviceToDevice, s);
+        }
+    }
     if (window_save != nullptr)
         save_window_k<<<grid_for((long long) 2 * kd * (kp - 1 + n_tok)), kBlock, 0, s>>>(
             vgs, window_save, kd, n_tok, cnt);

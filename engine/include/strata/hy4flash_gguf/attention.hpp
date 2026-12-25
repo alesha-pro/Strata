@@ -2,6 +2,7 @@
 #include "strata/hy4flash_gguf/hooks.hpp"
 #include "strata/hy4flash_gguf/vision.hpp"
 
+#include "strata/hy4flash_gguf/head_screen.hpp"
 #include "strata/hy4flash_gguf/mat.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -244,6 +245,9 @@ struct LatentMoeWeights {
     int resident_base = -1;
     const LatentMoeTile* collect = nullptr;
     sm86::Hybrid* hybrid = nullptr;
+    /// Optional dedicated persistent zero-initialized scratch for `own::router_gemv_top16_fused`
+    /// (opt-in via STRATA_HY4_FLASH_FUSED_ROUTER=1; nullptr disables the fused single-launch router).
+    void* router_fused_scratch = nullptr;
 };
 
 void latent_moe_finish(const LatentMoeWeights& w, const float* latent, const float* shared,
@@ -274,6 +278,11 @@ std::size_t embed_tokens_scratch_bytes(int n_embd, int n_tok);
 void embed_tokens(const void* token_embd, int type, const int32_t* tokens, int n_embd, int hc, int n_tok,
                   float* out, void* scratch, void* stream);
 
+/// Single-launch device-side token lookup + hc-stream broadcast reading `d_tokens` [n_tok] from
+/// device memory. 0-ULP bit-identical to `embed_tokens` and capturable inside persistent CUDA graphs.
+void embed_tokens_dev(const void* token_embd, int type, const int32_t* d_tokens, int n_embd, int hc, int n_tok,
+                      float* out, void* stream);
+
 /// Reduce the residual streams, normalize and apply the output head.
 std::size_t output_head_scratch_bytes(int n_embd, int hc, int vocab, int n_tok);
 
@@ -284,6 +293,8 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
                  int logits_rows = -1,
                  /// Optional: copy the LAST `export_rows` rows of the hidden (after `output_norm`, before the LM
                  /// head's quantisation) to this device pointer, `[export_rows, n_embd]`. nullptr: nothing.
-                 float* export_hidden = nullptr, int export_rows = 0);
+                 float* export_hidden = nullptr, int export_rows = 0,
+                 /// Optional opt-in exact bound-and-recheck LM head index (STRATA_HY4_FLASH_HEAD_SCREEN).
+                 const own::HeadScreenIndex* screen = nullptr, int screen_top_k = 1);
 
 }  // namespace strata::hy4_flash

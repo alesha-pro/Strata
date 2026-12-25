@@ -199,13 +199,14 @@ void hc_pre(const float* x, const void* fn, const float* scale, const float* bas
     float* norm = static_cast<float*>(scratch);
     void* q8 = static_cast<void*>(norm + (std::size_t) hc_width * n_tok);
 
-    // The norm in F32, then the activation image from it (two launches; the fused rms + quantise of the old
-    // kernels is gone with the code it was written against).
-    hc_flat_rms(x, norm, hc_width, n_tok, rms_eps, stream);
-    own::quantize_act(norm, q8, hc_width, n_tok, stream);
+    if (own::fused_glue_enabled()) {
+        own::rms_norm_quantize_act(x, nullptr, mc != nullptr ? norm : nullptr, q8, n_tok, hc_width, rms_eps, stream);
+    } else {
+        // The norm in F32, then the activation image from it.
+        hc_flat_rms(x, norm, hc_width, n_tok, rms_eps, stream);
+        own::quantize_act(norm, q8, hc_width, n_tok, stream);
+    }
     float* normed = norm;
-    // The shared pair, not a matvec of our own: Q4_K is type 12 in the engine's stable-id table. The Q8_1
-    // came from the fused kernel above, so only the FP16 image is made here.
     const MatIn flat = mat_staged(mc, normed, q8, hc_width, n_tok, stream, kSiteMixes);
     mat_apply(flat, fn_type, fn, mixes, hc_width, n_out, n_tok, stream, kSiteMixes);
     // The ORIGINAL x: `norm` exists only to produce the mixes.
@@ -217,6 +218,40 @@ void hc_pre(const float* x, const void* fn, const float* scale, const float* bas
     } else {
         hc_gates(mixes, scale, base, hc, n_tok, n_out, hc_eps, magnitude, pre, post, stream);
         hc_reduce(x, pre, hidden, hc, n_tok, reduced, stream);
+    }
+}
+
+void hc_pre_fused_norm_q8(const float* x, const void* fn, const float* scale, const float* base,
+                          const float* norm_w, int hidden, int hc, int n_tok, int n_out, float rms_eps,
+                          float hc_eps, float magnitude, void* scratch, float* mixes, float* pre, float* post,
+                          float* reduced, void* cur_q8, void* stream, MatCtx* mc, int fn_type,
+                          bool pre_staged) {
+    if (x == nullptr || fn == nullptr || scratch == nullptr || mixes == nullptr || reduced == nullptr ||
+        cur_q8 == nullptr || hidden <= 0 || hc <= 0 || n_tok <= 0 || stream == nullptr)
+        throw std::invalid_argument("hc_pre_fused_norm_q8: a stream, positive extents and non-null buffers");
+    const int hc_width = hidden * hc;
+    float* norm = static_cast<float*>(scratch);
+    void* q8 = static_cast<void*>(norm + (std::size_t) hc_width * n_tok);
+
+    if (!pre_staged) {
+        own::rms_norm_quantize_act(x, nullptr, mc != nullptr ? norm : nullptr, q8, n_tok, hc_width, rms_eps, stream);
+    }
+    const MatIn flat = mat_staged(mc, norm, q8, hc_width, n_tok, stream, kSiteMixes);
+    mat_apply(flat, fn_type, fn, mixes, hc_width, n_out, n_tok, stream, kSiteMixes);
+    if (hc <= 16 && (hidden % 32) == 0 && (std::size_t) hidden * sizeof(float) <= 49152) {
+        own::hc_reduce_rms_quantize_act(x, mixes, scale, base, norm_w, hidden, hc, n_tok, n_out, rms_eps, hc_eps,
+                                        magnitude, post, reduced, cur_q8, stream);
+    } else {
+        if (hc * n_tok <= kMaxGated) {
+            launch_pdl(reduce_streams_gated, grid_for((long long) hidden * n_tok), kBlock, 0,
+                       static_cast<cudaStream_t>(stream),
+                       x, mixes, scale, base, hidden, hc, n_tok, n_out, hc_eps, magnitude, post, reduced);
+            launched("hc_pre_fused gated reduce");
+        } else {
+            hc_gates(mixes, scale, base, hc, n_tok, n_out, hc_eps, magnitude, pre, post, stream);
+            hc_reduce(x, pre, hidden, hc, n_tok, reduced, stream);
+        }
+        own::rms_norm_quantize_act(reduced, norm_w, reduced, cur_q8, n_tok, hidden, rms_eps, stream);
     }
 }
 

@@ -3,6 +3,7 @@
 #include "strata/hy4flash_gguf/geometry.hpp"
 #include "strata/hy4flash_gguf/forward.hpp"
 #include "strata/hy4flash_gguf/attention.hpp"
+#include "strata/hy4flash_gguf/head_screen.hpp"
 #include "strata/hy4flash_gguf/cpu_experts.hpp"
 #include "strata/hy4flash_gguf/window.hpp"
 #include "strata/hy4flash_gguf/indexer.hpp"
@@ -218,6 +219,7 @@ struct Mtp::Impl {
     std::map<std::string, Buffer> scratch;
     std::map<std::string, int> types;
     std::size_t weights_size = 0;
+    own::HeadScreenIndex head_screen;
     // Execute draft experts on the CPU when their weights are placed in host RAM.
     struct DraftCpu {
         DraftMailbox* host = nullptr;          ///< the mapped mailbox; `device` holds its GPU alias
@@ -542,9 +544,26 @@ struct Mtp::Impl {
         if(logits || device_draft) {
             float* logit=buffer("logits",g.vocab_size);
             const float* last=state+(nt-1)*d;
-            if(output_type==30)own::bf16_gemv(last,static_cast<const uint16_t*>(output),logit,d,g.vocab_size,stream);
-            else {void* q=buffer<uint8_t>("head_q8",own::act_size(d,1));
-                own::quantize_act(last,q,d,1,stream);own::mmvq(output_type,output,q,logit,d,g.vocab_size,1,stream);}
+            bool screened=false;
+            const own::HeadScreenMode hmode=own::head_screen_env_mode();
+            if(device_draft && hmode!=own::HeadScreenMode::Off &&
+               (output_type==own::kTypeBF16||output_type==own::kTypeQ8_0||output_type==own::kTypeQ6_K)) {
+                if(!recording && !head_screen.matches(hmode,output_type,output,d,g.vocab_size)) {
+                    std::string hs_err;
+                    own::head_screen_build(head_screen,hmode,output_type,output,d,g.vocab_size,
+                                           1,own::head_screen_env_cap(),false,stream,hs_err);
+                }
+                if(head_screen.matches(hmode,output_type,output,d,g.vocab_size)) {
+                    void* q=nullptr;
+                    if(output_type!=30){q=buffer<uint8_t>("head_q8",own::act_size(d,1));own::quantize_act(last,q,d,1,stream);}
+                    screened=own::head_screen_run(head_screen,output_type==30?last:nullptr,q,logit,1,1,stream);
+                }
+            }
+            if(!screened) {
+                if(output_type==30)own::bf16_gemv(last,static_cast<const uint16_t*>(output),logit,d,g.vocab_size,stream);
+                else {void* q=buffer<uint8_t>("head_q8",own::act_size(d,1));
+                    own::quantize_act(last,q,d,1,stream);own::mmvq(output_type,output,q,logit,d,g.vocab_size,1,stream);}
+            }
             if(device_draft){device_pick(logit,g.vocab_size,buffer<PickPart>("pick_parts",64),scratch.at("chain_token").as<int>(),chain_output,stream);
                 draft_advance_k<<<1,1,0,stream>>>(pos,scratch.at("chain_len").as<int>());}
             else {logits->resize(g.vocab_size);check(cudaMemcpyAsync(logits->data(),logit,(std::size_t)g.vocab_size*4,cudaMemcpyDeviceToHost,stream));}

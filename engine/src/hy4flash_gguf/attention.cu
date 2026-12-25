@@ -405,9 +405,13 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
     if (cur_im.q8 == nullptr)
         cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteQA);
     mat_apply(cur_im, wq_a_type, wq_a, out.q_resid, n_embd, q_lora, n_tok, stream, kSiteQA);
-    // Apply weighted RMS normalization in place.
-    own::rms_norm_weighted_wide(out.q_resid, q_a_norm, n_tok, q_lora, rms_eps, stream);
-    own::quantize_act(out.q_resid, q8, q_lora, n_tok, stream);
+    // Apply weighted RMS normalization in place (or fused with Q8_1 quantisation under opt-in glue).
+    if (own::fused_glue_enabled() && (q_lora % 32) == 0) {
+        own::rms_norm_quantize_act(out.q_resid, q_a_norm, out.q_resid, q8, n_tok, q_lora, rms_eps, stream);
+    } else {
+        own::rms_norm_weighted_wide(out.q_resid, q_a_norm, n_tok, q_lora, rms_eps, stream);
+        own::quantize_act(out.q_resid, q8, q_lora, n_tok, stream);
+    }
     // Only stage the FP16 image here. The previous step already produced Q8_1.
     out.q_resid_q8 = cur_in.q8 != nullptr ? q8 : nullptr;
     MatIn qr = mat_staged(cur_in.mc, out.q_resid, q8, q_lora, n_tok, stream, kSiteQB);
@@ -1933,11 +1937,16 @@ void mla_output(float* attn_kqv, const float* cur, const void* w_gate, int w_gat
             cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteAttnGate);
         mat_apply(cur_im, w_gate_type, w_gate, gate, n_embd, attn_width, n_tok, stream, kSiteAttnGate);
     }
-    launch_pdl(sigmoid_gate_k, grid_for((long long) attn_width * n_tok), kBlock, 0,
-               static_cast<cudaStream_t>(stream), attn_kqv, gate, (long long) attn_width * n_tok);
-
-    // Apply the gate before projecting with wo.
-    MatIn kqv = mat_stage(cur_in.mc, attn_kqv, q8, attn_width, n_tok, stream, kSiteWO);
+    MatIn kqv;
+    if (own::fused_glue_enabled() && cur_in.mc == nullptr && (attn_width % 32) == 0) {
+        own::sigmoid_gate_quantize_act(attn_kqv, gate, q8, attn_width, n_tok, stream);
+        kqv = mat_staged(nullptr, attn_kqv, q8, attn_width, n_tok, stream, kSiteWO);
+    } else {
+        launch_pdl(sigmoid_gate_k, grid_for((long long) attn_width * n_tok), kBlock, 0,
+                   static_cast<cudaStream_t>(stream), attn_kqv, gate, (long long) attn_width * n_tok);
+        // Apply the gate before projecting with wo.
+        kqv = mat_stage(cur_in.mc, attn_kqv, q8, attn_width, n_tok, stream, kSiteWO);
+    }
     kqv.packed_draft = cur_in.packed_draft;
     if (!team || mat_gemm_path(cur_in.mc, n_tok, kSiteWO) ||
         !team->project(block, false, wo_type, wo, kqv.q8, out, attn_width, n_embd, n_tok, stream))
@@ -2840,15 +2849,30 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     }
     if (w.hooks && w.hooks->predictor)
         w.hooks->predictor->lookahead({w.block, w.position, n_tok, n_embd, n_expert, k, cur, nullptr, nullptr, stream});
-    // gate_inp is F32.
-    if (!mat_router_f32(cur_im.mc, w.gate_inp, cur, logits, n_embd, n_expert, n_tok, stream))
-    launch_pdl(f32_matvec_k, (unsigned) (n_expert * n_tok), kBlock, 0, static_cast<cudaStream_t>(stream),
-               w.gate_inp, cur, logits, n_embd, n_expert, n_tok);
-    // The publication kernels below (one more launch than a router that publishes itself) update both copies.
+    // gate_inp is F32. Opt-in single-launch fused multi-token router (GEMV + Sigmoid + Warp-Bitonic
+    // Top-16 + Normalization + optional vram_slot lookup, reading gate_inp ONCE across n_tok <= 8).
     uint32_t* device_epoch=asynchronous?w.async_group->device_epoch:nullptr;
     if(device_epoch && (!w.async_group->device_slot_of || n_tok!=1 || !own::router_sigmoid_supported(n_expert,k)))
         throw std::runtime_error("latent_moe: invalid device-epoch descriptor");
-    own::router_sigmoid(logits, w.exp_probs_b, ids, rw, n_expert, k, n_tok, routed_scale, stream);
+    bool slots_mapped = false;
+    const bool use_fused_router = own::fused_router_enabled() && w.router_fused_scratch != nullptr &&
+                                  cur_im.mc == nullptr && n_tok >= 1 && n_tok <= 8 &&
+                                  own::router_sigmoid_supported(n_expert, k);
+    if (use_fused_router) {
+        const bool map_here = resident && w.resident_slot_of != nullptr && slots != nullptr;
+        own::router_gemv_top16_fused(w.gate_inp, cur, w.exp_probs_b,
+                                     map_here ? w.resident_slot_of : nullptr,
+                                     trace != nullptr ? logits : nullptr,
+                                     ids, rw,
+                                     map_here ? slots : nullptr,
+                                     w.router_fused_scratch, n_embd, n_expert, n_tok, routed_scale, stream);
+        slots_mapped = map_here;
+    } else {
+        if (!mat_router_f32(cur_im.mc, w.gate_inp, cur, logits, n_embd, n_expert, n_tok, stream))
+        launch_pdl(f32_matvec_k, (unsigned) (n_expert * n_tok), kBlock, 0, static_cast<cudaStream_t>(stream),
+                   w.gate_inp, cur, logits, n_embd, n_expert, n_tok);
+        own::router_sigmoid(logits, w.exp_probs_b, ids, rw, n_expert, k, n_tok, routed_scale, stream);
+    }
     if (w.hooks && w.hooks->cache)
         w.hooks->cache->routed({w.block, w.position, n_tok, n_embd, n_expert, k, cur, ids, rw, stream});
     // Async uses only preallocated resources, with a later fork after the routing doorbell.
@@ -2999,7 +3023,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     if (!batched) {
     // The resident path keeps them there: one kernel turns the router's ids into slot numbers and the
     // matvecs index themselves off this block's planes. No host step, so nothing has to be waited for.
-    if (resident) {
+    if (resident && !slots_mapped) {
         const int n = k * n_tok;
         launch_pdl(map_slots_k, grid_for(n), kBlock, 0, static_cast<cudaStream_t>(stream),
                    ids, w.resident_slot_of, slots, n, n_expert);

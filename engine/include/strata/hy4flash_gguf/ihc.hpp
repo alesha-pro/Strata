@@ -31,4 +31,13 @@ void hc_pre(const float* x, const void* fn, const float* scale, const float* bas
             int n_tok, int n_out, float rms_eps, float hc_eps, float magnitude, void* scratch, float* mixes,
             float* pre, float* post, float* reduced, void* stream, MatCtx* mc = nullptr, int fn_type = 12);
 
+/// Fused pre half + weighted RMSNorm + Q8_1 quantisation of the reduced hidden state (opt-in glue path).
+/// When `pre_staged` is true, `scratch` already holds the flat-RMS + Q8_1 image of `x` written by the
+/// previous `own::hc_post_flat_rms_quantize_act` launch, skipping those two operations entirely.
+void hc_pre_fused_norm_q8(const float* x, const void* fn, const float* scale, const float* base,
+                          const float* norm_w, int hidden, int hc, int n_tok, int n_out, float rms_eps,
+                          float hc_eps, float magnitude, void* scratch, float* mixes, float* pre, float* post,
+                          float* reduced, void* cur_q8, void* stream, MatCtx* mc = nullptr, int fn_type = 12,
+                          bool pre_staged = false);
+
 }  // namespace strata::hy4_flash

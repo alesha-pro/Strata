@@ -1,0 +1,324 @@
+// Fused glue kernels for the Hy4-Flash GGUF engine (clean-room MIT).
+// Every kernel preserves 0-ULP bit-exact parity with its unfused sequence:
+//   - rms_norm_quantize_act         == rms_norm_block + quantize_act
+//   - hc_reduce_rms_quantize_act    == reduce_streams_gated + rms_norm_weighted_wide + quantize_act
+//   - hc_post_flat_rms_quantize_act == hc_post + hc_flat_rms + quantize_act
+//   - sigmoid_gate_quantize_act     == sigmoid_gate_k + quantize_act
+
+#include "strata/hy4flash_gguf/own.hpp"
+
+#include "strata/hy4flash_gguf/own_decode.hpp"
+#include "own/act_quant.cuh"
+
+#include <cuda_runtime.h>
+
+#include <cstdlib>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+
+namespace strata::hy4_flash::own {
+namespace {
+
+constexpr int kSmemOptInBytes = 65536;
+
+int threads_for(std::int64_t cols) { return cols <= 256 ? 64 : cols <= 2048 ? 256 : 512; }
+
+int parse_env_flag(const char* name) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return 0;
+    return std::atoi(v) != 0 ? 1 : 0;
+}
+
+template <class Kernel>
+bool ensure_dynamic_smem(Kernel k, std::size_t need_bytes) {
+    if (need_bytes <= 45056) return true;
+    static std::once_flag once;
+    static int max_optin = 49152;
+    std::call_once(once, [] {
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess) {
+            int attr = 0;
+            if (cudaDeviceGetAttribute(&attr, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
+                attr > max_optin) {
+                max_optin = attr;
+            }
+        }
+    });
+    if (need_bytes + 512 > static_cast<std::size_t>(max_optin)) return false;
+    const int req = static_cast<int>(need_bytes < kSmemOptInBytes ? kSmemOptInBytes : need_bytes);
+    cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, req);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+__device__ __forceinline__ float rms_reduce_inv(float acc, long long cols, float eps, float* warp_sum) {
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 16));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 8));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 4));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 2));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 1));
+    if ((threadIdx.x & 31) == 0) warp_sum[threadIdx.x >> 5] = acc;
+    __syncthreads();
+    float total = 0.0f;
+    for (int i = 0; i < static_cast<int>(blockDim.x >> 5); ++i) total = __fadd_rn(total, warp_sum[i]);
+    const float mean = __fdiv_rn(total, static_cast<float>(cols));
+    return __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(mean, eps)));
+}
+
+// --------------------------------------------------------------------------- 1. RMSNorm + Q8_1
+
+__global__ void rms_norm_quantize_k(const float* __restrict__ x, const float* __restrict__ w,
+                                    float* out_f32, char* __restrict__ out_q8,
+                                    long long cols, float eps, int nb, size_t row_bytes, size_t dsz) {
+    extern __shared__ float s_buf[];
+    __shared__ float warp_sum[32];
+
+    const long long r = blockIdx.x;
+    const float* xr = x + r * cols;
+    float* orow = out_f32 ? (out_f32 + r * cols) : nullptr;
+
+    float acc = 0.0f;
+    for (long long c = threadIdx.x; c < cols; c += blockDim.x) {
+        const float v = xr[c];
+        s_buf[c] = v;
+        acc = __fmaf_rn(v, v, acc);
+    }
+    const float inv = rms_reduce_inv(acc, cols, eps, warp_sum);
+
+    for (long long c = threadIdx.x; c < cols; c += blockDim.x) {
+        float v = __fmul_rn(s_buf[c], inv);
+        if (w != nullptr) v = __fmul_rn(v, w[c]);
+        s_buf[c] = v;
+        if (orow != nullptr) orow[c] = v;
+    }
+    __syncthreads();
+
+    for (int b = threadIdx.x; b < nb; b += blockDim.x) {
+        float v[32];
+        load32<true>(s_buf + 32 * b, v);
+        store_dec_block(out_q8, r * nb + b, nb, static_cast<int>(cols), row_bytes, dsz, v);
+    }
+}
+
+// --------------------------------------------------------------------------- 2. HC Reduce + RMSNorm + Q8_1
+
+__global__ void hc_reduce_rms_quantize_k(const float* __restrict__ x, const float* __restrict__ mixes,
+                                         const float* __restrict__ scale, const float* __restrict__ base,
+                                         const float* __restrict__ norm_w,
+                                         int hidden, int hc, int n_out, float rms_eps, float hc_eps, float magnitude,
+                                         float* __restrict__ post, float* __restrict__ reduced_out,
+                                         char* __restrict__ q8_out, int nb, size_t row_bytes, size_t dsz) {
+    extern __shared__ float s_buf[];
+    __shared__ float warp_sum[32];
+    __shared__ float s_pre[16];
+
+    const int t = static_cast<int>(blockIdx.x);
+    const float* mcol = mixes + static_cast<long long>(t) * n_out;
+    if (threadIdx.x < static_cast<unsigned>(hc)) {
+        const int ih = static_cast<int>(threadIdx.x);
+        const float p = __fadd_rn(__fmul_rn(mcol[ih], scale[0]), base[ih]);
+        s_pre[ih] = __fdividef(1.f, 1.f + __expf(-p)) + hc_eps;
+        if (post != nullptr) {
+            const float q = __fadd_rn(__fmul_rn(mcol[hc + ih], scale[1]), base[hc + ih]);
+            post[t * hc + ih] = __fdividef(1.f, 1.f + __expf(-q)) * magnitude + hc_eps;
+        }
+    }
+    __syncthreads();
+
+    const float* xtok = x + static_cast<long long>(t) * hidden * hc;
+    float acc = 0.0f;
+    for (int d = static_cast<int>(threadIdx.x); d < hidden; d += static_cast<int>(blockDim.x)) {
+        float rval = 0.f;
+        for (int ih = 0; ih < hc; ++ih) rval += xtok[static_cast<long long>(ih) * hidden + d] * s_pre[ih];
+        s_buf[d] = rval;
+        acc = __fmaf_rn(rval, rval, acc);
+    }
+    const float inv = rms_reduce_inv(acc, hidden, rms_eps, warp_sum);
+
+    float* rdst = reduced_out ? (reduced_out + static_cast<long long>(t) * hidden) : nullptr;
+    for (int d = static_cast<int>(threadIdx.x); d < hidden; d += static_cast<int>(blockDim.x)) {
+        float v = __fmul_rn(s_buf[d], inv);
+        if (norm_w != nullptr) v = __fmul_rn(v, norm_w[d]);
+        s_buf[d] = v;
+        if (rdst != nullptr) rdst[d] = v;
+    }
+    __syncthreads();
+
+    for (int b = static_cast<int>(threadIdx.x); b < nb; b += static_cast<int>(blockDim.x)) {
+        float v[32];
+        load32<true>(s_buf + 32 * b, v);
+        store_dec_block(q8_out, static_cast<long long>(t) * nb + b, nb, hidden, row_bytes, dsz, v);
+    }
+}
+
+// --------------------------------------------------------------------------- 3. HC Post + Flat RMSNorm + Q8_1
+
+__global__ void hc_post_flat_rms_quantize_k(const float* __restrict__ y, const float* __restrict__ residual,
+                                            const float* __restrict__ post, int hidden, int hc, float rms_eps,
+                                            float* state_out, float* __restrict__ norm_out,
+                                            char* __restrict__ q8_out, int nb, size_t row_bytes, size_t dsz) {
+    extern __shared__ float s_buf[];
+    __shared__ float warp_sum[32];
+    __shared__ float s_post[16];
+
+    const int t = static_cast<int>(blockIdx.x);
+    if (threadIdx.x < static_cast<unsigned>(hc)) {
+        s_post[threadIdx.x] = post[t * hc + static_cast<int>(threadIdx.x)];
+    }
+    __syncthreads();
+
+    const int hc_width = hidden * hc;
+    const float* ytok = y + static_cast<long long>(t) * hidden;
+    const float* rtok = residual + static_cast<long long>(t) * hc_width;
+    float* stok = state_out + static_cast<long long>(t) * hc_width;
+    float* ntok = norm_out ? (norm_out + static_cast<long long>(t) * hc_width) : nullptr;
+
+    float acc = 0.0f;
+    for (int c = static_cast<int>(threadIdx.x); c < hc_width; c += static_cast<int>(blockDim.x)) {
+        const int d = c % hidden;
+        const int ih = c / hidden;
+        const float val = rtok[c] + ytok[d] * s_post[ih];
+        stok[c] = val;
+        s_buf[c] = val;
+        acc = __fmaf_rn(val, val, acc);
+    }
+    const float inv = rms_reduce_inv(acc, hc_width, rms_eps, warp_sum);
+
+    for (int c = static_cast<int>(threadIdx.x); c < hc_width; c += static_cast<int>(blockDim.x)) {
+        const float nv = __fmul_rn(s_buf[c], inv);
+        s_buf[c] = nv;
+        if (ntok != nullptr) ntok[c] = nv;
+    }
+    __syncthreads();
+
+    for (int b = static_cast<int>(threadIdx.x); b < nb; b += static_cast<int>(blockDim.x)) {
+        float v[32];
+        load32<true>(s_buf + 32 * b, v);
+        store_dec_block(q8_out, static_cast<long long>(t) * nb + b, nb, hc_width, row_bytes, dsz, v);
+    }
+}
+
+// --------------------------------------------------------------------------- 4. Sigmoid Gate + Q8_1
+
+__global__ void __launch_bounds__(256) sigmoid_gate_quantize_k(
+    float* __restrict__ attn_kqv, const float* __restrict__ gate, char* __restrict__ q8_out,
+    int width, int nb, long long total_blocks, size_t row_bytes, size_t dsz) {
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total_blocks) return;
+    const long long col = i / nb;
+    const int b = static_cast<int>(i - col * nb);
+    const long long base = col * width + 32LL * b;
+    float* xp = attn_kqv + base;
+    const float* gp = gate + base;
+
+    float v[32];
+#pragma unroll
+    for (int e = 0; e < 32; ++e) {
+        const float gated = xp[e] * __fdividef(1.f, 1.f + __expf(-gp[e]));
+        xp[e] = gated;
+        v[e] = gated;
+    }
+    store_dec_block(q8_out, i, nb, width, row_bytes, dsz, v);
+}
+
+void check_launch(const char* what) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+}
+
+}  // namespace
+
+bool fused_glue_enabled() {
+    static const bool on = parse_env_flag("STRATA_HY4_FLASH_FUSED_GLUE") != 0;
+    return on;
+}
+
+bool fused_router_enabled() {
+    static const bool on = parse_env_flag("STRATA_HY4_FLASH_FUSED_ROUTER") != 0;
+    return on;
+}
+
+void rms_norm_quantize_act(const float* x, const float* w, float* out_f32, void* out_q8, std::int64_t rows,
+                           std::int64_t cols, float eps, void* stream) {
+    if (x == nullptr || out_q8 == nullptr || stream == nullptr || rows < 0 || cols < 32 || (cols % 32) != 0) {
+        throw std::invalid_argument("rms_norm_quantize_act: invalid arguments");
+    }
+    if (rows == 0) return;
+    const std::size_t smem = static_cast<std::size_t>(cols) * sizeof(float);
+    if (!ensure_dynamic_smem(rms_norm_quantize_k, smem)) {
+        // Fallback for very wide rows or GPUs without sufficient opt-in SMEM.
+        if (out_f32 == nullptr) {
+            throw std::runtime_error("rms_norm_quantize_act: cols exceeds shared memory and out_f32 is null");
+        }
+        rms_norm_block(x, w, out_f32, rows, cols, eps, stream);
+        quantize_act(out_f32, out_q8, static_cast<int>(cols), static_cast<int>(rows), stream);
+        return;
+    }
+    const int nb = static_cast<int>(cols / 32);
+    const size_t row_bytes = act_size(static_cast<int>(cols), 1);
+    const size_t dsz = row_dsz(static_cast<int>(cols));
+    rms_norm_quantize_k<<<static_cast<unsigned>(rows), threads_for(cols), smem, static_cast<cudaStream_t>(stream)>>>(
+        x, w, out_f32, static_cast<char*>(out_q8), cols, eps, nb, row_bytes, dsz);
+    check_launch("rms_norm_quantize_act");
+}
+
+void hc_reduce_rms_quantize_act(const float* x, const float* mixes, const float* scale, const float* base,
+                                const float* norm_w, int hidden, int hc, int n_tok, int n_out, float rms_eps,
+                                float hc_eps, float magnitude, float* post, float* reduced_out, void* q8_out,
+                                void* stream) {
+    if (x == nullptr || mixes == nullptr || scale == nullptr || base == nullptr || q8_out == nullptr ||
+        stream == nullptr || hidden < 32 || (hidden % 32) != 0 || hc < 1 || hc > 16 || n_tok < 1) {
+        throw std::invalid_argument("hc_reduce_rms_quantize_act: invalid arguments");
+    }
+    const std::size_t smem = static_cast<std::size_t>(hidden) * sizeof(float);
+    if (!ensure_dynamic_smem(hc_reduce_rms_quantize_k, smem)) {
+        throw std::runtime_error("hc_reduce_rms_quantize_act: hidden exceeds shared memory capacity");
+    }
+    const int nb = hidden / 32;
+    const size_t row_bytes = act_size(hidden, 1);
+    const size_t dsz = row_dsz(hidden);
+    hc_reduce_rms_quantize_k<<<static_cast<unsigned>(n_tok), threads_for(hidden), smem,
+                               static_cast<cudaStream_t>(stream)>>>(
+        x, mixes, scale, base, norm_w, hidden, hc, n_out, rms_eps, hc_eps, magnitude,
+        post, reduced_out, static_cast<char*>(q8_out), nb, row_bytes, dsz);
+    check_launch("hc_reduce_rms_quantize_act");
+}
+
+void hc_post_flat_rms_quantize_act(const float* y, const float* residual, const float* post, int hidden, int hc,
+                                   int n_tok, float rms_eps, float* state_out, float* norm_out, void* q8_out,
+                                   void* stream) {
+    if (y == nullptr || residual == nullptr || post == nullptr || state_out == nullptr || q8_out == nullptr ||
+        stream == nullptr || hidden < 1 || hc < 1 || hc > 16 || ((hidden * hc) % 32) != 0 || n_tok < 1) {
+        throw std::invalid_argument("hc_post_flat_rms_quantize_act: invalid arguments");
+    }
+    const int hc_width = hidden * hc;
+    const std::size_t smem = static_cast<std::size_t>(hc_width) * sizeof(float);
+    if (!ensure_dynamic_smem(hc_post_flat_rms_quantize_k, smem)) {
+        throw std::runtime_error("hc_post_flat_rms_quantize_act: hc_width exceeds shared memory capacity");
+    }
+    const int nb = hc_width / 32;
+    const size_t row_bytes = act_size(hc_width, 1);
+    const size_t dsz = row_dsz(hc_width);
+    hc_post_flat_rms_quantize_k<<<static_cast<unsigned>(n_tok), threads_for(hc_width), smem,
+                                  static_cast<cudaStream_t>(stream)>>>(
+        y, residual, post, hidden, hc, rms_eps, state_out, norm_out, static_cast<char*>(q8_out),
+        nb, row_bytes, dsz);
+    check_launch("hc_post_flat_rms_quantize_act");
+}
+
+void sigmoid_gate_quantize_act(float* attn_kqv, const float* gate, void* q8_out, int width, int n_tok, void* stream) {
+    if (attn_kqv == nullptr || gate == nullptr || q8_out == nullptr || stream == nullptr ||
+        width < 32 || (width % 32) != 0 || n_tok < 1) {
+        throw std::invalid_argument("sigmoid_gate_quantize_act: invalid arguments");
+    }
+    const int nb = width / 32;
+    const long long total = static_cast<long long>(nb) * n_tok;
+    const unsigned grid = static_cast<unsigned>((total + 255) / 256);
+    const size_t row_bytes = act_size(width, 1);
+    const size_t dsz = row_dsz(width);
+    sigmoid_gate_quantize_k<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        attn_kqv, gate, static_cast<char*>(q8_out), width, nb, total, row_bytes, dsz);
+    check_launch("sigmoid_gate_quantize_act");
+}
+
+}  // namespace strata::hy4_flash::own

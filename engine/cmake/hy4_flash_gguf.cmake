@@ -1,6 +1,7 @@
 # Strata's own prompt GEMM for the Hy4 GGUF engine (clean-room; no ggml, no llama.cpp kernels).
 add_library(strata_hy4_flash_own STATIC src/hy4flash_gguf/pgemm/prompt_gemm.cu src/hy4flash_gguf/pgemm/dense_gemm.cu src/hy4flash_gguf/own/rms_norm.cu src/hy4flash_gguf/own/router.cu
-    src/hy4flash_gguf/own/decode_mv.cu src/hy4flash_gguf/own/decode_misc.cu)
+    src/hy4flash_gguf/own/decode_mv.cu src/hy4flash_gguf/own/decode_misc.cu
+    src/hy4flash_gguf/own/head_screen.cu src/hy4flash_gguf/own/fused_glue.cu)
 target_include_directories(strata_hy4_flash_own PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(strata_hy4_flash_own PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
 target_link_libraries(strata_hy4_flash_own PUBLIC CUDA::cudart CUDA::cublas)
@@ -97,6 +98,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(router_sigmoid_parity PRIVATE ${_strata_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(router_sigmoid_parity PRIVATE strata_hy4_flash_own ${_strata_gpu_runtime_target})
   add_test(NAME router_sigmoid_parity COMMAND router_sigmoid_parity)
+  add_executable(hy4_flash_w11_test tests/hy4flash_gguf/w11_head_router_graph_test.cu)
+  target_include_directories(hy4_flash_w11_test PRIVATE ${_strata_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(hy4_flash_w11_test PRIVATE strata_hy4_flash strata_hy4_flash_own ${_strata_gpu_runtime_target})
+  add_test(NAME hy4_flash_w11_test COMMAND hy4_flash_w11_test --no-bench)
+  set_tests_properties(hy4_flash_w11_test PROPERTIES SKIP_RETURN_CODE 77)
   # Strata's own prompt GEMM: float64 oracle of rule E, FORMAT-SPEC golden vectors, bit identity, own dequantisers + DenseGemm (GPU, sm_61+)
   add_executable(hy4_flash_pgemm_test tests/hy4flash_gguf/pgemm_test.cu)
   target_include_directories(hy4_flash_pgemm_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf)
