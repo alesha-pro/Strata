@@ -717,7 +717,10 @@ __global__ __launch_bounds__(kSelectBlock) void select_radix_k(const float* __re
         __syncthreads();
     };
 
-    const int nv4 = nv >> 2;
+    // IndexerCache reserves an extra pool for carry. Its 65,537-float
+    // stride at 256K leaves three out of four query rows misaligned for
+    // float4. The scalar tail in each pass can cover the entire row.
+    const int nv4 = (reinterpret_cast<uintptr_t>(sc) & 15u) == 0 ? nv >> 2 : 0;
     const float4* sc4 = reinterpret_cast<const float4*>(sc);
 
     // Pass 1: bits 31..21 (2048 buckets)
