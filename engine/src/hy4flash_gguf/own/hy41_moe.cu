@@ -274,6 +274,60 @@ __global__ void window_gate(ExpertGroup w, const int* ids, const int* map,
                           Ptr(w.up)+w.up_stride*e, q, hidden, nullptr, clamp, tmp, true);
 }
 
+// Quantize once on the producer with the exact pack used by window_gate.
+// One warp also routes all K picks to their physical slots. No counter or
+// device-to-host round trip is needed to size a replay's grid.
+template<int R>
+__global__ void post_rows(PeerTargets dst, const int* placement, const float* x,
+                          const int* ids, const float* weights, int m) {
+    constexpr int block = 256, vectors = block/32*sizeof(Q8)/sizeof(uint4);
+    __shared__ __align__(16) Q8 image[block/32];
+    int t = threadIdx.x;
+    pack(x[blockIdx.x*block+t],image+t/32);
+    __syncthreads();
+    if (t < vectors) {
+        uint4 v = reinterpret_cast<const uint4*>(image)[t];
+        #pragma unroll
+        for (int g=0; g<R; ++g)
+            static_cast<uint4*>(dst.rank[g].input)[blockIdx.x*vectors+t] = v;
+    }
+    if (blockIdx.x < m && t < 32) {
+        int p = blockIdx.x*K+t;
+        int loc = t<K ? placement[ids[p]] : -1;
+        #pragma unroll
+        for (int g=0; g<R; ++g) {
+            bool mine = loc >= g*E && loc < (g+1)*E;
+            unsigned mask = __ballot_sync(~0u,mine);
+            if (t<K) {
+                dst.rank[g].slots[p] = mine ? loc-g*E : -1;
+                dst.rank[g].weights[p] = weights[p];
+            }
+            if (!t) dst.rank[g].slots[m*K+blockIdx.x] = mask;
+        }
+    }
+    // Peer readers are ordered by the graph fork after this launch.
+    __threadfence_system();
+}
+
+// One grid row per average local pick. Revisit the same row on overflow.
+// Every rank keeps the original pick indices for ordered window_fold.
+template<int T>
+__global__ void peer_gate(ExpertGroup w, const Q8* input, Q8* hidden, float clamp, int m, int width) {
+    __shared__ float tmp[32];
+    int token = blockIdx.y/width;
+    unsigned active = w.index[m*K+token];
+    int count = __popc(active);
+    for (int at=blockIdx.y%width; at<count; at+=width) {
+        int p = token*K+int(__fns(active,0,at+1));
+        int e = w.index[p];
+        small_rows<T,true,1>({e,p,1},nullptr,Ptr(w.gate)+w.gate_stride*e,
+                             Ptr(w.up)+w.up_stride*e,input,hidden,nullptr,clamp,tmp);
+        // Warp zero reads the activation after all warps fill tmp.
+        // Finish reading before the next pick starts overwriting it.
+        if (at+width<count) __syncthreads();
+    }
+}
+
 // One CTA per hit for the partial-offload path. Both the input and
 // intermediate stay in shared memory. This trades parallelism for fewer
 // launches, so retain the two-stage option for short, sparse windows.
@@ -590,6 +644,36 @@ static int window_mode() {
 
 int mma_min_tokens() { return mma_cutover(); }
 bool fused_window() { return window_mode() != 0; }
+
+void publish_window(PeerTargets targets, int ranks, const int* placement, const float* x,
+                    const int* ids, const float* weights, int m, void* stream) {
+    if (m<1 || m>8 || !placement || (ranks!=2 && ranks!=4))
+        throw std::invalid_argument("invalid EP publish geometry");
+    auto st = static_cast<cudaStream_t>(stream);
+    if (ranks==4) post_rows<4><<<m*D/256,256,0,st>>>(targets,placement,x,ids,weights,m);
+    else post_rows<2><<<m*D/256,256,0,st>>>(targets,placement,x,ids,weights,m);
+}
+
+void peer_window(ExpertGroup planes, int gu, int dn, PeerWindow local, float* y,
+                 int m, float clamp, void* workspace, void* stream, int ranks) {
+    if (m<1 || m>8 || (ranks!=2 && ranks!=4))
+        throw std::invalid_argument("invalid EP peer geometry");
+    planes.index = local.slots;
+    auto* hidden = static_cast<Q8*>(workspace);
+    auto st = static_cast<cudaStream_t>(stream);
+    const int width = K/ranks;
+    format(gu,[&](auto type) {
+        peer_gate<decltype(type)::value><<<dim3(D/32,m*width),256,0,st>>>(
+            planes,static_cast<const Q8*>(local.input),hidden,clamp,m,width);
+    });
+    format(dn,[&](auto type) {
+        constexpr int T = decltype(type)::value;
+        if (ranks==4)
+            window_fold<T,4><<<dim3(D/4,m),128,0,st>>>(planes,nullptr,nullptr,hidden,local.weights,y);
+        else
+            window_fold<T,8><<<dim3(D/4,m),256,0,st>>>(planes,nullptr,nullptr,hidden,local.weights,y);
+    });
+}
 
 void weighted(ExpertGroup planes, int gu, int dn, const float* x, const int* ids,
               const int* map, const float* weights, float* y, int m,

@@ -124,6 +124,49 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("compact window changed rank output");
         std::printf("peer fold owners=%d normal_us=%.3f compact_us=%.3f exact=%d\n",
                     owners,normal_us,compact_us,m*D);
+        // Rank zero owns exactly the slots in dm. Capture the producer and
+        // consumer, then check every bit against the original window with
+        // changing input and different routing picks on replay.
+        int placement[E];
+        for (int e=0; e<E; ++e) placement[e] = map[e]<0 ? E+e : e;
+        auto* table = allocate(E,placement);
+        PeerTargets dst{};
+        for (int g=0; g<owners; ++g)
+            dst.rank[g] = {allocate<float>(m*D),allocate<int>(m*(K+1)),allocate<float>(m*K)};
+        cudaGraph_t graph;
+        cudaGraphExec_t exec;
+        check(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal),"peer pack capture");
+        publish_window(dst,owners,table,dx,di,dw,m,stream);
+        peer_window(group,gu,dn,dst.rank[0],dy,m,7.f,ws,stream,owners);
+        check(cudaStreamEndCapture(stream,&graph),"peer pack end");
+        check(cudaGraphInstantiate(&exec,graph,0),"peer pack instantiate");
+        check(cudaGraphDestroy(graph),"peer pack graph release");
+        for (int round=0; round<2; ++round) {
+            if (round) {
+                check(cudaMemcpy(dx,x.data()+m*D,m*D*4,cudaMemcpyHostToDevice),"change input");
+                check(cudaMemcpy(di,ids.data()+m*K,m*K*4,cudaMemcpyHostToDevice),"change picks");
+                sm86::weighted(group,gu,dn,dx,di,dm,dw,dy,m,7.f,ws,stream);
+                check(cudaStreamSynchronize(stream),"changed reference");
+                check(cudaMemcpy(ref.data(),dy,m*D*4,cudaMemcpyDeviceToHost),"copy changed reference");
+            }
+            check(cudaMemsetAsync(dy,0xff,m*D*4,stream),"poison peer result");
+            check(cudaMemsetAsync(ws,0xff,m*K*D/32*36,stream),"poison peer hidden");
+            check(cudaGraphLaunch(exec,stream),"peer pack replay");
+            check(cudaStreamSynchronize(stream),"peer pack join");
+            check(cudaMemcpy(out.data(),dy,m*D*4,cudaMemcpyDeviceToHost),"copy peer result");
+            if (std::memcmp(out.data(),ref.data(),m*D*4))
+                throw std::runtime_error("posted Q8 window changed rank output");
+        }
+        check(cudaMemcpy(dx,x.data(),m*D*4,cudaMemcpyHostToDevice),"restore input");
+        check(cudaMemcpy(di,ids.data(),m*K*4,cudaMemcpyHostToDevice),"restore picks");
+        check(cudaGraphExecDestroy(exec),"peer pack exec release");
+        check(cudaFree(table),"peer placement release");
+        for (int g=0; g<owners; ++g) {
+            check(cudaFree(dst.rank[g].input),"peer input release");
+            check(cudaFree(dst.rank[g].slots),"peer slots release");
+            check(cudaFree(dst.rank[g].weights),"peer weights release");
+        }
+        std::printf("peer posted Q8 owners=%d replays=2 exact=%d\n",owners,2*m*D);
         check(cudaFree(dm), "fold map release");
     }
     profile::Session measurements(argc == 5 ? argv[4] : nullptr);

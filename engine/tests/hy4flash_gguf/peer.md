@@ -131,6 +131,11 @@ to zero to return to ordinary EP.
   sums directly into disjoint primary rows. One rank-ordered kernel
   consumes those rows after the graph join. Independent rank graphs
   keep the tagged stores because they have no cross-device join.
+  Mode 3 uses 16 divided by the rank count warps to combine local picks.
+  Mode 4 also packs the input of fully resident fused windows once on
+  GPU0. One peer receives 1728 activation bytes per token, 16 local slot
+  IDs, 16 FP32 weights and a bitmask. Extra picks revisit the same gate
+  grid row. The mask does not change the order of FP32 accumulation.
   STRATA_HY4_FLASH_PREFILL_PROFILE=1 also reports HY4_FLASH_EP_REPLAY.
   Its device_ms is a CUDA event interval around one whole verifier graph
   replay, including the peer join. DFLY_WIDTH counts host elapsed time
@@ -152,8 +157,13 @@ to zero to return to ordinary EP.
   or 32 sparse heads, and 512 latent channels. Each rank absorbs the key
   projection, scores its query heads and applies the matching value weights.
   Sliding attention refreshes the union of live windows on each call. Sparse
-  prompts copy the visible prefix to peer scratch. Short sparse queries read
-  primary KV directly. Tiered sparse layers stay on the primary. Budget
+  prompts copy the visible prefix to peer scratch. Add 4 to place the
+  query projection and rotary positions on the corresponding head owners.
+  Add 8 to send a selected linear key once per verifier window, even if
+  multiple queries request it. The automatic split planner uses the original
+  head count to keep key ranges consistent across ranks. Without bit 8
+  short sparse queries read primary KV directly. Tiered sparse layers stay
+  on the primary. Budget
   additional room on every rank for weights, KV and attention scratch.
 - STRATA_HY4_FLASH_EP_CANONICAL=1 caps tiles at 128 and permits reuse only
   through a complete prompt tile. Mode 2 caps tiles at four, uses the

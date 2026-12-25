@@ -99,6 +99,7 @@ struct Local {
 struct Block {
     Layer layer{};
     Placement plan;
+    int* placement = nullptr;
     std::array<float, experts> heat{};
     cpu::NativeFmt fmt{};
     Local local[4];
@@ -309,6 +310,9 @@ template<int R> class Group final : public Team {
     bool packed_dma = false;
     bool graph_return = false;
     bool compact_fold = false;
+#ifdef STRATA_HY41_SM86_MOE
+    sm86::PeerTargets targets{};
+#endif
     bool prefetch = false;
     int tile = max_tile;
 
@@ -348,6 +352,7 @@ template<int R> class Group final : public Team {
         r.projection = r.alloc<float>(window*3072/R);
 #ifdef STRATA_HY41_SM86_MOE
         r.sm_scratch = r.alloc<uint8_t>(sm86::scratch(tile));
+        targets.rank[g] = {r.input,r.ids,r.weights};
 #endif
         auto& b = box[g];
         b.epoch = r.alloc<unsigned>(max_blocks);
@@ -853,6 +858,7 @@ template<int R> class Group final : public Team {
         const bool cpu = b.partial && !prompt;
 #ifdef STRATA_HY41_SM86_MOE
         const bool packed = prompt && packed_dma && use_sm86(b.layer) && m >= sm86::mma_min_tokens();
+        const bool post = !prompt && b.placement && m <= 8 && sm86::fused_window();
 #else
         const bool packed = false;
 #endif
@@ -888,9 +894,21 @@ template<int R> class Group final : public Team {
             fork(main, root);
         }
         else {
-            if (profile::active)
-                profile::start("p2p_exchange", main, 0, 4ull * m * (dim * 2 + picks * 2) * (R-1));
-            publish<R><<<(m*dim/4+255)/256,256,0,main>>>(inputs,x,ids,weights,m);
+            if (profile::active) {
+                // Per peer, count input, slots, weights and the FP32 return.
+                // A posted Q8 window adds one active-pick mask per token.
+                size_t row_bytes = 4ull * (dim * 2 + picks * 2);
+#ifdef STRATA_HY41_SM86_MOE
+                if (post) row_bytes = 36ull * (dim / 32) + 4ull * (dim + picks * 2 + 1);
+#endif
+                profile::start("p2p_exchange", main, 0, row_bytes * m * (R-1));
+            }
+#ifdef STRATA_HY41_SM86_MOE
+            if (post)
+                sm86::publish_window(targets,R,b.placement,x,ids,weights,m,main);
+            else
+#endif
+                publish<R><<<(m*dim/4+255)/256,256,0,main>>>(inputs,x,ids,weights,m);
             // All ranks must participate in the same DAG. Capturing local
             // graph launches would leave other devices outside the replay.
             if (coordinated) fork(main);
@@ -940,6 +958,12 @@ template<int R> class Group final : public Team {
             };
             auto product = [&] {
 #ifdef STRATA_HY41_SM86_MOE
+                if (post) {
+                    sm86::peer_window(v.hot,b.layer.type[0],b.layer.type[2],targets.rank[g],
+                                      sum,m,b.layer.clamp,r.sm_scratch,s,R);
+                    reduce();
+                    return;
+                }
                 // Replay reads the current live map. Prompts and ordered
                 // checks still require separate per-pick outputs.
                 if (!prompt && m <= 8 && use_sm86(b.layer) && sm86::fused_window()) {
@@ -1106,7 +1130,8 @@ public:
         mapped_checks = order && std::atoi(order) == 2;
         const auto* gather = std::getenv("STRATA_HY4_FLASH_EP_ROOT");
         root = !ordered && gather && std::atoi(gather);
-        compact_fold = root && std::atoi(gather) == 3;
+        const bool post = root && std::atoi(gather) == 4;
+        compact_fold = post || (root && std::atoi(gather) == 3);
         graph_return = compact_fold || (root && std::atoi(gather) == 2);
         if (compact_fold) std::fprintf(stderr, "HY4_FLASH_EP_ROOT fold_warps=%d\n", picks/R);
         if (graph_return) std::fprintf(stderr, "HY4_FLASH_EP_ROOT graph_direct=1\n");
@@ -1202,6 +1227,19 @@ public:
                 if (!CpuExperts::make_format(l.type[0], l.type[2], dim, dim, l.clamp, b.fmt, err))
                     throw std::runtime_error("EP CPU format: " + err);
             }
+#ifdef STRATA_HY41_SM86_MOE
+            // A resident map cannot change during replay. Leave live
+            // cache and ordered paths on their per-rank maps.
+            if (post && !b.partial && use_sm86(l) && sm86::fused_window()) {
+                static_assert(window*picks >= 8*(picks+1));
+                Map table;
+                for (int i=0; i<experts; ++i) table[i] = b.plan.owner[i]*experts+b.plan.slot[i];
+                select(0);
+                b.placement = a[0].template alloc<int>(experts);
+                check(cudaMemcpy(b.placement,table.data(),sizeof(table),cudaMemcpyHostToDevice),"EP placement");
+                if (blocks.size()==1) std::fprintf(stderr,"HY4_FLASH_EP_ROOT posted_row_bytes=1728\n");
+            }
+#endif
         }
         if (stage[0] && !ordered) {
             select(0);

@@ -29,6 +29,14 @@ constexpr size_t bytes(int t) { return size_t(D) * D / 256 * block_bytes(t); }
 // active picks, in router order. Null slots denote a fully resident layer.
 bool fused_window();
 int mma_min_tokens();
+// Fully resident EP windows. Each recipient has space for m Q8 rows,
+// m*K physical slots followed by m masks, and m*K router weights.
+struct PeerWindow { void* input; int* slots; float* weights; };
+struct PeerTargets { PeerWindow rank[4]; };
+void publish_window(PeerTargets targets, int ranks, const int* placement, const float* x,
+                    const int* ids, const float* weights, int m, void* stream);
+void peer_window(ExpertGroup planes, int gu, int dn, PeerWindow local, float* y,
+                 int m, float clamp, void* workspace, void* stream, int ranks);
 void weighted(ExpertGroup planes, int gu, int dn, const float* x, const int* ids,
               const int* slot_of, const float* weights, float* y, int m,
               float clamp, void* workspace, void* stream, int ep_ranks = 1);
