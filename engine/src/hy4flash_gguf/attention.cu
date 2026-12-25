@@ -19,6 +19,7 @@
 #endif
 #include "own/host_alloc.hpp"
 #include "peer_team.hpp"
+#include "peer_attention.hpp"
 #include "strata/kernels/mla_latent_attn.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -1070,7 +1071,12 @@ __global__ __launch_bounds__(kBlock) void mla_attend_group_k(
 }
 
 /// The tensor-core path is Strata's own kernel: strata/kernels/mla_latent_attn.hpp, src/kernels/cuda/mla_latent_attn.cu.
-constexpr int kMmaH = 32;       ///< head multiple the path serves
+constexpr int kMmaH = 32;
+bool mma_heads(int heads) {
+    // The TC kernel masks the final 16-head tile. An 8-head shard
+    // occurs only on four-way sparse attention.
+    return heads % kMmaH == 0 || ((heads == 8 || heads == 16) && peer::attention_mode());
+}
 constexpr int kMmaTile = 16;    ///< heads one kernel block takes
 constexpr int kMmaC = 64;       ///< slots of one split-chunk unit (split counts are sized with it)
 constexpr int kMmaV = 512;      ///< latent width the path serves
@@ -1345,7 +1351,7 @@ bool mla_mma_usable(int kv_lora, int n_rot, int n_head, bool kv_fp16) {
         return v == nullptr || std::atoi(v) != 0;
     }();
     const bool sm80 = strata::hy4_flash::own::compute_major() >= 8;   // per device, not the first one asked
-    return want && sm80 && kv_fp16 && kv_lora == kMmaV && n_rot == kMmaRot && n_head % kMmaH == 0;
+    return want && sm80 && kv_fp16 && kv_lora == kMmaV && n_rot == kMmaRot && mma_heads(n_head);
 #endif
 }
 
@@ -1479,7 +1485,7 @@ std::size_t mla_attention_scratch_bytes(int kv_lora, int v_head, int n_head, int
     // and the gathered path's slot list, one int a selected cell a query.
     if (max_sel > 0) b += (std::size_t) n_tok * max_sel * sizeof(int32_t);
     // Each split stores a latent sum, maximum score and softmax denominator.
-    const bool mma_maybe = kv_lora == kMmaV && n_head % kMmaH == 0;
+    const bool mma_maybe = kv_lora == kMmaV && mma_heads(n_head);
     // A per-query call cuts each query's range the way a one-token call does, so it has that many chunks
     // for each of its n_tok queries - more than an n_tok call would.
     const int sp_tok = per_query ? 1 : n_tok;

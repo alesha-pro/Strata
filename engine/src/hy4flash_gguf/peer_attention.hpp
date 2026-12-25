@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <cstdlib>
+#include <cstdint>
+
+namespace strata::hy4_flash {
+struct MlaPerQuery;
+namespace peer {
+
+// 1 = prompt, 2 = decode/verify, 3 = both. The unsharded paths retain their
+// original kernel selection and graph layout.
+inline int attention_mode() {
+    static const int mode = [] {
+        const char* ep = std::getenv("STRATA_HY4_FLASH_EP");
+        const char* v = std::getenv("STRATA_HY4_FLASH_EP_HEADS");
+        return ep && std::atoi(ep) > 1 && v ? std::atoi(v) : 0;
+    }();
+    return mode;
+}
+
+struct AttentionTile {
+    int block, heads, rows, n_kv, stride, window, ring;
+    const float *query, *rope, *sinks;
+    const void *kb, *vb, *lat, *pe;
+    int kt, vt;
+    const int32_t *pos, *kv_pos, *length, *sel;
+    int n_sel, max_sel;
+    bool linear, slots;
+    const MlaPerQuery* pq;
+    float* result;
+};
+
+} // namespace peer
+} // namespace strata::hy4_flash

@@ -38,6 +38,7 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #include "strata/hy4flash_gguf/host_memory.hpp"
 #include "cpu_split_fit.hpp"
 #include "peer_team.hpp"
+#include "peer_attention.hpp"
 #include "strata/core/host_graph_launch.hpp"
 #include "strata/hy4flash_gguf/attention.hpp"
 #include "strata/hy4flash_gguf/head_screen.hpp"
@@ -6348,7 +6349,16 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     kvn.as<float>(), n_embd, q_lora, kv_lora, qk_head, n_rot, n_head, nt,
                     d_pos.as<int32_t>(), rms_eps, rope_base, p_sc.p, pj, cur_in, stream, opt.picture ? opt.picture->rope : ImageRope{});
         probe("mla_project");
-        if (pq_merged) {
+        const bool shard_heads = wk.team && opt.cache && kv_format(*opt.cache) == kKvQ8 &&
+            (peer::attention_mode() & (nt > kWindowTokens ? 1 : 2)) && !opt.picture &&
+            (n_head == 32 || n_head == 64) && kv_lora == 512 && n_rot == 64 &&
+            qk_head == 256 && nope == 192 && v_head == 256 &&
+            (pq_merged || !per_query) && nt <= std::max(9, std::min(4096, prefill_compute_chunk())) &&
+            (window ? opt.cache->is_swa_ring(il) : !opt.cache->is_dsa_tiered(il)) &&
+            !opt.on_attn && !opt.teacher_state && !opt.poison_scratch;
+        if (shard_heads) {
+            // Each rank absorbs only the heads it will score below.
+        } else if (pq_merged) {
             // [kv_lora, nt, n_head], the batched layout, which is what the per-query attention reads.
             mla_absorb(pj.q, kb.p, kb.type, qk_head, nope, kv_lora, n_head, nt, absorbed.as<float>(), a_sc.p,
                        stream, &pq_meta);
@@ -6568,7 +6578,13 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             profile::start(sliding ? "swa_attn" : "mla_attn", stream,
                            2. * n_head * (pairs * (2 * kv_lora + n_rot) + 1. * nt * kv_lora * v_head));
         }
-        if (pq_merged) {
+        if (shard_heads) {
+            wk.team->attend({il, n_head, nt, pq_merged ? base_pos + nt : attn_n_kv, attn_kv_stride,
+                             window, attn_ring_mask, pj.q, pj.q_pe, sinks.as<float>(), kb.p, vb.p,
+                             keys, keys_pe, kb.type, vb.type, d_pos.as<int32_t>(), attn_kv_pos,
+                             attn_d_n_kv, attn_sel, n_sel, max_sel, attn_kv_pos_linear,
+                             attn_sel_is_slots, pq_merged ? &pq_meta : nullptr, kqv.as<float>()}, stream);
+        } else if (pq_merged) {
             // Every query's own count comes from pq_meta; n_kv is the largest of them.
             mla_attention(absorbed.as<float>(), pj.q_pe, keys, keys_pe, keys_format, sinks.as<float>(), vb.p,
                           vb.type, kv_lora, n_rot, v_head, n_head, nt, attn_sel_is_slots ? attn_n_kv : (base_pos + nt),
@@ -6603,7 +6619,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             const char* v = std::getenv("STRATA_HY4_FLASH_DFLY_PQ_CHECK");
             return v != nullptr && std::atoi(v) != 0;
         }();
-        if (pq_merged && pq_check) {
+        if (!shard_heads && pq_merged && pq_check) {
             const std::size_t na = (std::size_t) kv_lora * nt * n_head, nk = (std::size_t) v_head * n_head * nt;
             Buf ra(na * 4), rk(nk * 4);
             for (int j = 0; j < nt; ++j) {

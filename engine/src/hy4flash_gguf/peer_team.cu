@@ -3,6 +3,7 @@
 // Single host scheduler, one compute stream per CUDA rank. The trunk remains
 // on visible device 0. Only projections and routed experts leave that device.
 #include "peer_team.hpp"
+#include "peer_attention.cuh"
 #include "prefill_profile.hpp"
 #include "peer_plan.hpp"
 #include "peer_reduce.cuh"
@@ -102,6 +103,8 @@ struct Rank : Arena {
     float *input{}, *weights{}, *parts{}, *gate{}, *up{}, *projection{};
     uint8_t *q{}, *hidden{}, *staging{};
     std::map<std::pair<int,bool>, void*> projections;
+    std::map<int, char*> head_weights;
+    std::pair<char*, size_t> head_work{}, head_kv{};
     cudaEvent_t sent{}, gathered{};
     cudaStream_t copy{};
     cudaEvent_t staged{}, consumed{};
@@ -215,6 +218,7 @@ template<int R> class Group final : public Team {
     // A smaller exchange may start while the previous split is retiring.
     // Keep packet banks and replay epochs independent across the layouts.
     Mailbox<R> box[R]{}, small_box[R]{};
+    int reported_heads = 0;
     bool ordered = false;
     bool root = false;
     float* gathered = nullptr;
@@ -913,6 +917,95 @@ public:
                 latent + off*dim, static_cast<cudaStream_t>(stream), stage_all,
                 off + step >= rows && it != blocks.end() ? &it->second : nullptr, predicted);
         if (timing && rows > window) routed->mark(static_cast<cudaStream_t>(stream));
+    }
+
+    void attend(const AttentionTile& x, void* stream) override {
+        Restore restore;
+        const auto main = static_cast<cudaStream_t>(stream);
+        const int h = x.heads / R, m = x.rows, ne = h * m;
+        const auto kb = x.kt == 30 ? 192*512*2ull : own::mmvq_weight_bytes(x.kt,192,512);
+        const auto vb = x.vt == 30 ? 512*256*2ull : own::mmvq_weight_bytes(x.vt,512,256);
+        if (m > tile || !kb || !vb || h*576 > picks*dim)
+            throw std::invalid_argument("EP head geometry");
+        const size_t absorbed = size_t(ne)*512*4;
+        const size_t scratch = std::max(mla_absorb_scratch_bytes(192,m,h),
+            mla_attention_scratch_bytes(512,256,h,m,x.stride,x.max_sel,x.pq != nullptr,x.window));
+        HeadPackets<R> packets{};
+        // Temporary query slices fit in the otherwise idle routed parts.
+        // Preserve prior allocations referenced by already captured graphs.
+        for (int g = R-1; g >= 0; --g) {
+            auto& r = a[g];
+            select(g);
+            packets.q[g] = r.parts;
+            packets.rope[g] = r.parts + 256*ne;
+            auto& buffer = r.head_work;
+            if (buffer.second < absorbed + scratch) {
+                buffer.second = absorbed + scratch;
+                buffer.first = r.template alloc<char>(buffer.second);
+            }
+            if (!g) continue;
+            const size_t rows = x.ring ? x.ring+1 : m > window ? x.stride : 0;
+            if (rows*672 > r.head_kv.second) {
+                r.head_kv.second = rows*672;
+                r.head_kv.first = r.template alloc<char>(rows*672);
+            }
+            packets.ring[g] = r.head_kv.first;
+            auto& w = r.head_weights[x.block];
+            if (!w) {
+                w = r.template alloc<char>((kb+vb)*h);
+                check(cudaMemcpyPeerAsync(w,g,static_cast<const char*>(x.kb)+g*h*kb,0,h*kb,r.stream), "EP key weights");
+                check(cudaMemcpyPeerAsync(w+h*kb,g,static_cast<const char*>(x.vb)+g*h*vb,0,h*vb,r.stream), "EP value weights");
+            }
+        }
+        const int vectors = x.heads*m*64;
+        scatter_queries<R><<<(vectors+255)/256,256,0,main>>>(packets,
+            reinterpret_cast<const float4*>(x.query),reinterpret_cast<const float4*>(x.rope),x.heads,m);
+        if (x.ring) {
+            scatter_window<R><<<((m+x.window-1)*42+255)/256,256,0,main>>>(packets,
+                static_cast<const uint4*>(x.lat), static_cast<const uint4*>(x.pe), x.pos,x.window,m,x.ring);
+        }
+        check(cudaPeekAtLastError(), "EP query and ring scatter");
+        fork(main);
+        for (int g = R-1; g >= 0; --g) {
+            auto& r = a[g];
+            select(g);
+            auto s = r.stream;
+            const void* k = g ? r.head_weights.at(x.block) : x.kb;
+            const void* v = g ? r.head_weights.at(x.block)+h*kb : x.vb;
+            auto* buf = r.head_work.first;
+            auto* qa = reinterpret_cast<float*>(buf);
+            void* sc = buf + absorbed;
+            float* y = packets.rope[g] + 64*ne;
+            // Per-query head indices start at zero on every shard. The
+            // same prefix of the original metadata describes that layout.
+            mla_absorb(packets.q[g], k, x.kt, 256,192,512,h,m,qa,sc,s,x.pq);
+            const void* lat = x.lat;
+            const void* pe = x.pe;
+            if (g && (x.ring || m > window)) {
+                char* to = packets.ring[g];
+                char* rot = to + size_t(x.ring ? x.ring+1 : x.stride)*544;
+                if (!x.ring) {
+                    check(cudaMemcpyPeerAsync(to,g,x.lat,0,size_t(x.n_kv)*544,s),"EP latent KV");
+                    check(cudaMemcpyPeerAsync(rot,g,x.pe,0,size_t(x.n_kv)*128,s),"EP rope KV");
+                }
+                lat = to;
+                pe = rot;
+            }
+            mla_attention(qa, packets.rope[g], lat, pe, kKvQ8, x.sinks ? x.sinks+g*h : nullptr, v, x.vt,
+                          512,64,256,h,m,x.n_kv,x.pos,x.kv_pos,x.window,1.0f/16.0f,y,sc,s,
+                          x.stride,x.pq ? nullptr : x.length,x.sel,x.n_sel,x.max_sel,
+                          x.pq,x.ring,x.linear,x.slots);
+            gather_heads<<<(ne*64+255)/256,256,0,s>>>(reinterpret_cast<float4*>(x.result),
+                reinterpret_cast<const float4*>(y),g,R,h*64,ne*64);
+            check(cudaPeekAtLastError(), "EP head return");
+        }
+        join(main);
+        const int bit = 1 << (int(x.window != 0)*2 + int(m <= window));
+        if (!(reported_heads & bit)) {
+            std::fprintf(stderr, "HY4_FLASH_EP_HEADS block=%d rows=%d heads=%d local=%d ring=%d\n",
+                         x.block,m,x.heads,h,x.ring);
+            reported_heads |= bit;
+        }
     }
 
     bool project(int block, bool shared, int type, const void* weight, const void* q8, float* out,
