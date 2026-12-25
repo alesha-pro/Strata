@@ -652,13 +652,13 @@ __global__ __launch_bounds__(kBlock) void mla_scores_k(const float* __restrict__
 }
 
 /// Fuse scoring, online softmax and latent reduction without storing the probability matrix.
-template <class KvT, int kTile>
+template <class KvT, int kTile, bool Selected = false>
 __global__ __launch_bounds__(kBlock) void mla_attend_k(
     const float* __restrict__ q_absorbed, const float* __restrict__ q_pe,
     const KvT* __restrict__ kv_cmpr, const kv_pe_t<KvT>* __restrict__ k_pe, const float* __restrict__ sinks,
     int kv_lora, int n_rot, int n_head, int n_tok, int n_kv_max, const int32_t* __restrict__ d_n_kv,
     const int32_t* __restrict__ q_pos, const int32_t* __restrict__ kv_pos, int causal_window,
-    float kq_scale, float* __restrict__ latent) {
+    float kq_scale, float* __restrict__ latent, const uint32_t* selected, int mask_words) {
     const int n_kv = d_n_kv != nullptr ? (int) *d_n_kv : n_kv_max;
     const int hi = (int) blockIdx.x;
     const int h = hi / n_tok, i = hi % n_tok;
@@ -695,7 +695,9 @@ __global__ __launch_bounds__(kBlock) void mla_attend_k(
             // Causal, plus the window when one is given. `causal_window` counts the positions a query may
             // see INCLUDING itself, so 512 permits a lookback of 511 - which is what is_masked_swa does
             // with p1 - p0 >= n_swa.
-            const bool masked = pos_j > pos_i || (causal_window > 0 && pos_i - pos_j >= causal_window);
+            bool masked = pos_j > pos_i || (causal_window > 0 && pos_i - pos_j >= causal_window);
+            if constexpr (Selected)
+                masked |= !(selected[(long long)i * mask_words + (j >> 5)] & (1u << (j & 31)));
             float acc = 0.f;
             if (!masked) {
                 const KvT* kc = kv_row(kv_cmpr, (long long) j, kv_lora);
@@ -1551,8 +1553,10 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
         return true;
     }();
 
-    // Only the tensor-core path consumes sparse selections here.
-    if (sel != nullptr && n_sel > 0 && !mma)
+    // The FP32 teacher keeps the indexer's cache-slot mask without rounding KV.
+    const bool teacher_sparse = teacher_fp32 && fused && std::is_same<KvT, float>::value &&
+                                sel != nullptr && n_sel > 0 && !mma;
+    if (sel != nullptr && n_sel > 0 && !mma && !teacher_sparse)
         throw std::runtime_error(
             "mla_attention: this block is sparse (the compressed indexer selected its keys) but the "
             "tensor-core kernel was not chosen, and no other kernel here implements the selection - running "
@@ -1591,7 +1595,14 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     p += ((std::size_t) n_head * n_tok * own::act_size(kv_lora, 1) + 15) & ~(std::size_t) 15;
     void* vsc = static_cast<void*>(p);   // the batched per-head wv_b product's, sized in the bytes function
 
-    if (split_path) {
+    if (teacher_sparse) {
+        sel_scatter(sel, n_sel, n_tok, kv_pos, n_kv, sel_mask, mask_words, stream, d_n_kv, nullptr);
+        const size_t shm = (size_t(kv_lora) + n_rot + kTile) * sizeof(float);
+        if constexpr (std::is_same<KvT, float>::value)
+            mla_attend_k<KvT, kTile, true><<<n_head * n_tok, kBlock, shm, static_cast<cudaStream_t>(stream)>>>(
+                q_absorbed, q_pe, kv_cmpr, k_pe, sinks, kv_lora, n_rot, n_head, n_tok, n_kv, d_n_kv, q_pos,
+                kv_pos, causal_window, kq_scale, latent, sel_mask, mask_words);
+    } else if (split_path) {
         // The selection arrives as absolute positions. Expand it to one bit a cache slot ONCE here, so the
         // inner loop's test is the register-cheap thing it already does for causality instead of a search
         // through n_sel ids a key. `sel_mask == nullptr` means this block is dense and nothing is launched.
@@ -1707,7 +1718,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
             mla_attend_k<KvT, kTile><<<(unsigned) (n_head * n_tok), kBlock, shm_one,
                                   static_cast<cudaStream_t>(stream)>>>(
                 q_absorbed, q_pe, kv_cmpr, k_pe, sinks, kv_lora, n_rot, n_head, n_tok, n_kv, d_n_kv, q_pos,
-                kv_pos, causal_window, kq_scale, latent);
+                kv_pos, causal_window, kq_scale, latent, nullptr, 0);
             cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
             cudaMemcpy(b.data(), latent, n * sizeof(float), cudaMemcpyDeviceToHost);
             double worst = 0.0, mag = 1e-9;
@@ -1729,7 +1740,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
         mla_attend_k<KvT, kTile><<<(unsigned) (n_head * n_tok), kBlock, shm,
                               static_cast<cudaStream_t>(stream)>>>(
             q_absorbed, q_pe, kv_cmpr, k_pe, sinks, kv_lora, n_rot, n_head, n_tok, n_kv, d_n_kv, q_pos,
-            kv_pos, causal_window, kq_scale, latent);
+            kv_pos, causal_window, kq_scale, latent, nullptr, 0);
         // Run the split reference path when checking the fused attention output.
         if (attn_fused_check()) {
             const std::size_t n = (std::size_t) kv_lora * n_tok * n_head;
