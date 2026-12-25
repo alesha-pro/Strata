@@ -2814,7 +2814,11 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     int32_t* slots = (int32_t*) take((std::size_t) k * n_tok * sizeof(int32_t));
     float* rw = w.collect ? w.collect->weights : (float*) take((std::size_t) k * n_tok * f);
     float* routed_in = (float*) take((std::size_t) expert_dim * n_tok * f);
-    float* parts = w.collect ? nullptr : (float*) take((std::size_t) expert_dim * k * n_tok * f);
+    // Match latent_moe_scratch_bytes(..., collect=true) in forward.cu.
+    // A peer team owns its parts and expert workspace on each device.
+    // Advancing past a second copy here moves latent beyond the allocation.
+    const bool external_parts = w.team || w.collect;
+    float* parts = external_parts ? nullptr : (float*) take((std::size_t) expert_dim * k * n_tok * f);
     // Keep the original scratch reservation and every subsequent offset unchanged.
     // The per-layer result allocation is now final mixed output: CPU DMA writes only
     // CPU ranks, indexed GPU down kernels write only their other ranks.
@@ -2861,10 +2865,10 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
 #else
     constexpr bool native = false;
 #endif
-    void* mmq_scratch = !w.collect && mmq_scratch_bytes != 0 ? take(mmq_scratch_bytes) : nullptr;
+    void* mmq_scratch = !external_parts && mmq_scratch_bytes != 0 ? take(mmq_scratch_bytes) : nullptr;
     // Append resident-window buffers in the order used by the scratch size calculation.
     const int w_entries = k * n_tok;
-    const bool size_resident_window = !w.collect && resident_stripe_groups() > 0 && n_tok > 1;
+    const bool size_resident_window = !external_parts && resident_stripe_groups() > 0 && n_tok > 1;
     const bool want_resident_window = size_resident_window && w.verify_exact;
     float* w_x = nullptr; void* w_xq = nullptr;
     float* w_gate = nullptr; float* w_up = nullptr; void* w_hq = nullptr;
