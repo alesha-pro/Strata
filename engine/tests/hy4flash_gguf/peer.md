@@ -101,7 +101,7 @@ to zero to return to ordinary EP.
   one read-only GGUF plane at a time and copies experts directly into their
   owner's final slots. When registration is unavailable, the log reports
   a fallback to pageable memory. Models with a cold tier keep the serial
-  uploader.
+  uploader except in the ordered check with mode 2 uploads.
 - STRATA_HY4_FLASH_EP_DSA_STAGE=1 serves tiered sparse prompts directly from
   the recent ring until it wraps. After wrapping, one layer of compressed KV
   is copied to GPU0 for all queries. Budget an extra 672 bytes per reserved
@@ -164,7 +164,10 @@ layouts. It requires SM86 coverage of every expert layer. Each owner writes
 unweighted parts into rank zero in router order. A single FP32 combine
 replaces the FP16 exchange. Cold weights stage on every layer, even during
 decode, to use the same arithmetic on both layouts. This disables CPU
-misses, live slots and forecasting and can be very slow. Keep attention
+misses, live slots and forecasting and can be very slow. EP_ORDERED=2
+keeps the same FP32 reduction and lets short windows read only the selected
+cold experts from mapped pinned memory. This avoids copying the entire
+cold tier for every teacher-forced token. Keep attention
 tile, KV format, indexer, draft and sampler identical across layouts.
 
 ## Checks

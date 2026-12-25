@@ -44,10 +44,11 @@ struct Arena {
     std::vector<void*> device, host;
     std::vector<cudaGraphExec_t> graphs;
     std::vector<cudaEvent_t> events;
-    template<class T> T* alloc(size_t n, bool pinned = false) {
+    template<class T> T* alloc(size_t n, bool pinned = false, bool mapped = false) {
         T* ptr = nullptr;
         if (n == 0) return nullptr;
-        if (pinned) check(cudaHostAlloc(&ptr, n * sizeof(T), cudaHostAllocPortable), "EP pinned memory");
+        if (pinned) check(cudaHostAlloc(&ptr, n * sizeof(T), cudaHostAllocPortable |
+                                        (mapped ? cudaHostAllocMapped : 0)), "EP pinned memory");
         else check(cudaMalloc(&ptr, n * sizeof(T)), "EP VRAM");
         (pinned ? host : device).push_back(ptr);
         return ptr;
@@ -78,7 +79,7 @@ struct Arena {
 struct Local {
     ExpertGroup hot{};
     int32_t *slots{}, *cold_slots{};
-    uint8_t *cold{}, *planes{};
+    uint8_t *cold{}, *planes{}, *mapped{};
     int32_t *live{}, *host{}, *selected{};
     int extra = 0;
     size_t cold_bytes{};
@@ -229,6 +230,7 @@ template<int R> class Group final : public Team {
     Mailbox<R> box[R]{}, small_box[R]{};
     int reported_heads = 0;
     bool ordered = false;
+    bool mapped_checks = false;
     bool root = false;
     float* gathered = nullptr;
     size_t grouped_rows = 0, live_hits = 0;
@@ -312,6 +314,7 @@ template<int R> class Group final : public Team {
         bool pin = true;
         size_t pinned = 0;
         uint8_t* dst[R]{};
+        uint8_t* cold[R]{};
         for (auto& it : blocks) {
             auto& b = it.second;
             const auto& l = b.layer;
@@ -328,6 +331,15 @@ template<int R> class Group final : public Team {
                     slots[e] = b.plan.owner[e] == g ? b.plan.slot[e] : -1;
                 check(cudaMemcpy(local.slots, slots.data(), sizeof(slots), cudaMemcpyHostToDevice),
                       "EP direct map");
+                if (b.plan.staged[g]) {
+                    local.cold_bytes = size_t(b.plan.staged[g])*(l.stride[0]+l.stride[1]+l.stride[2]);
+                    cold[g] = local.cold = a[g].template alloc<uint8_t>(local.cold_bytes, true, mapped_checks);
+                    local.cold_slots = a[g].template alloc<int32_t>(experts);
+                    for (int e = 0; e < experts; ++e)
+                        slots[e] = b.plan.owner[e] == g && b.plan.slot[e] < 0 ? -1-b.plan.slot[e] : -1;
+                    check(cudaMemcpy(local.cold_slots, slots.data(), sizeof(slots), cudaMemcpyHostToDevice),
+                          "EP direct cold map");
+                }
                 stats.slots += hot;
                 stats.bytes += bytes;
             }
@@ -352,10 +364,15 @@ template<int R> class Group final : public Team {
                     for (int g = 0; g < R; ++g) {
                         select(g);
                         for (int e = 0; e < experts; ++e) if (b.plan.owner[e] == g) {
-                            check(cudaMemcpyAsync(dst[g]+bytes*b.plan.slot[e], base+bytes*e, bytes,
-                                                  cudaMemcpyHostToDevice, a[g].stream), "EP direct expert");
+                            const int id = b.plan.slot[e];
+                            if (id >= 0)
+                                check(cudaMemcpyAsync(dst[g]+bytes*id, base+bytes*e, bytes,
+                                                      cudaMemcpyHostToDevice, a[g].stream), "EP direct expert");
+                            else
+                                std::memcpy(cold[g] + bytes*(-1-id), base+bytes*e, bytes);
                         }
                         dst[g] += bytes*b.plan.resident[g];
+                        if (b.plan.staged[g]) cold[g] += bytes*b.plan.staged[g];
                     }
                     for (int g = R-1; g >= 0; --g) {
                         select(g);
@@ -429,7 +446,7 @@ template<int R> class Group final : public Team {
         auto* dev = local.planes = r.alloc<uint8_t>(capacity * bytes);
         local.hot = group(l, dev, capacity);
         local.cold_bytes = cold * bytes;
-        local.cold = r.alloc<uint8_t>(local.cold_bytes, true);
+        local.cold = r.alloc<uint8_t>(local.cold_bytes, true, mapped_checks);
         Map hs, cs;
         hs.fill(-1); cs.fill(-1);
         if (packed) {
@@ -787,7 +804,8 @@ template<int R> class Group final : public Team {
             auto& r = a[g];
             auto& v = b.local[g];
             auto s = r.stream;
-            if (prompt && !base) stage(b, g);
+            const bool mapped = v.mapped && m <= window;
+            if (prompt && !base && !mapped) stage(b, g);
             if (prompt && root) {
                 if (g) check(cudaMemcpyPeerAsync(r.ids, g, a[0].ids, 0,
                     (2*tile*picks + m*dim)*sizeof(float), s), "EP prompt DMA");
@@ -821,12 +839,13 @@ template<int R> class Group final : public Team {
                 if (!ordered) check(cudaMemsetAsync(r.parts, 0, n*4, s), "EP parts");
                 compute(g, b.layer, v.hot, !prompt && v.live ? v.live : v.slots, m);
                 if (prompt && v.cold_bytes) {
-                    if (r.copy && !base) {
+                    if (!mapped && r.copy && !base) {
                         check(cudaStreamWaitEvent(s, r.staged, 0), "EP wait for cold weights");
                     }
-                    compute(g, b.layer, group(b.layer, r.staging, b.plan.staged[g]), v.cold_slots, m);
+                    compute(g, b.layer, group(b.layer, mapped ? v.mapped : r.staging, b.plan.staged[g]),
+                            v.cold_slots, m);
                     if (v.extra) warm(b, g, count);
-                    if (next) stage(*next, g);
+                    if (next && !mapped) stage(*next, g);
                 }
                 if (ordered) return;
                 own::moe_combine_multi(r.parts, r.weights, nullptr, dma[g].x, dim, picks, m, s);
@@ -952,6 +971,7 @@ public:
         if (const auto* v = std::getenv("STRATA_HY4_FLASH_PREFILL_PROFILE")) timing = std::atoi(v) != 0;
         const char* order = std::getenv("STRATA_HY4_FLASH_EP_ORDERED");
         ordered = order && std::atoi(order) != 0;
+        mapped_checks = order && std::atoi(order) == 2;
         const auto* gather = std::getenv("STRATA_HY4_FLASH_EP_ROOT");
         root = !ordered && gather && std::atoi(gather);
         if (root) std::fprintf(stderr, "HY4_FLASH_EP_ROOT fp32=1 packet_bytes=8 ranks=%d\n", R);
@@ -1057,7 +1077,8 @@ public:
         }
         for (int g = 0; g < R; ++g) init_rank(g, stage[g]);
         const auto* parallel = std::getenv("STRATA_HY4_FLASH_EP_UPLOAD");
-        if (parallel && std::atoi(parallel) && std::accumulate(caps.begin(), caps.end(), 0) == experts) {
+        if (parallel && std::atoi(parallel) && (std::accumulate(caps.begin(), caps.end(), 0) == experts ||
+                                                (ordered && std::atoi(parallel) == 2))) {
             const auto start = std::chrono::steady_clock::now();
             if (std::atoi(parallel) == 2) {
                 upload_direct();
@@ -1097,6 +1118,17 @@ public:
                 std::fprintf(stderr, "HY41_EP_UPLOAD workers=%d pinned=%zu bytes=%llu wall_ms=%.3f\n",
                              workers, peak, (unsigned long long) stats.bytes, std::chrono::duration<double, std::milli>(
                              std::chrono::steady_clock::now() - load_start).count());
+        }
+        if (mapped_checks) {
+            for (int g = 0; g < R; ++g) {
+                select(g);
+                for (auto& it : blocks) {
+                    auto& local = it.second.local[g];
+                    if (local.cold)
+                        check(cudaHostGetDevicePointer(&local.mapped, local.cold, 0), "EP mapped cold weights");
+                }
+            }
+            std::fprintf(stderr, "HY4_FLASH_EP_ORDERED mapped_windows=1\n");
         }
         std::fprintf(stderr, "HY4_FLASH_EP ranks=%d slots=%d bytes=%zu tp_output=%d cpu=%d tile=%d ordered=%d live_slots=%d\n",
                      R, stats.slots, stats.bytes, int(tp), int(bool(pool)), tile, int(ordered), live_slots);
