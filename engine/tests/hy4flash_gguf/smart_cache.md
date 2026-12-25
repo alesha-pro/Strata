@@ -70,7 +70,7 @@ smart arm with the same cap fits. Reduce the budget for both arms.
   IDs. The tool fails on partial smart routing coverage.
   `--fixture` permits sparse files for wiring checks and suppresses
   throughput and hit ratios. It cannot certify real weights.
-- For an accuracy run, use a fixed profile and `--freeze`. The CPU rounds
+- For an accuracy run, use a fixed profile and `--freeze`. In the default mode the CPU rounds
   the weighted miss sum to FP16. The GPU product and reduction order may
   also differ. A matching routing test is not a logit or quality guarantee.
 
@@ -95,10 +95,25 @@ The following names all start with `STRATA_HY4_FLASH_`:
 | `SMART_PIN_PCT` | 50 | Up to this percentage of usable slots is immutable. Zero-count experts are not seeded in a partial tier. |
 | `SMART_MIN_PICKS` | 2 | Minimum decayed count for a future promotion. |
 | `SMART_MOVES` | 8 | Rotating admission budget per answer row, at most one pending move per layer. |
+| `SMART_CANONICAL` | 0 | Return FP32 miss rows by rank. Use the same 32-lane products, SiLU and rank-ordered FMA on hot and cold paths. |
+| `SMART_INTERLEAVE` | 0 | With locked RAM on Linux, interleave the private copy over allowed NUMA nodes before first touch. A single node cannot select individual DDR channels. |
 | `SMART_FREEZE` | 0 | No admissions or evictions. Without a profile this can test the all-CPU path. |
 | `SMART_LOCKED_RAM` | 0 | Linux only. Extra contiguous copy, 2 MiB aligned, mlocked, then advised for THP. |
 | `SMART_PEER_GIB` | 22 | Peer cap with `--hy4-peer-device 1`; otherwise leave unset. |
 | `PREFILL_RESIDENT_MMQ` | 0 | With `PREFILL_OFFLOAD_MMQ` staging, read committed local smart slots on subsequent prompts. |
+
+For a live versus frozen comparison, set `SMART_CANONICAL=1` on both sides.
+For Q8_1 layers the graph sends one packed activation per token through
+the mapped mailbox. The primary or peer merges all 16 ranks in order.
+This costs 6144 bytes per missed rank for a 1536-wide layer. It changes
+the arithmetic from the default sm86 path. Compare full greedy IDs with
+the same mode and prompt history. Leave the switch unset to roll back.
+
+The CPU-only target `hy4_flash_smart_miss_bench 32 7` runs seven timed
+42-layer synthetic passes per format, width and miss fraction, after
+one warmup. Its CSV reports compressed bytes for distinct expert jobs.
+The model has 41 routed layers. The synthetic test includes CPU FP16
+reduction and excludes GPU handoff, promotion and routing time.
 
 The loader warms the host weights before serving. Locked mode copies
 46,459,256,832 bytes for Maya-S and needs the corresponding RAM and

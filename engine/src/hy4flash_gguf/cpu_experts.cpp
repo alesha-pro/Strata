@@ -143,16 +143,17 @@ bool CpuExperts::compute(const cpu::NativeFmt& layer,
 
 bool CpuExperts::compute_masked(const cpu::NativeFmt& layer, const uint8_t* const planes[3],
                                 const int32_t* ids, const float* weights, const uint32_t* masks,
-                                int tokens, const float* input, uint16_t* sums, std::string& err, int* unique) {
+                                int tokens, const float* input, uint16_t* sums, std::string& err, int* unique,
+                                float* rank_parts, const void* packed_q81) {
     if (!planes || !planes[0] || !planes[1] || !planes[2] || !ids || !weights || !masks ||
-        !input || !sums || tokens < 1 || tokens > kWindowTokens) {
+        (!input && !packed_q81) || (!sums && !rank_parts) || tokens < 1 || tokens > kWindowTokens) {
         err = "invalid masked expert batch"; return false;
     }
     cpu::NativeFmt f;
     if (!validate_layer(layer, f, err)) return false;
     std::lock_guard<std::mutex> lock(impl_->reduce_mutex);
     const size_t size = kWindowEntries * size_t(f.n_embd);
-    if (impl_->masked_parts.size() < size) impl_->masked_parts.resize(size);
+    if (!rank_parts && impl_->masked_parts.size() < size) impl_->masked_parts.resize(size);
     WindowJob jobs[kWindowEntries];
     int16_t index[512] = {}; // one-based: zero means not selected yet
     int count = 0;
@@ -176,8 +177,9 @@ bool CpuExperts::compute_masked(const cpu::NativeFmt& layer, const uint8_t* cons
         }
     }
     if (unique) *unique = count;
-    float* parts = impl_->masked_parts.data();
-    if (count && !compute_window(f,jobs,count,tokens,input,parts,err)) return false;
+    float* parts = rank_parts ? rank_parts : impl_->masked_parts.data();
+    if (count && !compute_window(f,jobs,count,tokens,input,parts,err,packed_q81)) return false;
+    if (rank_parts) return true;
     if (!weighted_half(parts,weights,masks,tokens,int(f.n_embd),sums)) {
         err = "non-finite FP16 expert sum"; return false;
     }
@@ -185,9 +187,10 @@ bool CpuExperts::compute_masked(const cpu::NativeFmt& layer, const uint8_t* cons
 }
 
 bool CpuExperts::compute_window(const cpu::NativeFmt& layer, const WindowJob* jobs, int count,
-                                int tokens, const float* input, float* parts, std::string& err) {
+                                int tokens, const float* input, float* parts, std::string& err,
+                                const void* packed_q81) {
     static_assert(kWindowTokens <= cpu::MAXT);
-    if (!jobs || !input || !parts || tokens < 1 || tokens > kWindowTokens ||
+    if (!jobs || (packed_q81 ? !layer.q8_1 : !input) || !parts || tokens < 1 || tokens > kWindowTokens ||
         count < 1 || count > tokens * kWindowTopK) {
         err = "invalid CPU expert window";
         return false;
@@ -221,7 +224,7 @@ bool CpuExperts::compute_window(const cpu::NativeFmt& layer, const WindowJob* jo
             }
             assigned[entry] = true;
             const int t = entry / kWindowTopK;
-            if (!quantized[t]) {
+            if (!packed_q81 && !quantized[t]) {
                 const float* x = input + size_t(t) * f.n_embd;
                 for (int d = 0; d < f.n_embd; ++d) {
                     if (!std::isfinite(x[d])) {
@@ -232,7 +235,8 @@ bool CpuExperts::compute_window(const cpu::NativeFmt& layer, const WindowJob* jo
                 cpu::native_quant_act(f, x, impl_->window_activations[t]);
                 quantized[t] = true;
             }
-            job.nact[i] = impl_->window_activations[t];
+            job.nact[i] = packed_q81 ? static_cast<const uint8_t*>(packed_q81) + t*f.act_bytes
+                                     : impl_->window_activations[t];
             job.out[i] = parts + size_t(entry) * f.n_embd;
         }
     }

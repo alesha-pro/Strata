@@ -30,17 +30,20 @@ public:
         int count=0;
     };
     bool compute_window(const cpu::NativeFmt& layer, const WindowJob* jobs,
-                        int count, int tokens, const float* input, float* parts, std::string& err);
+                        int count, int tokens, const float* input, float* parts, std::string& err,
+                        const void* packed_q81 = nullptr);
     // Reduce just the masked ranks in router order. Only one half vector per
     // token crosses the bus; unselected parts are never read.
     static bool weighted_half(const float* parts, const float* weights, const uint32_t* masks,
                               int tokens, int dim, uint16_t* sums);
     // Three contiguous GGUF planes, 512 experts each. Bit j of masks[t]
     // selects rank j of token t. Repeated experts share the weight pass.
+    // Optional rank_parts receives unweighted FP32 rows instead of sums.
+    // packed_q81 supplies contiguous ActBlock rows instead of float input.
     bool compute_masked(const cpu::NativeFmt& layer, const uint8_t* const planes[3],
                         const int32_t* ids, const float* weights, const uint32_t* masks,
                         int tokens, const float* input, uint16_t* sums, std::string& err,
-                        int* unique = nullptr);
+                        int* unique = nullptr, float* rank_parts = nullptr, const void* packed_q81 = nullptr);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

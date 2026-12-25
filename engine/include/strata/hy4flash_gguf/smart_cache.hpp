@@ -30,6 +30,7 @@ struct Config {
     int pin_pct=50, min_picks=2, moves=8;
     int peer=-1;
     size_t peer_bytes=0;
+    bool canonical=false;
     bool freeze=false, locked_ram=false, pinned_source=false;
     std::string profile, save_profile;
 };

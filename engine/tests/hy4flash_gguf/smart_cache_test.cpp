@@ -70,6 +70,7 @@ int main(int argc, char** argv) try {
     std::vector<smart::Weights> layers(2,l);
     layers[0].block=1; layers[1].block=2;
     smart::Config cfg;
+    cfg.canonical=true;
     cfg.profile=SMART_TEST_PROFILE;
     cfg.pin_pct=25;
     cfg.moves=2;
@@ -106,8 +107,8 @@ int main(int argc, char** argv) try {
                 }
                 check(cudaMemcpyAsync(device->ids,h->ids,m*R*sizeof(int32_t),cudaMemcpyHostToDevice,s));
                 uint32_t masks[M]; std::fill_n(masks,m,65535u);
-                uint16_t ref[M*K]; int jobs=0;
-                if (!cpu.compute_masked(f,l.plane,h->ids,h->w,masks,m,h->x,ref,why,&jobs)) throw std::runtime_error(why);
+                std::vector<float> ref(m*R*K); int jobs=0;
+                if (!cpu.compute_masked(f,l.plane,h->ids,h->w,masks,m,h->x,nullptr,why,&jobs,ref.data())) throw std::runtime_error(why);
                 require(jobs==16,"expected shared CPU weight passes");
                 const int replays=m==1 && phase==0?32:3;
                 for (int it=0;it<replays;++it) {
@@ -120,13 +121,15 @@ int main(int argc, char** argv) try {
                     for (int b=0;b<2;++b) {
                         double err=0, norm=0;
                         for (int j=0;j<m*K;++j) {
-                            const double expected=strata::quant::fp16_to_fp32(ref[j]);
+                            float expected=0;
+                            for (int r=j/K*R;r<(j/K+1)*R;++r)
+                                expected=std::fma(ref[r*K+j%K],h->w[r],expected);
                             const double d=h->result[b][j]-expected;
                             err+=d*d; norm+=expected*expected;
                         }
                         const double rel=std::sqrt(err/std::max(1.e-20,norm));
                         // Both products now share the CPU's activation contract.
-                        if (!(rel<0.002)) {
+                        if (rel!=0) {
                             std::fprintf(stderr,"bad merge: M=%d phase=%d replay=%d block=%d rel_L2=%g\n",m,phase,it,b+1,rel);
                             throw std::runtime_error("weighted result drift");
                         }
@@ -139,7 +142,7 @@ int main(int argc, char** argv) try {
         const auto st=cache.stats();
         require(st.moves>0 && st.evictions>0 && st.hits>st.pinned_hits,"ring never changed");
         require(!peer || st.peer_hits>0,"remote cache unused");
-        require(st.return_bytes<st.jobs*K*4,"per-rank output traffic");
+        require(st.return_bytes==(st.picks-st.hits)*K*sizeof(float),"per-rank output traffic");
         for (int b=1;b<=2;++b) {
             ExpertGroup group;
             int slots=0;

@@ -118,12 +118,20 @@ static void split_test(bool q8_1) {
     int unique=0;
     require(pool.compute_masked(fmt,planes,ids,weights,masks,N,x,sums,error,&unique),"window failed");
     require(unique==2,"duplicate weight pass");
+    own::ActBlock packed[N*K/32];
+    for (int t=0;t<N;++t) cpu::native_quant_act(fmt,x+t*K,packed+t*K/32);
+    std::vector<float> ranks_out(N*E*K,-123.f);
+    require(pool.compute_masked(fmt,planes,ids,weights,masks,N,q8_1?nullptr:x,nullptr,error,
+                                &unique,ranks_out.data(),q8_1?packed:nullptr),"rank output failed");
+    require(unique==2,"rank output lost reuse");
     for (int t=0; t<N; ++t) {
         float parts[E*K]={}; int ranks[2]={0,1};
         const uint8_t* job[3][16]={};
         for (int j=0; j<2; ++j) for (int r=0; r<3; ++r)
             job[r][j]=planes[r]+ids[t*E+j]*(r==2 ? fmt.bytes-fmt.down_off : fmt.up_off);
         require(pool.compute(fmt,job[0],job[1],job[2],ranks,2,x+t*K,parts,error),"singleton failed");
+        for (int r=0;r<E;++r) for (int i=0;i<K;++i)
+            require(ranks_out[(t*E+r)*K+i]==((masks[t]>>r)&1 ? parts[r*K+i] : -123.f),"packed rank drift");
         for (int i=0; i<K; ++i) {
             float expected=0;
             for (int j=0; j<2; ++j) if (masks[t]&(1u<<j))

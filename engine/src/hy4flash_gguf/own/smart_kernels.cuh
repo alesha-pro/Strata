@@ -7,6 +7,7 @@
 #include "strata/hy4flash_gguf/smart_policy.hpp"
 #include "strata/hy4flash_gguf/window.hpp"
 #include "lowbit.hpp"
+#include "swiglu_math.hpp"
 #ifdef STRATA_HY41_SM86_MOE
 #include "hy41_moe.hpp"
 #endif
@@ -24,7 +25,11 @@ using Slot = int16_t;
 
 struct Frame {
     int32_t ids[rows], index[rows];
-    float weights[rows], input[values];
+    float weights[rows];
+    union {
+        float input[values];
+        own::ActBlock packed[values/32];
+    };
 };
 // Single sequential trunk stream. GPU -> host input and host -> GPU result
 // are on different cache lines; the mailbox cannot be reused until the join.
@@ -36,6 +41,7 @@ struct alignas(64) Mail {
     alignas(64) volatile uint32_t patch[max_blocks];
     alignas(64) Frame frame;
     alignas(64) uint16_t partial[values];
+    alignas(64) float cold[rows*width];
     alignas(64) float peer_sum[values];
 };
 
@@ -52,10 +58,61 @@ __global__ void expand_slots(const Slot* map, int32_t* out) {
     out[threadIdx.x]=map[threadIdx.x];
 }
 
+// Q8_1 with ties to even and independently rounded scale and sum.
+// The CPU consumes ActBlock, the device products consume planar bytes.
+__device__ inline void quant_group(float v, own::ActBlock* host, uint8_t* image, int g) {
+    const int lane=threadIdx.x&31;
+    float peak=fabsf(v);
+    for (int s=16;s;s>>=1) peak=fmaxf(peak,__shfl_xor_sync(~0u,peak,s));
+    const bool active=peak>=own::kActFlush;
+    const float d=active ? __fdiv_rn(peak,127.f) : 0.f;
+    const int q=active ? __float2int_rn(__fmul_rn(v,__fdiv_rn(127.f,peak))) : 0;
+    int sum=q;
+    for (int s=16;s;s>>=1) sum+=__shfl_xor_sync(~0u,sum,s);
+    if (host) host->q[lane]=int8_t(q);
+    if (image) image[32*g+lane]=uint8_t(q);
+    if (!lane) {
+        const float scale=__half2float(__float2half_rn(d));
+        const float total=__half2float(__float2half_rn(__fmul_rn(d,float(sum))));
+        if (host) { host->d=scale; host->s=total; }
+        if (image) {
+            auto* scales=reinterpret_cast<float*>(image+width);
+            scales[g]=scale;
+            scales[width/32+g]=total;
+        }
+    }
+}
+
+__global__ void expand_q81(const own::ActBlock* input, uint8_t* xq, const int32_t* index) {
+    const int r=blockIdx.y;
+    if (index[r]<0) return;
+    const int i=blockIdx.x*blockDim.x+threadIdx.x, g=i/32;
+    const auto& a=input[(r/kWindowTopK)*(width/32)+g];
+    auto* row=xq+r*act_stride;
+    row[i]=uint8_t(a.q[i%32]);
+    if (!(i%32)) {
+        auto* scales=reinterpret_cast<float*>(row+width);
+        scales[g]=a.d;
+        scales[width/32+g]=a.s;
+    }
+}
+
+__global__ void hidden_q81(const float* gate, const float* up, float limit, uint8_t* hq, const int32_t* index) {
+    const int r=blockIdx.y;
+    if (index[r]<0) return;
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    float g=gate[r*width+i], u=up[r*width+i];
+    if (limit>0.f) {
+        g=fminf(g,limit);
+        u=fmaxf(-limit,fminf(u,limit));
+    }
+    quant_group(__fmul_rn(own::own_silu(g),u),nullptr,hq+r*act_stride,i/32);
+}
+
 // The spare slot never appears in the map until all three planes have
 // landed. A single block owns the patch and every lookup for this layer.
 __global__ void publish(Mail* mail, int block, bool peer, Slot* map, int32_t* index,
-                        const int32_t* ids, const float* weights, const float* x, int nt) {
+                        const int32_t* ids, const float* weights, const float* x, int nt, own::ActBlock* packed) {
     const int i=threadIdx.x;
     __shared__ int need_input;
     if (i==0) {
@@ -88,7 +145,13 @@ __global__ void publish(Mail* mail, int block, bool peer, Slot* map, int32_t* in
         if (mask) atomicExch(&need_input,1);
     }
     __syncthreads();
-    if (need_input) for (int j=i;j<nt*width;j+=blockDim.x) mail->frame.input[j]=x[j];
+    if (packed) {
+        for (int j=i;j<nt*width;j+=blockDim.x)
+            quant_group(x[j],packed+j/32,nullptr,0);
+        __syncthreads();
+        if (need_input) for (int j=i;j<nt*(width/32);j+=blockDim.x)
+            mail->frame.packed[j]=packed[j];
+    } else if (need_input) for (int j=i;j<nt*width;j+=blockDim.x) mail->frame.input[j]=x[j];
     __threadfence_system();
     __syncthreads();
     if (i==0) {
@@ -101,6 +164,20 @@ __global__ void publish(Mail* mail, int block, bool peer, Slot* map, int32_t* in
 __global__ void repeat_input(float* y, const float* x) {
     const int j=blockIdx.x*blockDim.x+threadIdx.x;
     y[j]=x[(j/width/kWindowTopK)*width + j%width];
+}
+
+template<int T>
+__device__ inline float accumulate(const uint8_t* p,int g,int i,int dot,float d,
+                                   const float* scales,int group,float acc) {
+    if constexpr (T==40) {
+        return __fmaf_rn(float(dot),__fmul_rn(lowbit::nv_scale(p,g,i/4),scales[group]),acc);
+    }
+    acc=__fmaf_rn(float(dot*lowbit::scale<T>(p,g,i/4)),__fmul_rn(d,scales[group]),acc);
+    if constexpr (T==13) if (!i) {
+        float bias=-__half2float(__ushort_as_half(lowbit::u16(p+2)))*lowbit::q5_min(p,g);
+        acc=__fmaf_rn(bias,scales[width/32+group],acc);
+    }
+    return acc;
 }
 
 // Native rule-E fallback for mixed low-bit rows. One warp per output, one
@@ -123,12 +200,12 @@ __global__ void indexed(const uint8_t* a, const uint8_t* b, size_t stride,
             const int group=8*sb+g;
             const int h=reinterpret_cast<const int*>(act)[group*8+i];
             const int dot=__dp4a(int(lowbit::word<T>(p,g,i)),h,0);
-            v=__fmaf_rn(float(dot*lowbit::scale<T>(p,g,i/4)),__fmul_rn(d,scales[group]),v);
+            v=accumulate<T>(p,g,i,dot,d,scales,group,v);
             if constexpr (Pair) {
                 const auto* p2=b+offset+sb*lowbit::bytes(T);
                 const float d2=__half2float(__ushort_as_half(lowbit::d<T>(p2)))*lowbit::unit<T>();
                 const int dot2=__dp4a(int(lowbit::word<T>(p2,g,i)),h,0);
-                u=__fmaf_rn(float(dot2*lowbit::scale<T>(p2,g,i/4)),__fmul_rn(d2,scales[group]),u);
+                u=accumulate<T>(p2,g,i,dot2,d2,scales,group,u);
             }
         }
     }
@@ -164,6 +241,9 @@ static void rows_gpu(int type, const void* a, const void* b, size_t stride, cons
         HY4_SMART_DOT(18);
         HY4_SMART_DOT(21);
         HY4_SMART_DOT(22);
+        HY4_SMART_DOT(13);
+        HY4_SMART_DOT(23);
+        HY4_SMART_DOT(40);
         default: throw std::runtime_error("unsupported smart expert dtype");
     }
 #undef HY4_SMART_DOT
@@ -178,8 +258,19 @@ static size_t workspace_bytes() {
 }
 
 static void hot(const ExpertGroup& p, int gu, int down, float clamp, Work* work,
-                const float* input, const int32_t* ids, const int32_t* index, float* parts, int nt, cudaStream_t s) {
+                const float* input, const int32_t* ids, const int32_t* index, float* parts, int nt, cudaStream_t s, bool canonical) {
 #ifdef STRATA_HY41_SM86_MOE
+    if (canonical && uses_q8_1(gu,down)) {
+        // Match the CPU 32-lane butterfly and its polynomial SiLU. The
+        // independent sm86 eight-lane product rounds at different points.
+        const int n=nt*kWindowTopK;
+        dim3 grid(width/256,n);
+        expand_q81<<<grid,256,0,s>>>(work->frame.packed,work->xq,index);
+        rows_gpu<true>(gu,p.gate,p.up,p.gate_stride,work->xq,work->gate,work->up,index,n,s);
+        hidden_q81<<<grid,256,0,s>>>(work->gate,work->up,clamp,work->hq,index);
+        rows_gpu<false>(down,p.down,nullptr,p.down_stride,work->hq,parts,nullptr,index,n,s);
+        return;
+    }
     if (uses_q8_1(gu,down)) {
         auto group=p;
         group.index=index;
@@ -213,17 +304,18 @@ __global__ void wait_results(Mail* m, bool peer) {
 // over PCIe. The primary reads its one weighted sum plus the CPU half row.
 template<bool OnPeer>
 __global__ void merge(Mail* m, bool peer, const int32_t* index, const float* parts, const float* weights,
-                      float* latent) {
+                      float* latent, bool canonical) {
     const int j=blockIdx.x*blockDim.x+threadIdx.x, t=j/width, d=j%width;
     float v=0.f;
     if (peer && !OnPeer) v=m->peer_sum[j];
     else for (int r=t*kWindowTopK;r<(t+1)*kWindowTopK;++r)
         if (index[r]>=0) v=__fmaf_rn(parts[r*width+d],weights[r],v);
+        else if (canonical) v=__fmaf_rn(m->cold[r*width+d],weights[r],v);
     if constexpr (OnPeer) {
         m->peer_sum[j]=v;
         __threadfence_system();
     } else {
-        if (m->masks[t]) v+=__half2float(__ushort_as_half(m->partial[j]));
+        if (!canonical && m->masks[t]) v+=__half2float(__ushort_as_half(m->partial[j]));
         latent[j]=v;
     }
 }

@@ -211,6 +211,7 @@ Config config_from_env() {
     c.pin_pct=option("STRATA_HY4_FLASH_SMART_PIN_PCT",c.pin_pct,100);
     c.min_picks=option("STRATA_HY4_FLASH_SMART_MIN_PICKS",c.min_picks,65535);
     c.moves=option("STRATA_HY4_FLASH_SMART_MOVES",c.moves,max_blocks);
+    c.canonical=option("STRATA_HY4_FLASH_SMART_CANONICAL",0,1)!=0;
     c.freeze=option("STRATA_HY4_FLASH_SMART_FREEZE",0,1)!=0;
     c.locked_ram=option("STRATA_HY4_FLASH_SMART_LOCKED_RAM",0,1)!=0;
     if (const auto* s=std::getenv("STRATA_HY4_FLASH_SMART_PROFILE")) c.profile=s;
@@ -381,10 +382,10 @@ struct SmartExpertCache::Impl {
         service=std::thread([this]{serve();});
         initialized=true;
         std::fprintf(stderr,"HY4_FLASH_SMART_INIT primary_layers=%d peer_layers=%d primary_slots=%d peer_slots=%d"
-            " primary_bytes=%zu peer_bytes=%zu capacity=%d resident=%d pinned=%d moves=%d min_picks=%d freeze=%d host=%s q8_1_layers=%d\n",
+            " primary_bytes=%zu peer_bytes=%zu capacity=%d resident=%d pinned=%d moves=%d min_picks=%d freeze=%d host=%s q8_1_layers=%d canonical=%d\n",
             split,count-split,local_slots,remote_slots,local_slots*a,size_t(stats.peer_bytes),
             capacity,resident,pinned,cfg.moves,cfg.min_picks,int(cfg.freeze),
-            cfg.locked_ram?"mlock":cfg.pinned_source?"registered":"staged",q8_layers);
+            cfg.locked_ram?"mlock":cfg.pinned_source?"registered":"staged",q8_layers,int(cfg.canonical));
     }
     void dma_loop(Engine& e) try {
         cuda_ok(cudaSetDevice(e.device));
@@ -404,15 +405,20 @@ struct SmartExpertCache::Impl {
         }
     } catch (const std::exception& ex) { fail(ex.what()); }
 
-    void peer_hot(const Layer& l, int nt, uint32_t epoch) {
+    void peer_hot(const Layer& l, int nt) {
         auto& e=peer;
         auto* work=e.work;
         const auto& fmt=l.host.fmt;
-        cuda_ok(cudaMemcpyAsync(&work->frame,&host->frame,offsetof(Frame,input)+nt*width*sizeof(float),
+        cuda_ok(cudaMemcpyAsync(&work->frame,&host->frame,offsetof(Frame,input)+nt*(cfg.canonical && fmt.q8_1 ? fmt.act_bytes : width*sizeof(float)),
                                 cudaMemcpyHostToDevice,e.compute));
         hot(l.gpu,fmt.gu_type,fmt.d_type,fmt.swiglu_clamp,work,work->frame.input,work->frame.ids,work->frame.index,
-            e.parts,nt,e.compute);
-        merge<true><<<nt*width/256,256,0,e.compute>>>(e.mail,true,work->frame.index,e.parts,work->frame.weights,nullptr);
+            e.parts,nt,e.compute,cfg.canonical);
+        cuda_ok(cudaPeekAtLastError());
+    }
+    void peer_merge(int nt, uint32_t epoch) {
+        auto& e=peer;
+        auto* work=e.work;
+        merge<true><<<nt*width/256,256,0,e.compute>>>(e.mail,true,work->frame.index,e.parts,work->frame.weights,nullptr,cfg.canonical);
         peer_signal<<<1,32,0,e.compute>>>(e.mail,epoch);
         cuda_ok(cudaPeekAtLastError());
     }
@@ -461,7 +467,10 @@ struct SmartExpertCache::Impl {
                 pinned+=!miss && slot<policy.pinned();
                 if (nt==1 && !cfg.save_profile.empty()) ++l.observations[id];
             }
-            if (l.peer) peer_hot(l,nt,epoch);
+            if (l.peer) {
+                peer_hot(l,nt);
+                if (!cfg.canonical) peer_merge(nt,epoch);
+            }
             // Rotate the budget over layers, rather than letting the first
             // few layers consume every copy on every round.
             if (!l.ordinal) ++round;
@@ -480,10 +489,14 @@ struct SmartExpertCache::Impl {
                 const auto t=Clock::now();
                 std::string why;
                 if (!cpu.compute_masked(l.host.fmt,l.host.plane,f.ids,f.weights,host->masks,
-                                        nt,f.input,host->partial,why,&jobs)) throw std::runtime_error(why);
+                                        nt,f.input,host->partial,why,&jobs,
+                                        cfg.canonical ? host->cold : nullptr,
+                                        cfg.canonical && l.host.fmt.q8_1 ? f.packed : nullptr)) throw std::runtime_error(why);
                 ns=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-t).count();
                 profile::host_compute(ns, nt);
             }
+            // The peer reads CPU ranks only after their stores complete.
+            if (l.peer && cfg.canonical) peer_merge(nt,epoch);
             {
                 std::lock_guard<std::mutex> guard(mutex);
                 ++stats.layers;
@@ -494,7 +507,8 @@ struct SmartExpertCache::Impl {
                 if (l.peer) stats.peer_hits+=hits;
                 stats.jobs+=jobs;
                 stats.cpu_ns+=ns;
-                for (int t=0;t<nt;++t)
+                if (cfg.canonical) stats.return_bytes+=(picks-hits)*width*sizeof(float);
+                else for (int t=0;t<nt;++t)
                     if (host->masks[t]) stats.return_bytes+=width*sizeof(uint16_t);
                 if (patch) {
                     ++stats.committed;
@@ -527,17 +541,18 @@ void SmartExpertCache::run(int b, const float* x, const int32_t* ids, const floa
     auto s=static_cast<cudaStream_t>(stream);
     auto* work=a.primary.work;
     auto* mail=a.primary.mail;
-    publish<<<1,256,0,s>>>(mail,b,l.peer,a.map+b*experts,work->index,ids,weights,x,nt);
+    publish<<<1,256,0,s>>>(mail,b,l.peer,a.map+b*experts,work->index,ids,weights,x,nt,
+                           a.cfg.canonical && fmt.q8_1 ? work->frame.packed : nullptr);
     if (profile::active && !l.peer) profile::start("moe_gemm_gpu", s);
     if (!l.peer)
-        hot(l.gpu,fmt.gu_type,fmt.d_type,fmt.swiglu_clamp,work,x,ids,work->index,parts,nt,s);
+        hot(l.gpu,fmt.gu_type,fmt.d_type,fmt.swiglu_clamp,work,x,ids,work->index,parts,nt,s,a.cfg.canonical);
     if (profile::active) {
         if (!l.peer) profile::stop(s);
         profile::start("moe_wait", s);
     }
     wait_results<<<1,32,0,s>>>(mail,l.peer);
     if (profile::active) profile::stop(s);
-    merge<false><<<nt*width/256,256,0,s>>>(mail,l.peer,work->index,parts,weights,latent);
+    merge<false><<<nt*width/256,256,0,s>>>(mail,l.peer,work->index,parts,weights,latent,a.cfg.canonical);
     cuda_ok(cudaPeekAtLastError());
 }
 
