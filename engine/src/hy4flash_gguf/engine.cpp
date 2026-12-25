@@ -671,6 +671,7 @@ int run_impl(int argc, char** argv) {
     }
 
     const bool direct = has_flag(argc, argv, "--hy41-direct");
+    fo.hy41_direct = direct;
     fo.host_reference = has_flag(argc, argv, "--hy41-cpu-experts");
     if (fo.host_reference) {
         if (!direct || fo.resident_experts) {
@@ -987,8 +988,9 @@ int run_impl(int argc, char** argv) {
             const auto parsed = std::from_chars(value, end, prefix);
             if (parsed.ec != std::errc{} || parsed.ptr != end) prefix = 0;
         }
-        if (all && (value || tokens.size() > size_t(prefill_chunk_max()) || tokens.size() > 512)) {
-            std::fprintf(stderr, "--hy41-all-logits needs one tile of at most 512 tokens without --prefix-tokens\n");
+        const bool stream_rows = all && tokens.size() > 512 && !teacher_fp32;
+        if (all && (value || (!stream_rows && (tokens.size() > size_t(prefill_chunk_max()) || tokens.size() > 512)))) {
+            std::fprintf(stderr, "--hy41-all-logits excludes --prefix-tokens and limits the FP32 teacher to one tile of at most 512 tokens\n");
             return 2;
         }
         if (!all && (!prefix || prefix >= tokens.size())) {
@@ -1002,16 +1004,38 @@ int run_impl(int argc, char** argv) {
         }
         fo.history = &tokens;
         fo.want_logits = true;
+        if (stream_rows) {
+            fo.logits_last_only = true;
+            size_t written = 0;
+            fo.prompt_rows = [&](const float* data, size_t count) {
+                written += count;
+                return bool(rows.write(reinterpret_cast<const char*>(data), count * sizeof(float)));
+            };
+            const size_t cap = prefill_prompt_chunk(g, fo, tokens.size());
+            for (size_t at = 0; at < tokens.size(); at += cap) {
+                const auto end = std::min(tokens.size(), at + cap);
+                std::vector<float> unused;
+                if (!forward_prefill(path, g, pack, {tokens.begin() + at, tokens.begin() + end}, unused, err, fo)) {
+                    std::fprintf(stderr, "--hy41-all-logits failed at token %zu: %s\n", at, err.c_str());
+                    return 2;
+                }
+            }
+            rows.close();
+            return rows && written == tokens.size() * vocab ? 0 : 2;
+        }
         fo.logits_last_only = !all;
+        const size_t cap = !all && direct ? prefill_prompt_chunk(g, fo, prefix) : prefix;
         for (size_t at = 0; at < tokens.size() - (all ? 0 : 1);) {
-            const size_t take = all ? tokens.size() : at == 0 ? prefix : 1;
+            const size_t take = all ? tokens.size() : at < prefix ? std::min(cap, prefix - at) : 1;
+            fo.want_logits = all || at + take >= prefix;
             const std::vector<int32_t> part(tokens.begin() + at, tokens.begin() + at + take);
             std::vector<float> logits;
-            if (!forward_prefill(path, g, pack, part, logits, err, fo) || logits.size() != size_t(vocab) * (all ? take : 1)) {
+            if (!forward_prefill(path, g, pack, part, logits, err, fo) ||
+                logits.size() != size_t(vocab) * (all ? take : size_t(fo.want_logits))) {
                 std::fprintf(stderr, "--dump-logits failed at token %zu: %s\n", at, err.c_str());
                 return 2;
             }
-            if (!rows.write(reinterpret_cast<const char*>(logits.data()), logits.size() * sizeof(float))) {
+            if (fo.want_logits && !rows.write(reinterpret_cast<const char*>(logits.data()), logits.size() * sizeof(float))) {
                 std::fprintf(stderr, "cannot write logits to %s\n", output);
                 return 2;
             }
@@ -1990,7 +2014,7 @@ int run_impl(int argc, char** argv) {
     PhaseTime warm{};   ///< the same, reset after the first step: step 0 fills the residency and is not typical
     int reported = -1;   ///< the residency size last printed, so growth is reported and nothing else is
     // Split the prompt at the maximum supported forward width.
-    const int chunk = prefill_chunk_max();
+    const int chunk = prefill_prompt_chunk(g, fo, tokens.size());
     // Accumulate prompt phase timings separately from decode.
     PhaseTime pf{};
     long pf_tokens = 0;

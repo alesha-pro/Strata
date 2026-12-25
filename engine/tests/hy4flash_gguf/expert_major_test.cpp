@@ -18,8 +18,9 @@ namespace {
 
 // This is a scheduling fixture, not model weights or a throughput benchmark.
 // Real routing width, two weight pools, a wider down plane after the first
-// layer, no Engram reads or indexer. The real-model mode uses GGUF geometry.
-Geometry small_geometry(bool native) {
+// layer, no Engram reads. The indexed variant uses a 16 x 128 indexer and
+// the engine's hybrid KV allocator. The real-model mode uses GGUF geometry.
+Geometry small_geometry(bool native, bool indexed = false) {
     Geometry g;
     g.hidden_dim = 512; g.hc_mult = 4; g.hc_eps = 1e-6f; g.hc_magnitude = 2;
     g.rms_norm_eps = 1e-5f; g.vocab_size = 120832; g.dense_ff = 2048;
@@ -30,10 +31,19 @@ Geometry small_geometry(bool native) {
     g.sliding_window = 512; g.engram_head_dim = 96;
     g.trunk_blocks = g.block_count = native ? 2 : 3;
     for (int i = 0; i < g.trunk_blocks; ++i) g.layers.push_back({i, Attention::Sliding, 4, i});
+    if (indexed) {
+        g.layers.front().n_heads = 64;
+        g.layers.back().n_heads = 32;
+        g.layers.back().attention = Attention::Sparse;
+        g.layers.back().has_indexer = true;
+        g.rope_theta_sparse = 1e7f;
+        g.idx_heads = 16; g.idx_key_dim = 128; g.idx_kpool = 4;
+        g.idx_top_k = 2048; g.idx_select_tail = true;
+    }
     return g;
 }
 
-void make_fixture(const std::string& path, bool wide_first, const std::string& samples = {}) {
+void make_fixture(const std::string& path, bool wide_first, const std::string& samples = {}, bool indexed = false) {
     if (std::filesystem::exists(path)) throw std::runtime_error("fixture path already exists");
     std::vector<fixture::Tensor> ts;
     auto matrix = [&](const std::string& name, uint64_t x, uint64_t y, uint32_t type = 8, uint64_t z = 1) {
@@ -42,7 +52,7 @@ void make_fixture(const std::string& path, bool wide_first, const std::string& s
     };
     auto vec = [&](const std::string& name, uint64_t n) { ts.push_back({name + ".weight", {n}, 0}); };
     const bool native = !samples.empty();
-    const auto g = small_geometry(native);
+    const auto g = small_geometry(native, indexed);
     const int d = g.expert_dim;
     matrix("token_embd", 512, g.vocab_size);
     matrix("output", 512, g.vocab_size);
@@ -57,10 +67,21 @@ void make_fixture(const std::string& path, bool wide_first, const std::string& s
         for (const char* name : {"attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm"})
             vec(b+name, 512);
         matrix(b+"attn_q_a", 512, 256); vec(b+"attn_q_a_norm", 256);
-        matrix(b+"attn_q_b", 256, 1024); matrix(b+"attn_kv_a_mqa", 512, 576);
-        vec(b+"attn_kv_a_norm", 512); vec(b+"attn_sinks", 4);
-        matrix(b+"attn_k_b", 192, 512, 8, 4); matrix(b+"attn_v_b", 512, 256, 8, 4);
-        matrix(b+"attn_gate", 512, 1024); matrix(b+"attn_output", 1024, 512);
+        const int heads = g.layers[i].n_heads;
+        matrix(b+"attn_q_b", 256, heads*256); matrix(b+"attn_kv_a_mqa", 512, 576);
+        vec(b+"attn_kv_a_norm", 512); vec(b+"attn_sinks", heads);
+        matrix(b+"attn_k_b", 192, 512, 8, heads); matrix(b+"attn_v_b", 512, 256, 8, heads);
+        matrix(b+"attn_gate", 512, heads*256); matrix(b+"attn_output", heads*256, 512);
+        if (g.layers[i].has_indexer) {
+            matrix(b+"indexer.attn_k", 512, 128);
+            matrix(b+"indexer.attn_q_b", 256, 16 * 128);
+            matrix(b+"indexer.proj", 512, 16, 0);
+            vec(b+"indexer.k_norm", 128);
+            matrix(b+"indexer_compressor_value", 128, 128);
+            matrix(b+"indexer_compressor_gate", 128, 128);
+            vec(b+"indexer_compressor_norm", 128);
+            matrix(b+"indexer_compressor_ape", 128, 4, 0);
+        }
         matrix(b+"ffn_gate_inp", 512, 512, 0);
         matrix(b+"ffn_routed_down", 512, d); matrix(b+"ffn_routed_up", d, 512);
         matrix(b+"ffn_gate_shexp", 512, d); matrix(b+"ffn_up_shexp", 512, d);
@@ -120,9 +141,11 @@ int main(int argc, char** argv) try {
     if (argc == 3 && std::string(argv[1]) == "--make-fixture") { make_fixture(argv[2], false); return 0; }
     if (argc == 3 && std::string(argv[1]) == "--make-wide-first") { make_fixture(argv[2], true); return 0; }
     if (argc == 4 && std::string(argv[1]) == "--make-native") { make_fixture(argv[2], false, argv[3]); return 0; }
+    if (argc == 4 && std::string(argv[1]) == "--make-indexed") { make_fixture(argv[2], false, argv[3], true); return 0; }
     if (argc != 9) throw std::runtime_error(
-        "usage: hy4_flash_expert_major_test MODEL PACK|fixture|native IDS|- PREFIX POSITIONS EXPERT_MiB write|check FILE");
-    const bool native = std::string(argv[2]) == "native";
+        "usage: hy4_flash_expert_major_test MODEL PACK|fixture|native|indexed IDS|- PREFIX POSITIONS EXPERT_MiB write|check FILE");
+    const bool indexed = std::string(argv[2]) == "indexed";
+    const bool native = indexed || std::string(argv[2]) == "native";
     const bool synthetic = native || std::string(argv[2]) == "fixture", write = std::string(argv[7]) == "write";
     const int prefix = std::stoi(argv[4]), positions = std::stoi(argv[5]), mib = std::stoi(argv[6]);
     if (prefix <= 0 || positions < 1 || mib <= 0 || (!write && std::string(argv[7]) != "check"))
@@ -130,7 +153,7 @@ int main(int argc, char** argv) try {
     const int context = prefix + positions - 1;
     Geometry g;
     std::string err;
-    if (synthetic) g = small_geometry(native);
+    if (synthetic) g = small_geometry(native, indexed);
     else {
         auto model = strata::GgufModel::open(argv[1]);
         err = read_geometry(model.meta(), g, context, model.find("per_layer_token_embd.weight"));
@@ -152,7 +175,11 @@ int main(int argc, char** argv) try {
     std::fstream rows(argv[8], std::ios::binary | (write ? std::ios::out : std::ios::in));
     if (!rows) throw std::runtime_error("cannot open reference rows");
     KvCache cache;
-    if (!kv_cache_init(cache, g.trunk_blocks, g.kv_lora_rank, g.rope_dim, context, err))
+    const char* tile = std::getenv("STRATA_HY4_FLASH_PREFILL_CHUNK");
+    const bool initialized = indexed ?
+        kv_cache_init(cache, g, context, tile ? std::max(2048, std::atoi(tile)) : 2048, err) :
+        kv_cache_init(cache, g.trunk_blocks, g.kv_lora_rank, g.rope_dim, context, err);
+    if (!initialized)
         throw std::runtime_error(err);
     DenseResidency dense;
     if (synthetic) dense.token_map = {0};
@@ -160,7 +187,8 @@ int main(int argc, char** argv) try {
     opt.cache = &cache; opt.dense = &dense; opt.history = &ids; opt.logits_last_only = true;
     opt.expert_vram_bytes = (size_t)mib << 20;
     if (!prepare_experts(argv[1], g, opt, err)) throw std::runtime_error(err);
-    const int block = prefill_chunk_max();
+    opt.hy41_direct = native;
+    const int block = prefill_prompt_chunk(g, opt, prefix);
     std::vector<float> logits, ref(g.vocab_size);
     auto run = [&](int at, int count, bool want) {
         opt.want_logits = want;

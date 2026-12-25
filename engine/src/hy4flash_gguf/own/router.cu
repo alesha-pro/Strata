@@ -211,6 +211,16 @@ __global__ void __launch_bounds__(kThreads)
             Cand b = warp_best[0];
             for (int w = 1; w < kWarps; ++w)
                 if (better(warp_best[w], b)) b = warp_best[w];
+            // NaNs never win a comparison. When no usable rank remains,
+            // neither the reduction sentinel nor a masked -inf can be used
+            // as the next id. Pick the first unused id (k <= n_expert).
+            // Keep the original probabilities so a NaN is still observable.
+            if (static_cast<unsigned>(b.i) >= static_cast<unsigned>(n_expert) || b.v == -INFINITY) {
+                unsigned mask = 0;
+                for (int j = 0; j < r; ++j)
+                    if (chosen[j] < kTopK) mask |= 1u << chosen[j];
+                b.i = __ffs(~mask) - 1;
+            }
             chosen[r] = b.i;
             rank[b.i] = -INFINITY;
         }

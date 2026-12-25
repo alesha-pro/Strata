@@ -1,13 +1,31 @@
 # Hy4 GGUF: expert-major prefill
 
-This is an opt-in CUDA path. The ATTN tile controls the shape of the dense
-operations. The superblock controls how many tokens share one expert upload.
-Use an explicit tile, not `PREFILL_CHUNK=auto`.
+In the native sm86 build, set `STRATA_HY4_FLASH_PREFILL_AUTO=1` for
+single-card `--hy41-direct` prompts of at least 2048 tokens with
+offloaded experts. Keep this opt-in until the real-model gates pass.
+The choice is made per fresh prompt after the KV allocation. It excludes
+CPU reference, peer, hybrid, smart cache, exclusive, all-row hidden export
+and unsupported quant paths.
+An explicit `STRATA_HY4_FLASH_PREFILL_EXPERT_MAJOR=0` disables it; `=1`
+forces the manual settings below. `PREFILL_CHUNK=auto` still selects the
+older tile planner and is incompatible with forced expert-major.
+
+The attention tile (default 2048) sets the dense operation shapes. The
+superblock controls how many tokens share one expert upload. Automatic
+planning probes 65536 and 32768, then smaller powers of two if necessary.
+It accounts for the actual input length, KV-dependent scratch, grouped
+workspace, and both device banks. It uses either free memory after
+reserves or a loan against the live or projected expert tier, never
+counting the same bytes twice. Check `HY4_FLASH_PREFILL_AUTO` for the
+selected sizes, available and required bytes, and loan choice. Manual
+superchunk and bank overrides are honored when they fit.
 
 ```sh
 cmake -S engine -B build -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_HY4_FLASH=ON \
   -DSTRATA_HY41_SM86_MOE=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target strata hy4_flash_expert_major_test -j4
+cmake --build build --target strata hy4_flash_expert_major_test hy4_flash_router_bounds -j4
+compute-sanitizer --tool memcheck --error-exitcode 33 build/hy4_flash_router_bounds
+# Example of a forced configuration (replace these four exports with STRATA_HY4_FLASH_PREFILL_AUTO=1 for auto).
 export STRATA_HY4_FLASH_PREFILL_EXPERT_MAJOR=1
 export STRATA_HY4_FLASH_PREFILL_CHUNK=2048
 export STRATA_HY4_FLASH_PREFILL_SUPERCHUNK=32768
@@ -15,10 +33,17 @@ export STRATA_HY4_FLASH_PREFILL_OFFLOAD_MMQ=64
 export STRATA_HY4_FLASH_KV=q8_0
 ```
 
-The switch enables layer-major traversal, mmap registration for expert
-weights, two staging banks and a temporary loan from the GPU expert tier.
-If registration fails, the log reports a fallback to pinned host buffers.
-The slot budget selects two banks of 32 experts (default) or 64 (budget >=128).
+Each nonresident batch is gathered from mmap by parallel CPU workers
+(AVX2 streaming stores on supported aligned x86 hosts) into two
+`cudaMallocHost` buffers, each capped at 128 MiB. A producer thread submits
+packed transfers on the copy stream. Each host packet waits for its own
+previous DMA; each device bank waits for its previous GEMM consumer.
+Device slot budgets 64 and 128 select two banks of 32 and 64 respectively.
+Use `STRATA_HY4_FLASH_PREFILL_DIRECT_DMA=1` to compare registered mmap;
+failed registration retains pinned staging. Set
+`STRATA_HY4_FLASH_PREFILL_GATHER_OVERLAP=0` to alternate CPU gather and DMA
+when host memory is contended. This still overlaps the producer with GPU
+compute. `STRATA_HY4_FLASH_PREFILL_HOST_ASYNC=0` runs submission inline.
 The copy stream waits for the last reader before reusing a bank. A hot expert
 is read directly from its physical slot. Only one histogram per layer goes to
 the host; the device groups the original token/rank pairs by counting sort.
@@ -36,18 +61,39 @@ the loan does not fit, lower the superblock (e.g. 16384), then the tile.
 `STRATA_HY4_FLASH_PREFILL_BORROW=0` allocates the workspace outside the
 expert tier instead. Exclusive placement does not lend expert slots.
 
-The last logit request returns the loan. Original permanent slots are restored
-first, then empty slots are filled in descending prompt-count order. This
-refill is a separate transfer, reported in `HY4_FLASH_PREFILL_LOAN`. Disable
+Each layer gets a share of its format pool's remaining free slots. Its
+most frequently routed cold experts enter those slots by device copy
+before their staging bank is reused. The last logit request returns the
+loan. Newly released slots stay free for decode. There is no host warmup
+of those slots. Restoring pre-existing keys displaced by a later loan can
+still require host transfers. `HY4_FLASH_PREFILL_LOAN` reports those bytes
+and the separate cost of moving the planes within the device. Disable
 admission with `STRATA_HY4_FLASH_PREFILL_ADMIT=0` for a frozen comparison.
 One eager decode rebuilds scratch before graph capture. Use
 `STRATA_HY4_FLASH_PREFILL_VERIFY_RESTORE=1` to compare restored bytes; it
 adds device-to-host copies and must be off for timings.
 
 Look for `HY4_FLASH_EXPERT_MAJOR` with active and cold counts, weight bytes,
-arena bytes, tile and bank size. A single tile, all-row hidden export, or
+arena bytes, tile and bank size. All-row hidden export or
 a short tail requiring different arithmetic uses the prior implementation.
 Unsupported kernels fail explicitly. This path is not expert parallelism.
+
+`STRATA_HY4_FLASH_PREFILL_PROFILE=1` records CUDA events for weight H2D
+only, the grouped expert kernels after each bank wait, and attention
+including the indexer. `h2d_GBs` uses decimal bytes per second, not the
+whole superblock time. Host gather and loan refill use host clocks.
+These times overlap; they cannot be added to obtain prefill wall time.
+Reloads during loan return are excluded from bank traffic. For end-to-end
+measurements use the server's fresh prompt count and DONE prompt time.
+An ordinary single-token direct prediction can fill the entire KV context:
+the predicted token itself is not forwarded.
+
+For direct parity tests above 512 tokens, use `--hy41-all-logits` with
+`--dump-logits FILE` and a fixed tokens file. This runs the output head
+in groups of up to 128 rows on completed residuals and writes each group
+as raw FP32. Compare the same head grouping on both arms. This diagnostic
+cost is excluded from timing runs. The FP32 teacher keeps its 512-token
+limit. A 4096-token run produces 1,979,711,488 bytes at vocab 120832.
 
 ## Bitwise regression
 
@@ -73,6 +119,14 @@ and `11-12.bin` triplets from the sm86 sample tool. Use mode `native`, tile
 rotates the rows of one expert per layer. It tests actual matrix dimensions
 but has only two sliding layers, hidden 512, no DSA and no Engram reads.
 Neither fixture measures model throughput or quality.
+
+For a hybrid KV regression, use `--make-indexed FILE SAMPLES_DIR` and mode
+`indexed`. The second layer uses a 16 x 128 indexer with kpool 4 and top-k
+2048. Compare a prefix longer than 4096 at the same attention tile with
+expert-major disabled and automatic. The first layer then wraps its SWA
+ring and the second engages the indexer. The router-only memcheck target
+executes two M=64 launches including all-NaN, mixed and tied rows. It is
+not a full-model memory check.
 
 For a model, replace `fixture` with its pack directory and `-` with a fixed
 file of comma- or whitespace-separated token IDs. Provide at least

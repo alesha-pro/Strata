@@ -3,6 +3,7 @@
 
 #include "pgemm/prompt_gemm.hpp"
 #include "expert_major.hpp"
+#include "prefill_profile.hpp"
 #ifdef STRATA_HY41_SM86_MOE
 #include "own/hy41_moe.hpp"
 #endif
@@ -746,6 +747,18 @@ std::vector<int32_t> ExpertMajor::run(const LatentMoeWeights& w, const int32_t* 
         (host_slot[e] < 0 ? cold : hot).push_back(e);
     }
     std::sort(hot.begin(), hot.end(), [&](int a, int b) { return host_slot[a] < host_slot[b]; });
+    // Keep cold runs in file order for DMA. Only promote the most frequently
+    // used keys in this layer's share of the available tier.
+    promote.clear();
+    if (promotion_limit >= 0) {
+        auto ranked = cold;
+        const auto keep = std::min(ranked.size(), (std::size_t)promotion_limit);
+        std::partial_sort(ranked.begin(), ranked.begin() + keep, ranked.end(), [&](int a, int b) {
+            return hist[a] != hist[b] ? hist[a] > hist[b] : a < b;
+        });
+        promote.assign(experts, 0);
+        for (std::size_t j = 0; j < keep; ++j) promote[ranked[j]] = 1;
+    }
     // Snapshot the mapping before admissions can turn misses into hits.
     struct Batch { int base, first, size, from, rows, slots; };
     struct Slice { int from, rows, max_rows, offset, tiles = 0; };
@@ -812,6 +825,7 @@ std::vector<int32_t> ExpertMajor::run(const LatentMoeWeights& w, const int32_t* 
                 throw std::runtime_error("expert-major: DMA staging failed");
         }
         const auto offset = (std::size_t)std::max(0, b.base);
+        if (profile) profile->experts.mark(st);
         for (; si < slices.size() && slices[si].from < b.from + b.rows; ++si) {
             const auto& s = slices[si];
             auto* map = entries + s.from;
@@ -848,6 +862,7 @@ std::vector<int32_t> ExpertMajor::run(const LatentMoeWeights& w, const int32_t* 
             product(group.down, group.down_stride, w.down_exps_type, dim, ff, hq, parts, map);
             check(cudaGetLastError());
         }
+        if (profile) profile->experts.mark(st);
         if (b.base < 0) w.stage_release(stream, w.stage_user);
     }
     // Match the chosen ordinary chunk path: complete MMQ has separate multiply/add;

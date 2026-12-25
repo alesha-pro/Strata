@@ -19,6 +19,9 @@ struct ExpertMajor {
     void *xq = nullptr, *hq = nullptr;
     float *gate = nullptr, *up = nullptr;
     int row_cap = 0;
+    struct PrefillProfile* profile = nullptr;
+    int promotion_limit = -1;
+    std::vector<unsigned char> promote;
     bool fp16() const;
     bool supports(int gu, int up, int dn) const;
     bool tile_supported(int n) const;

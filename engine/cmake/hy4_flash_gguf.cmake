@@ -38,6 +38,7 @@ add_library(strata_hy4_flash STATIC src/hy4flash_gguf/cpu_experts.cpp src/hy4fla
                                   src/hy4flash_gguf/engram_layer.cu src/hy4flash_gguf/mat.cu src/hy4flash_gguf/head.cu
                                   src/hy4flash_gguf/engram_io.cpp
                                   src/hy4flash_gguf/engram_provider.cpp src/hy4flash_gguf/engram_unpack.cpp
+                                  src/hy4flash_gguf/prefill_copy.cpp
                                   src/hy4flash_gguf/forward.cu src/hy4flash_gguf/kv_cache.cu
                                   src/hy4flash_gguf/prefill_moe.cu src/hy4flash_gguf/indexer.cu
                                   src/hy4flash_gguf/sampler.cpp src/hy4flash_gguf/conversation_cache.cpp src/hy4flash_gguf/serve.cpp src/hy4flash_gguf/mtp.cu
@@ -82,6 +83,8 @@ if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
   add_executable(hy4_flash_expert_major_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/expert_major_test.cpp)
   target_include_directories(hy4_flash_expert_major_test PRIVATE src/hy4flash_gguf)
   target_link_libraries(hy4_flash_expert_major_test PRIVATE strata_hy4_flash CUDA::cudart)
+  add_executable(hy4_flash_router_bounds EXCLUDE_FROM_ALL tests/hy4flash_gguf/router_bounds.cpp)
+  target_link_libraries(hy4_flash_router_bounds PRIVATE strata_hy4_flash_own CUDA::cudart)
   add_executable(hy4_flash_kv_q8_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/kv_q8_test.cu)
   target_link_libraries(hy4_flash_kv_q8_test PRIVATE strata_hy4_flash CUDA::cudart)
   add_executable(hy4_256k_swa_dsa_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/hy4_256k_swa_dsa_test.cu)

@@ -134,6 +134,11 @@ struct ForwardOptions {
     const Hooks* hooks = nullptr;
     bool host_reference = false;
     const uint16_t* engram_scales = nullptr; // borrowed host BF16, one per global FP8 row
+    bool hy41_direct = false;
+    int prompt_bank_width = 0; // request-local plan, never reused as a decode option
+    bool prompt_loan = false;
+    // Diagnostic only. Stream prompt logits without retaining a context-sized GPU head.
+    std::function<bool(const float*, std::size_t)> prompt_rows;
 };
 
 /// Preload the ordinary host copy or seed the bounded GPU/RAM pools before the first request.
@@ -177,6 +182,9 @@ DflyResetResult dfly_abort_reset(DenseResidency& res, struct KvCache& cache, std
 
 /// Maximum tokens accepted by one forward_prefill call.
 int prefill_chunk_max();
+/// Select a logical block before splitting a fresh last-row prompt. Call on
+/// a request-local options copy, after KV reservation and prepare_experts.
+int prefill_prompt_chunk(const Geometry& g, ForwardOptions& opt, std::size_t tokens);
 
 /// Teacher forcing only. Write token-major router inputs and top-k selections.
 bool forward_router_trace(const std::string& gguf_path, const Geometry& g, const std::string& pack_dir,

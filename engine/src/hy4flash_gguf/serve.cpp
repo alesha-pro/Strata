@@ -150,7 +150,6 @@ int serve_loop(const ServeState& s) {
         std::printf("ERR serve: external drafter requires 1..7 tokens and exclusive verification\n");
         return 2;
     }
-    const int chunk = prefill_chunk_max();
     const bool gpu_sampling=[] {const char* e=std::getenv("STRATA_HY4_FLASH_GPU_SAMPLE");return e&&std::atoi(e)!=0;}();
     const bool device_accept=[] {const char* e=std::getenv("STRATA_HY4_FLASH_DEVICE_ACCEPT");return e&&std::atoi(e)!=0;}();
     const bool device_continue=[] {const char* e=std::getenv("STRATA_HY4_FLASH_DEVICE_CONTINUE");return e&&std::atoi(e)!=0;}();
@@ -260,7 +259,12 @@ int serve_loop(const ServeState& s) {
         if (std::any_of(ids.begin(),ids.end(),[&](int32_t id){return id<0 || id>=s.vocab;})) {
             std::printf("ERR token outside vocabulary\n");std::fflush(stdout);continue;
         }
-        if ((int) ids.size() + max_new > s.max_context) {
+        // A single prediction reads the last prompt logits without appending
+        // another KV row. Permit an exact full-context Hy4.1 prefill, but
+        // never extend this exception to verification or picture requests.
+        const bool last_row = s.fo->hy41_direct && max_new == 1 && !picture_request &&
+                              !s.dfly && !s.mtp && !external;
+        if (ids.size() + (last_row ? 0 : max_new) > (std::size_t)s.max_context) {
             std::printf("ERR the prompt and its %d new tokens need %d of %d context positions\n", max_new,
                         (int) ids.size() + max_new, s.max_context);
             std::fflush(stdout);
@@ -368,11 +372,14 @@ int serve_loop(const ServeState& s) {
             }
             catchup_ms += ms_since(start);
         };
+        ForwardOptions prompt_options = *s.fo;
+        const int chunk = (request_mtp || s.dfly || picture) ? prefill_chunk_max() :
+            prefill_prompt_chunk(*s.g, prompt_options, ids.size() - reuse);
         auto run_target = [&](const std::vector<int32_t>& input, std::vector<float>& logits, bool want, bool last) {
             const int base = s.cache->len;
             const auto before=s.fo->dense->offload;
             const auto cost_start=std::chrono::steady_clock::now();
-            ForwardOptions co=*s.fo;
+            ForwardOptions co = produced ? *s.fo : prompt_options;
             co.picture = picture.get();
             co.history=&history;co.want_logits=want;co.logits_last_only=last;
             co.answer_decode=produced>0;
