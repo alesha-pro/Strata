@@ -91,3 +91,16 @@ LRU eviction. Its synthetic exchange time excludes prompt work and HTTP.
 For an optional parallel upload on a peer team set
 `STRATA_HY41_EP_STAGE_THREADS` to 1 through 32. It packs expert planes
 in a reusable pinned buffer before copying them. The default is unchanged.
+
+`session_probe.batch` also reports `all_admitted_tps`. This interval begins
+at the last first token. It is omitted (null) if any second token was
+already emitted by then. `session_probe.transition` checks two unequal
+request lengths against singleton references with DFly enabled.
+
+For tiered DSA prompts, `STRATA_HY41_SESSION_STAGE=1` lets attention read a
+long prompt from a device buffer in place of repeated mapped-host reads.
+It first uses the unwrapped recent ring, then stages one layer per chunk.
+The extra device allocation at 262144 positions is 168 MiB for Q8. It
+does not replace the expert-major prefill path. In the profiler, `dsa_h2d`
+is nested in `dsa_gather`. `moe_ep2` and `moe_ep4` measure the team including
+exchange and use the aggregate FP16 peak across two or four devices.

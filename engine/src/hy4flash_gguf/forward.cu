@@ -3455,6 +3455,8 @@ struct DenseResidency::Work {
     int borrow_tokens = 0;
     bool borrow_failed = false;
     bool release_short_prompt = false;
+    Buf session_dsa;
+    size_t session_dsa_bytes = 0;
     Buf prefill_device_logits;  // GPU sampler consumes these after returning the loan
     int auto_prompt_chunk = 0; // fixed until this prompt commits its final logits
     std::vector<int32_t> decode_slot_of; // pre-prompt permanent residency, including original slot numbers
@@ -4567,6 +4569,20 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
     return true;
 } catch (const std::exception& e) {
     err = e.what(); return false;
+}
+
+// Logical matrix and dot-product work only. Radix select, RoPE and
+// pointwise work are not counted as tensor-core operations.
+static double index_flops(const Geometry& g, const IndexerPlan& plan, int at, int rows) {
+    const double kd = g.idx_key_dim, h = g.idx_heads;
+    const double hidden = g.hidden_dim;
+    double mac = rows * kd * (hidden + 2. * kd);
+    if (plan.engaged) {
+        mac += rows * h * (g.q_lora_rank * kd + hidden);
+        for (int i = 0; i < rows; ++i)
+            mac += h * kd * ((at + i + (g.idx_select_tail ? 0 : 1)) / g.idx_kpool);
+    }
+    return 2. * mac;
 }
 
 static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g, const std::string& pack_dir,
@@ -6780,7 +6796,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     iw.gate = ix_cg.p; iw.gate_type = ix_cg.type;
                     iw.k_norm = ix_kn.as<float>(); iw.compressor_norm = ix_cn.as<float>();
                     iw.ape = ix_ape.as<float>();
-                    if (profile::active) profile::start("dsa_indexer", stream);
+                    if (profile::active) profile::start("dsa_indexer", stream, index_flops(g, plan, at, 1));
                     indexer_select(ix, ix.ids[il], iw, plan, offset(cur_in.q8, j, n_embd),
                                    reduced.as<float>() + j * n_embd, offset(pj.q_resid_q8, j, q_lora),
                                    pj.q_resid + j * q_lora, nullptr, n_embd, q_lora, g.idx_heads, n_rot,
@@ -6797,7 +6813,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 if (!kv_cache_prepare_attn(cache, il, 1, at + 1, nullptr, selected, count, v, err, stream))
                     return false;
                 if (profile::active && !sliding) profile::stop(stream);
-                if (profile::active) profile::start(sliding ? "swa_attn" : "mla_attn", stream);
+                if (profile::active) {
+                    const int pairs = sliding ? std::min(at + 1, window) : (count ? count : at + 1);
+                    profile::start(sliding ? "swa_attn" : "mla_attn", stream,
+                                   2. * n_head * (pairs * (2. * kv_lora + n_rot) + 1. * kv_lora * v_head));
+                }
                 mla_attention(absorbed.as<float>() + j * kv_lora * n_head, pj.q_pe + j * n_rot * n_head,
                               v.kv_cmpr, v.k_pe, kv_format(cache), sinks.as<float>(), vb.p, vb.type,
                               kv_lora, n_rot, v_head, n_head, 1, v.n_kv, d_pos.as<int32_t>() + j,
@@ -6846,7 +6866,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 iw.k_norm = ix_kn.as<float>();
                 iw.compressor_norm = ix_cn.as<float>();
                 iw.ape = ix_ape.as<float>();
-                if (profile::active) profile::start("dsa_indexer", stream);
+                if (profile::active) profile::start("dsa_indexer", stream, index_flops(g, plan, base_pos, nt));
                 indexer_select(*wk.idx, ilayer, iw, plan, cur_in.q8, reduced.as<float>(), pj.q_resid_q8,
                                pj.q_resid, mc, n_embd, q_lora, g.idx_heads, n_rot, nt, base_pos,
                                query_pos, rope_base, rms_eps, ix_sel.as<int32_t>(), ix_sc.p,
@@ -6949,6 +6969,51 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     if (g_layer_major) g_layer_major->peer_dsa_end = end;
                     kv_view.kv_cmpr = dst;
                     kv_view.k_pe = dst + c.max_tokens * lat;
+                }
+            }
+            // A long multi-session prompt can overflow the small selection
+            // gather. Stage this layer once instead of accessing its mapped
+            // rows from every head of every query over PCIe.
+            if (nt > 16 && !opt.exact_columns && !token_capturing && !kv_view.gathered &&
+                opt.cache->is_dsa_tiered(il) && !collecting_experts() &&
+                kv_view.kv_cmpr == opt.cache->dev_host_kv_cmpr[il]) {
+                static const bool stage = [] {
+                    const char* p = std::getenv("STRATA_HY41_SESSION_STAGE");
+                    return p && *p == '1';
+                }();
+                if (stage) {
+                    const auto& c = *opt.cache;
+                    if (n_kv <= c.dsa_recent_slots) {
+                        kv_view.kv_cmpr = c.kv_cmpr[il];
+                        kv_view.k_pe = c.k_pe[il];
+                    } else {
+                        const size_t lat = kv_cache_lat_row_bytes(kv_lora, keys_format);
+                        const size_t pe = kv_cache_pe_row_bytes(n_rot, keys_format);
+                        const size_t capacity = (lat + pe) * c.max_tokens;
+                        if (wk.session_dsa_bytes < capacity) {
+                            wk.session_dsa = Buf(capacity);
+                            if (!wk.session_dsa.p) {
+                                err = "session DSA staging allocation failed";
+                                return false;
+                            }
+                            wk.session_dsa_bytes = capacity;
+                        }
+                        auto* dst = static_cast<char*>(wk.session_dsa.p);
+                        auto* rope = dst + lat * c.max_tokens;
+                        // The append and DMA share a stream. The backing already
+                        // includes the current chunk and any restored prefix.
+                        if (profile::active) profile::start("dsa_h2d", stream, 0, n_kv * (lat + pe));
+                        if (cudaMemcpyAsync(dst, c.host_kv_cmpr[il], lat * n_kv,
+                                            cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                            cudaMemcpyAsync(rope, c.host_k_pe[il], pe * n_kv,
+                                            cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                            err = "session DSA staging copy failed";
+                            return false;
+                        }
+                        if (profile::active) profile::stop(stream);
+                        kv_view.kv_cmpr = dst;
+                        kv_view.k_pe = rope;
+                    }
                 }
             }
             // During attention, the routed FP32 output arena is dead until the

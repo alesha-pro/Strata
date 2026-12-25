@@ -148,12 +148,14 @@ void flush() {
         first = false;
         if (t.us > 0 && t.flops > 0) {
             const double rate = t.flops / (1.e6 * t.us);
-            std::fprintf(f, R"(,"logical_flops":%.0f,"tflops":%.5f,"fp16_peak_pct":%.4f)", t.flops, rate, rate*100/142.);
+            const int gpus = stage == "moe_ep2" ? 2 : stage == "moe_ep4" ? 4 : 1;
+            std::fprintf(f, R"(,"logical_flops":%.0f,"tflops":%.5f,"peak_devices":%d,"fp16_peak_pct":%.4f)",
+                         t.flops, rate, gpus, rate*100/(142.*gpus));
         }
         if (t.us > 0 && t.bytes > 0) {
             const double rate = t.bytes / (1.e3 * t.us);
             std::fprintf(f, R"(,"logical_bytes":%.0f,"gbs":%.5f)", t.bytes, rate);
-            if (stage == "moe_pack_dma") std::fprintf(f, R"(,"pcie4x16_peak_pct":%.4f)",rate*100/31.508);
+            if (stage == "moe_pack_dma" || stage == "dsa_h2d") std::fprintf(f, R"(,"pcie4x16_peak_pct":%.4f)",rate*100/31.508);
             else if (stage != "p2p_exchange") std::fprintf(f, R"(,"gddr_peak_pct":%.4f)",rate*100/936.);
         }
         std::fputc('}',f);

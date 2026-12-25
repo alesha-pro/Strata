@@ -757,6 +757,8 @@ template<int R> class Group final : public Team {
         cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
         if (!prompt && !cpu) check(cudaStreamIsCapturing(main, &capture), "EP capture status");
         const bool whole_pass = capture == cudaStreamCaptureStatusActive;
+        if (profile::active && !cpu)
+            profile::start(R == 2 ? "moe_ep2" : "moe_ep4", main, 6. * dim * dim * picks * m);
         if (prompt) {
             if (root) {
                 Inputs<1> first{{a[0].input}, {a[0].ids}, {a[0].weights}};
@@ -909,7 +911,10 @@ template<int R> class Group final : public Team {
         // so all input reads have completed. Other ranks finish on their own
         // streams before reusing scratch. DMA prefill needs the explicit join.
         if (prompt || whole_pass) join(main);
-        if (profile::active) profile::stop(prompt ? a[0].stream : main);
+        if (profile::active) {
+            profile::stop(prompt ? a[0].stream : main);
+            if (!cpu) profile::stop(main);
+        }
         check(cudaMemcpyAsync(latent, dma[0].x, m*dim*4, cudaMemcpyDeviceToDevice, main), "EP result");
         if (add) add_cpu<<<(m*dim+255)/256,256,0,main>>>(latent, cpu_dev, m*dim);
 #ifdef STRATA_HY41_SM86_MOE

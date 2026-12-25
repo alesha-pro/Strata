@@ -17,12 +17,14 @@ def request(port, ids, count, reuse=True, barrier=None, *, keep_turn=True):
     result = c.getresponse()
     if result.status != 200:
         raise RuntimeError(result.status)
-    out, resume, done, first = [], 0, "", None
+    out, resume, done, first, second = [], 0, "", None, None
     for line in result:
         event = json.loads(line)["event"]
         if event.startswith("T "):
             if not out:
                 first = time.monotonic_ns()
+            elif len(out) == 1:
+                second = time.monotonic_ns()
             out.append(int(event.split()[1]))
         elif event.startswith("RESUME "):
             resume = int(event.split()[1])
@@ -36,7 +38,7 @@ def request(port, ids, count, reuse=True, barrier=None, *, keep_turn=True):
     if not done or len(out) != count:
         raise RuntimeError(f"incomplete response {len(out)}/{count} {done}")
     return dict(prompt=len(ids), reuse=resume, ids=out, done=done, ttft_ms=(first - start) / 1e6,
-                elapsed_ms=(end - start) / 1e6, start=start, first=first, end=end)
+                elapsed_ms=(end - start) / 1e6, start=start, first=first, second=second, end=end)
 
 
 def switch(port, ids, depth, new=128, count=128):
@@ -93,10 +95,35 @@ def batch(port, ids, widths=(1, 2, 4, 8, 16), count=16, depth=64, reference=None
         start = min(r["start"] for r in results)
         end = max(r["end"] for r in results)
         firsts = [r["first"] for r in results]
+        # Only time a fully admitted cohort if no stream produced a second
+        # token before the last stream produced its first.
+        full = None
+        if count > 1 and max(firsts) <= min(r["second"] for r in results):
+            full = 1e9 * width * (count-1) / (end - max(firsts))
         print(json.dumps(dict(width=width, tokens=count, mismatch=mismatch, slots=results,
+                              all_admitted_tps=full,
                               decode_tps=1e9 * width * (count-1) / (end - min(firsts)),
                               http_tps=1e9 * width * count / (end - start))), flush=True)
         if mismatch:
             failed.append(width)
     if failed:
         raise RuntimeError(f"greedy mismatch at widths {failed}")
+
+
+def transition(port, prompts, references, short=4):
+    """Two simultaneous requests. The longer one must offer drafts after compaction."""
+    import concurrent.futures
+    import threading
+
+    if len(prompts) != 2 or len(references) != 2 or len(references[1]) <= short + 2:
+        raise ValueError("need two prompts and enough reference tokens to resume drafting")
+    barrier = threading.Barrier(2, timeout=60)
+    counts = [short, len(references[1])]
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        jobs = [pool.submit(request, port, p, n, False, barrier) for p, n in zip(prompts, counts)]
+        results = [j.result() for j in jobs]
+    offers = [int(r["done"].split()[-2]) for r in results]
+    exact = [r["ids"] == ref[:n] for r, ref, n in zip(results, references, counts)]
+    print(json.dumps(dict(transition=offers, exact=exact, slots=results)), flush=True)
+    if offers[0] or not offers[1] or not all(exact):
+        raise RuntimeError("DFly transition or output mismatch")
