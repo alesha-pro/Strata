@@ -679,6 +679,16 @@ int run_impl(int argc, char** argv) {
     }
 
     const bool direct = has_flag(argc, argv, "--hy41-direct");
+    if (has_flag(argc, argv, "--engram-mode")) {
+        const char* mode = flag_value(argc, argv, "--engram-mode");
+        if (!mode || (std::strcmp(mode, "ram") && std::strcmp(mode, "async-ram") &&
+                      std::strcmp(mode, "auto") && std::strcmp(mode, "nvme") &&
+                      std::strcmp(mode, "direct") && std::strcmp(mode, "off"))) {
+            std::fprintf(stderr, "hy4_flash: --engram-mode ram|async-ram|auto|nvme|direct|off\n");
+            return 2;
+        }
+        if (setenv("STRATA_HY4_FLASH_ENGRAM_PROVIDER", mode, 1) != 0) return 2;
+    }
     fo.hy41_direct = direct;
     fo.host_reference = has_flag(argc, argv, "--hy41-cpu-experts");
     if (fo.host_reference) {

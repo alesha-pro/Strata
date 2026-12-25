@@ -112,6 +112,8 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #include "strata/hy4flash_gguf/cpu/own_rows.hpp"
 #endif
 
+#include "engram_async.cuh"
+
 namespace strata::hy4_flash {
 
 bool hy41_split_enabled() {
@@ -3410,6 +3412,7 @@ struct DenseResidency::Work {
     /// is reported once and the original read path runs instead.
     std::unique_ptr<EngramRowProvider> engram_provider;
     bool engram_provider_ready = false;
+    EngramAsync engram_async;
     std::vector<uint8_t> engram_raw;   ///< the reader's destination, one step's rows, reused
     /// Keep row-reader threads alive across decode steps.
     std::unique_ptr<Pool> engram_pool, host_workers;
@@ -5203,7 +5206,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                         const char* v = std::getenv("STRATA_HY4_FLASH_ENGRAM_PREFETCH");
                         return v != nullptr && std::atoi(v) == 0;
                     }();
-                    po.prefetch = pm == EngramProviderMode::Ram && !prefetch_off;
+                    po.prefetch = (pm == EngramProviderMode::Ram || pm == EngramProviderMode::AsyncRam) && !prefetch_off;
                     std::unique_ptr<EngramRowProvider> p(new EngramRowProvider);
                     if (!p->open({tf}, head_dim, po, e)) {
                         e = "EngramRowProvider: " + e;
@@ -5214,6 +5217,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                      po.scales_host != nullptr ? 1 : 0, po.prefetch ? 1 : 0);
                         wk.engram_provider = std::move(p);
                     }
+                }
+                if (!e.empty() && (pm == EngramProviderMode::AsyncRam || pm == EngramProviderMode::Nvme)) {
+                    wk.engram_provider_ready = false;
+                    err = e;
+                    return false;
                 }
                 if (!e.empty()) std::fprintf(stderr, "hy4_flash: %s (falling back to GGUF rows)\n", e.c_str());
             }
@@ -5296,7 +5304,19 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // Read the four blocks' rows concurrently before they are consumed.
     std::vector<std::vector<float>> engram_rows((std::size_t) n_blocks);
     std::vector<std::vector<float>> engram_valid((std::size_t) n_blocks);
-    {
+    // A superchunk has the entire prompt in co.history. Pipeline a table at a
+    // time, then index it by tile. Graph launches use a stable verify bank.
+    const bool pipeline = engram_provider && !opt.picture && !wk.team &&
+        (engram_provider->mode() == EngramProviderMode::AsyncRam ||
+         engram_provider->mode() == EngramProviderMode::Nvme) &&
+        !g.token_map.empty() && g.engram_ngram_size == 3 && g.engram_tables.size() == 4 &&
+        g.engram_total_rows == 660006416 && (!g_layer_major || g_layer_major->super.tokens > 0);
+    const size_t tile_at = g_layer_major ? g_layer_major->state_offset / (size_t(n_embd) * hc) : 0;
+    if (pipeline) {
+        if (!tile_at && !wk.engram_async.issue(*engram_provider, g, g_layer_major ? g_layer_major->layer : -1,
+                base_pos, g_layer_major ? opt.history->data()+base_pos : tokens.data(),
+                g_layer_major ? g_layer_major->super.tokens : nt, opt.history, err)) return false;
+    } else {
         struct Job { int il; int t; int c; int64_t id; };
         std::vector<Job> jobs;
         bool ids_ok = true;
@@ -5461,7 +5481,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
 
     // Upload all four Engram inputs before any GPU expert wait can execute. Each table owns a
     // stable buffer: no default-stream pageable memcpy occurs between asynchronous MoE graphs.
-    if(async_option || verify_prepare || persistent_prepare) {
+    if(!pipeline && (async_option || verify_prepare || persistent_prepare)) {
         if(!wk.slices.drain_async()){err="async Engram upload drain";return false;}
         // Captured and verify graphs read stable device buffers filled here, so every provider ticket must be
         // complete before the upload below - a deferred host copy cannot run inside a replayed graph.
@@ -5968,6 +5988,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
     } token_capture_guard{stream};
     std::chrono::steady_clock::time_point capture_start;
+    if (pipeline && (token_capturing || token_replay) && !wk.engram_async.join(stream, err)) return false;
     if (token_capturing) {
         capture_start = std::chrono::steady_clock::now();
         if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
@@ -6057,7 +6078,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             const std::vector<float>& valid = engram_valid[(std::size_t) il];
             const auto t_eg = std::chrono::steady_clock::now();
             S d_rows,d_valid;
-            if(async_option || verify_prepare || persistent_prepare){d_rows.p=wk.async_engram_rows[il].p;d_valid.p=wk.async_engram_valid[il].p;}
+            if (pipeline) {
+                if (!wk.engram_async.join(stream, err) ||
+                    !wk.engram_async.view(spec.engram_table, tile_at, nt, d_rows.p, d_valid.p, err)) return false;
+            } else if(async_option || verify_prepare || persistent_prepare){d_rows.p=wk.async_engram_rows[il].p;d_valid.p=wk.async_engram_valid[il].p;}
             else {
                 d_rows=sc_pool.get(Scratch::kEngramRows, rows.size()*4);
                 d_valid=sc_pool.get(Scratch::kEngramValid, valid.size()*4);
