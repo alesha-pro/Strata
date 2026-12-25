@@ -40,7 +40,8 @@ add_library(strata_hy4_flash STATIC src/hy4flash_gguf/cpu_experts.cpp src/hy4fla
                                   src/hy4flash_gguf/forward.cu src/hy4flash_gguf/kv_cache.cu
                                   src/hy4flash_gguf/prefill_moe.cu src/hy4flash_gguf/indexer.cu
                                   src/hy4flash_gguf/sampler.cpp src/hy4flash_gguf/conversation_cache.cpp src/hy4flash_gguf/serve.cpp src/hy4flash_gguf/mtp.cu
-                                  src/hy4flash_gguf/dfly.cu src/hy4flash_gguf/dfly_loop.cpp src/hy4flash_gguf/dfly_policy.cpp)
+                                  src/hy4flash_gguf/dfly.cu src/hy4flash_gguf/dfly_loop.cpp src/hy4flash_gguf/dfly_policy.cpp
+                                  src/moe/expert_predictor.cu)
 option(STRATA_HY41_SM86_MOE "Use experimental native GGUF Hy4.1 routed experts on Ampere" OFF)
 if(STRATA_HY41_SM86_MOE)
   target_sources(strata_hy4_flash_own PRIVATE src/hy4flash_gguf/own/hy41_moe.cu)
@@ -49,7 +50,7 @@ if(STRATA_HY41_SM86_MOE)
   target_compile_definitions(strata_hy4_flash PRIVATE STRATA_HY41_SM86_MOE=1)
 endif()
 target_include_directories(strata_hy4_flash PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
-                           PRIVATE ${_strata_gpu_include_directories})
+                           PRIVATE ${_strata_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/moe)
 target_link_libraries(strata_hy4_flash PUBLIC strata_engine PRIVATE strata_hy4_flash_cpu strata_hy4_flash_own strata_warnings
                       ${_strata_gpu_runtime_target})
 target_link_libraries(strata PRIVATE strata_hy4_flash)
@@ -266,6 +267,11 @@ if(STRATA_BUILD_TESTS)
     target_link_libraries(hy4_flash_rms_norm_test PRIVATE strata_hy4_flash_own CUDA::cudart)
     add_test(NAME hy4_flash_rms_norm_test COMMAND hy4_flash_rms_norm_test)
     set_tests_properties(hy4_flash_rms_norm_test PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(hy4_flash_expert_predictor_test tests/hy4flash_gguf/expert_predictor_test.cu src/moe/expert_predictor.cu)
+    target_include_directories(hy4_flash_expert_predictor_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/moe)
+    target_link_libraries(hy4_flash_expert_predictor_test PRIVATE CUDA::cudart)
+    add_test(NAME hy4_flash_expert_predictor_test COMMAND hy4_flash_expert_predictor_test)
+    set_tests_properties(hy4_flash_expert_predictor_test PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(hy4_flash_decode_bench EXCLUDE_FROM_ALL ../tools/hy4_flash/decode_bench.cu)
     target_link_libraries(hy4_flash_decode_bench PRIVATE strata_hy4_flash_own strata_kernels CUDA::cudart)
     add_executable(hy4_flash_engram_provider_bench EXCLUDE_FROM_ALL ../tools/hy4_flash/engram_provider_bench.cu)

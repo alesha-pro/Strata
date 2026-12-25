@@ -139,7 +139,7 @@ int plan_window_cpu(WindowLayer& a,int tokens,const int* distinct,int nd,const i
     auto& c=*window_exec.cpu;
     auto& m=*a.host;
     const auto& q=pools[a.pool];
-    const int free=std::max(0,q.n-q.overflow-q.next_free);
+    const int free=std::max(0,q.n-q.overflow-q.prefetch_slots-q.next_free);
     int missing=0,misses_per_row[kWindowTokens]={},room[kWindowTokens]={};
     for(int j=0;j<nd;++j)if(m.index[0][distinct[j]]<0)++missing;
     for(int i=0;i<tokens*kWindowTopK;++i)if(m.index[0][i]<0)++misses_per_row[i/kWindowTopK];
@@ -224,7 +224,7 @@ void window_loop() {
             if(a.block==abort_layer){window_fail("injected supply abort");return;}
             const int count=window_exec.tokens*kWindowTopK;
             const int phases=(count+kWindowStage-1)/kWindowStage;
-            auto& q=pools[a.pool];const int permanent=q.n-q.overflow;
+            auto& q=pools[a.pool];const int permanent=q.n-q.overflow-q.prefetch_slots;
             int ids[kWindowEntries],owner[kWindowEntries],distinct[kWindowEntries],nd=0;
             for(int ph=0;ph<=kWindowBatches;++ph)std::fill_n(m.index[ph],kWindowEntries,-1);
             if(++group_mark==0){std::fill(claimed.begin(),claimed.end(),0);group_mark=1;}
@@ -239,8 +239,13 @@ void window_loop() {
                 if(slot>=0) {
                     if(slot>=permanent||key_of[q.g0+slot]!=key){window_fail("hit owner mismatch");return;}
                     claimed[q.g0+slot]=group_mark;used[q.g0+slot]=1;m.index[0][i]=slot;++hits;
+                } else if(expert_net) {
+                    const int pf_slot=claim_prefetched_slot(a.block,id);
+                    if(pf_slot>=0){m.index[0][i]=pf_slot;++hits;}
+                    else ++misses;
                 } else ++misses;
             }
+            if(expert_net)expert_net->observe_real_routing(a.block,ids,count);
             auto* cpu=window_exec.cpu.get();
             const int tokens=window_exec.tokens;
             const int cpu_count=cpu?plan_window_cpu(a,tokens,distinct,nd,owner):0;
@@ -335,6 +340,7 @@ void window_loop() {
                 if(std::chrono::steady_clock::now()>until){window_fail("layer completion timeout");return;}
                 std::this_thread::yield();
             }
+            release_prefetched_block(a.block);
             if(cpu_count) {
                 // Acquire the CPU worker's last publication before reusing its descriptors.
                 if(flag_load(&m.cpu_ready)!=epoch){window_fail("CPU window epoch mismatch");return;}
@@ -408,6 +414,7 @@ bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float cla
             const char* roles[]={"ffn_gate_exps.weight","ffn_up_exps.weight","ffn_down_exps.weight"};
             for(int r=0;r<3;++r){const auto* ti=file.info(blk(il)+roles[r]);if(!ti)return false;
                 a->base[r]=file.data_start()+ti->offset;a->stride[r]=tensor_payload_bytes(*ti)/n_expert;}
+            register_prefetch_block_meta((int)il, a->base, a->stride);
             if(auto* c=cpu.get()) {
                 const auto* gate=file.info(blk(il)+roles[0]);
                 const auto* up=file.info(blk(il)+roles[1]);

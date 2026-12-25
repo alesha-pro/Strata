@@ -6,6 +6,7 @@
 #include <set>
 #include "strata/hy4flash_gguf/expert_heat.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
+#include "expert_predictor.h"
 
 // NVTX range markers for profiling: only where the toolkit ships the header (CUDA 13 without the nvtx package does not).
 #if defined(__has_include)
@@ -738,6 +739,7 @@ struct ExpertSlices {
         int hand = 0;        ///< CLOCK hand, pool-local
         int hot_hand = 0;    ///< bounded frequency candidate cursor, pool-local
         int overflow = 0;    ///< rotating slots at the pool's end, for misses the pool cannot keep
+        int prefetch_slots = 0; ///< opt-in ExpertNet disjoint async prefetch staging slots at pool end
         unsigned overflow_at = 0;
     };
     TierPool pools[kMaxPools];
@@ -892,6 +894,169 @@ struct ExpertSlices {
     bool hot_cache = false, hot_cpu_cold_first = false;
     ExpertHeat heat;
     unsigned long long hot_rejected = 0, hot_admitted = 0;
+    // Opt-in ExpertNet neural lookahead predictor + disjoint prefetch staging ring.
+    struct PrefetchSlotEntry {
+        int block = -1;
+        int expert = -1;
+        int pool = -1;
+        int slot = -1;
+        cudaEvent_t ev = nullptr;
+        int in_use_block = -1;
+        uint64_t stamp = 0;
+    };
+    std::unique_ptr<strata::moe::ExpertPredictor> expert_net;
+    mutable std::mutex pf_mu;
+    std::vector<PrefetchSlotEntry> pf_ring;
+    uint64_t pf_stamp = 0;
+    uint64_t pf_hits = 0;
+    struct BlockMeta {
+        uint64_t base[3] = {0, 0, 0};
+        std::size_t stride[3] = {0, 0, 0};
+        bool ready = false;
+    };
+    std::vector<BlockMeta> pf_block_meta;
+
+    void register_prefetch_block_meta(int block_id, const uint64_t b[3], const std::size_t st[3]) {
+        if (!expert_net || block_id < 0) return;
+        std::lock_guard<std::mutex> lk(pf_mu);
+        if ((std::size_t)block_id >= pf_block_meta.size()) pf_block_meta.resize((std::size_t)block_id + 1);
+        for (int r = 0; r < 3; ++r) {
+            pf_block_meta[(std::size_t)block_id].base[r] = b[r];
+            pf_block_meta[(std::size_t)block_id].stride[r] = st[r];
+        }
+        pf_block_meta[(std::size_t)block_id].ready = true;
+    }
+
+    int claim_prefetched_slot(int block_id, int expert_id) {
+        if (!expert_net) return -1;
+        cudaEvent_t ev = nullptr;
+        int found_slot = -1;
+        {
+            std::lock_guard<std::mutex> lk(pf_mu);
+            for (auto& e : pf_ring) {
+                if (e.block == block_id && e.expert == expert_id && e.slot >= 0) {
+                    e.in_use_block = block_id;
+                    ev = e.ev;
+                    found_slot = e.slot;
+                    break;
+                }
+            }
+        }
+        if (found_slot >= 0 && ev != nullptr) {
+            if (cudaEventQuery(ev) == cudaErrorNotReady) {
+                cudaEventSynchronize(ev);
+            }
+            ++pf_hits;
+        }
+        return found_slot;
+    }
+
+    void release_prefetched_block(int block_id) {
+        if (!expert_net) return;
+        std::lock_guard<std::mutex> lk(pf_mu);
+        for (auto& e : pf_ring) {
+            if (e.in_use_block == block_id) {
+                e.in_use_block = -1;
+                e.block = -1;
+                e.expert = -1;
+            }
+        }
+    }
+
+    bool init_expert_net_if_enabled() {
+        if (expert_net || pools_full) return true;
+        strata::moe::PredictorConfig cfg{};
+        if (!strata::moe::ExpertPredictor::config_from_env(cfg)) return true;
+        auto pred = std::make_unique<strata::moe::ExpertPredictor>();
+        std::string perr;
+        if (!pred->load(cfg.weights_path, cfg, perr)) {
+            std::fprintf(stderr, "HY4_FLASH_EXPERTNET disabled: %s\n", perr.c_str());
+            return true;
+        }
+        // Populate disjoint prefetch staging ring from reserved top slots of each pool.
+        pf_ring.clear();
+        for (int p = 0; p < n_pools; ++p) {
+            const TierPool& q = pools[p];
+            const int pf_base = q.n - q.prefetch_slots;
+            for (int i = 0; i < q.prefetch_slots; ++i) {
+                pf_ring.push_back({-1, -1, p, pf_base + i, nullptr, -1, 0});
+            }
+        }
+        strata::moe::PrefetchTarget tgt{};
+        tgt.is_resident = [this](int blk_id, int exp_id) -> bool {
+            if (blk_id < 0 || exp_id < 0 || exp_id >= n_expert) return true;
+            const std::size_t key = (std::size_t)blk_id * (std::size_t)n_expert + (std::size_t)exp_id;
+            if (key >= slot_of.size()) return true;
+            return __atomic_load_n(&slot_of[key], __ATOMIC_RELAXED) >= 0;
+        };
+        tgt.enqueue_dma = [this](int blk_id, int exp_id, float /*prob*/, void* dma_stream, void* done_event) -> std::size_t {
+            if (!gg || blk_id < 0 || (std::size_t)blk_id >= pool_of.size()) return 0;
+            const int pi = pool_of[(std::size_t)blk_id];
+            if (pi < 0 || pi >= n_pools || pools[pi].prefetch_slots <= 0) return 0;
+            uint64_t b[3] = {};
+            std::size_t st[3] = {};
+            int chosen_idx = -1;
+            int pf_slot = -1;
+            {
+                std::lock_guard<std::mutex> lk(pf_mu);
+                if ((std::size_t)blk_id >= pf_block_meta.size() || !pf_block_meta[(std::size_t)blk_id].ready) return 0;
+                for (int r = 0; r < 3; ++r) {
+                    b[r] = pf_block_meta[(std::size_t)blk_id].base[r];
+                    st[r] = pf_block_meta[(std::size_t)blk_id].stride[r];
+                }
+                // Check if already staged in prefetch ring.
+                for (const auto& e : pf_ring) {
+                    if (e.block == blk_id && e.expert == exp_id) return 0;
+                }
+                // Pick oldest non-in-use slot in pool pi.
+                uint64_t best_stamp = std::numeric_limits<uint64_t>::max();
+                for (std::size_t i = 0; i < pf_ring.size(); ++i) {
+                    const auto& e = pf_ring[i];
+                    if (e.pool != pi || e.in_use_block >= 0) continue;
+                    if (e.block < 0) { chosen_idx = (int)i; break; }
+                    if (e.stamp < best_stamp) { best_stamp = e.stamp; chosen_idx = (int)i; }
+                }
+                if (chosen_idx < 0) return 0;
+                pf_slot = pf_ring[(std::size_t)chosen_idx].slot;
+                pf_ring[(std::size_t)chosen_idx].block = blk_id;
+                pf_ring[(std::size_t)chosen_idx].expert = exp_id;
+                pf_ring[(std::size_t)chosen_idx].ev = static_cast<cudaEvent_t>(done_event);
+                pf_ring[(std::size_t)chosen_idx].stamp = ++pf_stamp;
+            }
+            const TierPool& q = pools[pi];
+            const cudaStream_t stream_dma = static_cast<cudaStream_t>(dma_stream);
+            std::size_t total_b = 0;
+            for (int r = 0; r < 3; ++r) {
+                const void* src = exclusive
+                    ? ram_plane(blk_id * n_expert + exp_id, r)
+                    : gg->at(b[r] + (uint64_t)exp_id * st[r], st[r]);
+                if (!src) {
+                    std::lock_guard<std::mutex> lk(pf_mu);
+                    pf_ring[(std::size_t)chosen_idx].block = -1;
+                    pf_ring[(std::size_t)chosen_idx].expert = -1;
+                    return 0;
+                }
+                char* dst = static_cast<char*>(tier.p) + q.plane[r] + (std::size_t)pf_slot * q.stride_r[r];
+                if (gg->copy_expert_async(dst, src, st[r], stream_dma) != cudaSuccess) {
+                    std::lock_guard<std::mutex> lk(pf_mu);
+                    pf_ring[(std::size_t)chosen_idx].block = -1;
+                    pf_ring[(std::size_t)chosen_idx].expert = -1;
+                    return 0;
+                }
+                total_b += st[r];
+            }
+            return total_b;
+        };
+        if (!pred->start_prefetch_worker(std::move(tgt), perr)) {
+            std::fprintf(stderr, "HY4_FLASH_EXPERTNET worker failed: %s\n", perr.c_str());
+            return true;
+        }
+        std::fprintf(stderr, "HY4_FLASH_EXPERTNET enabled path=%s variant=%u vram_mb=%.2f prefetch_slots=%zu\n",
+                     cfg.weights_path.c_str(), pred->header().variant,
+                     (double)pred->vram_bytes() / (1024.0 * 1024.0), pf_ring.size());
+        expert_net = std::move(pred);
+        return true;
+    }
     std::vector<uint32_t> claimed;         ///< the group that last took a slot, so CLOCK cannot evict one
     uint32_t group_mark = 0;               ///< this group's stamp
     long hits = 0, misses = 0;
@@ -1012,9 +1177,10 @@ struct ExpertSlices {
     // chooses any write destination; router rank order must not make a later hit evictable.
     bool plan_slots(int block_id, int pi, const int32_t* ids, int k,
                     std::vector<int32_t>& indices, std::vector<uint8_t>& is_hit,
-                    std::vector<Miss>& missing, uint32_t on_cpu=0, bool hot_admission=false) {
+                    std::vector<Miss>& missing, uint32_t on_cpu=0, bool hot_admission=false,
+                    bool allow_prefetch=false) {
         if (pi < 0 || pi >= n_pools || k <= 0 || k > kWays) return false;
-        TierPool& q = pools[pi]; const int permanent = q.n - q.overflow;
+        TierPool& q = pools[pi]; const int permanent = q.n - q.overflow - q.prefetch_slots;
         if (++group_mark == 0) { std::fill(claimed.begin(), claimed.end(), 0); group_mark = 1; }
         indices.assign(k, -1); is_hit.assign(k, 0); missing.clear();
         if (hot_cache) {
@@ -1030,12 +1196,22 @@ struct ExpertSlices {
             const std::size_t key = (std::size_t)block_id * n_expert + ids[j];
             if (key >= slot_of.size()) return false;
             const int slot = slot_of[key];
-            if (slot < 0) continue;
+            if (slot < 0) {
+                if (expert_net && allow_prefetch) {
+                    const int pf_slot = claim_prefetched_slot(block_id, ids[j]);
+                    if (pf_slot >= 0) {
+                        indices[j] = pf_slot;
+                        is_hit[j] = 1;
+                    }
+                }
+                continue;
+            }
             if (slot >= permanent || key_of[(std::size_t)(q.g0 + slot)] != (int32_t)key) return false;
             indices[j] = slot; is_hit[j] = 1;
             claimed[(std::size_t)(q.g0 + slot)] = group_mark;
             used[(std::size_t)(q.g0 + slot)] = 1;
         }
+        if (expert_net && allow_prefetch) expert_net->observe_real_routing(block_id, ids, k);
         for (int j = 0; j < k; ++j) {
             if (is_hit[j]) { ++hits; continue; }
             ++misses;
@@ -1076,6 +1252,7 @@ struct ExpertSlices {
             }
             const int slot=indices[j]; bool valid=slot>=0 && slot<q.n;
             if (valid && slot<permanent) valid=key_of[(std::size_t)(q.g0+slot)]==block_id*n_expert+ids[j];
+            else if(valid && q.prefetch_slots > 0 && slot >= q.n - q.prefetch_slots) valid=is_hit[j]!=0;
             else if(valid) { valid=false; for(const Miss& m:missing) if(m.slot==slot && m.expert==ids[j]) valid=true; }
             if(!valid) { std::fprintf(stderr,"CAUSAL_WRONG_SLOT block=%d rank=%d slot=%d\n",block_id,j,slot); return false; }
         }
@@ -1400,7 +1577,7 @@ struct ExpertSlices {
             const volatile int32_t* published_hits=a.host->hit;
             for(int j=0;j<async_k;++j){ids[j]=published_ids[j];snapshot[j]=fast?published_hits[j]:-1;}
             if(fast) {
-                const TierPool& q=pools[a.pool];const int permanent=q.n-q.overflow;
+                const TierPool& q=pools[a.pool];const int permanent=q.n-q.overflow-q.prefetch_slots;
                 bool valid=true;
                 for(int j=0;j<async_k;++j) {
                     const int id=ids[j],slot=snapshot[j];
@@ -1412,7 +1589,7 @@ struct ExpertSlices {
             }
             const uint32_t on_cpu=fast?0:choose_cpu(a,ids);
             { OffloadNvtx mark("hy4-flash.async_cache_plan");
-              if(!plan_slots(a.block,a.pool,ids,async_k,indices,hit,missing,on_cpu,true)){async_fail(3,"slot plan invariant");break;} }
+              if(!plan_slots(a.block,a.pool,ids,async_k,indices,hit,missing,on_cpu,true,true)){async_fail(3,"slot plan invariant");break;} }
             if(fast) {
                 bool valid=missing.empty();
                 for(int j=0;j<async_k;++j)valid=valid && hit[j] && indices[j]==snapshot[j];
@@ -1441,6 +1618,7 @@ struct ExpertSlices {
                 std::this_thread::yield();
             }
             if(async_error())break;
+            release_prefetched_block(a.block);
             // Read both timing stamps after the completion fence makes them visible on the host.
             if(cpu_split!=CpuSplit::Fixed && a.split_stats_host!=nullptr && !fast && split_nmiss>0) {
                 const unsigned long long ta=a.split_stats_host[0],tw=a.split_stats_host[1];
@@ -1562,6 +1740,7 @@ struct ExpertSlices {
             async_layers.resize(pool_of.size());
             size_t shared_layers=0,shared_bytes=0;
             // Allocate ALL descriptors/index storage before any graph can wait for a service response.
+            gg=&file;
             for(std::size_t block_id=0;block_id<pool_of.size();++block_id) {
                 const int pi=pool_of[block_id];if(pi<0)continue;
                 auto a=std::make_unique<AsyncLayer>();a->file=&file;a->block=(int)block_id;a->pool=pi;
@@ -1573,6 +1752,7 @@ struct ExpertSlices {
                     a->destination[r]=static_cast<char*>(tier.p)+pools[pi].plane[r];a->destination_stride[r]=pools[pi].stride_r[r];
                     a->host_plane[r]=a->host_stride;a->host_stride+=a->stride[r];
                 }
+                register_prefetch_block_meta((int)block_id, a->base, a->stride);
                 if(cudaHostAlloc((void**)&a->host,sizeof(ExpertAsyncMailbox),strata::hy4_flash::own::host_alloc_flags(cudaHostAllocMapped))!=cudaSuccess)return false;
                 std::memset(a->host,0,sizeof(ExpertAsyncMailbox));
                 // The GPU branch's two stamps, mapped like the mailbox so the device writes them where the
@@ -1731,6 +1911,11 @@ struct ExpertSlices {
     #include "window_supply.inc"
 
     ~ExpertSlices() {
+        if (expert_net) {
+            expert_net->stop_prefetch_worker();
+            std::fprintf(stderr, "%s pf_hits=%llu\n", expert_net->report().c_str(), (unsigned long long)pf_hits);
+            expert_net.reset();
+        }
         stop_window();
         stop_async();
         if (exclusive && copy) cudaStreamSynchronize(copy); // also drains partial groups on failure
@@ -1875,6 +2060,12 @@ struct ExpertSlices {
             if (pools[p].n < full[(std::size_t) p]) pools_full = false;
         if (pools_full)
             for (int p = 0; p < n_pools; ++p) pools[p].overflow = 0;
+        else if (const char* en_path = std::getenv("STRATA_HY4_EXPERTNET_PATH"); en_path && en_path[0] != '\0') {
+            for (int p = 0; p < n_pools; ++p) {
+                const int avail = pools[p].n - pools[p].overflow;
+                pools[p].prefetch_slots = avail > 32 ? 16 : 0;
+            }
+        }
         // ---- lay the planes out: pool by pool, role by role, each role's plane contiguous in its pool
         std::size_t at = 0;
         int g = 0;
@@ -1915,6 +2106,7 @@ struct ExpertSlices {
             const int n = (int) std::min<unsigned>(hw == 0 ? 8u : hw, (unsigned) kWays);
             pool.reset(new Pool(n));
         }
+        init_expert_net_if_enabled();
     }
 
     /// Initialize the copy stream and its events together.
@@ -2618,6 +2810,7 @@ struct ExpertSlices {
         host_stride = stride[0] + stride[1] + stride[2];
         if (!g.mapped() && host.size() < (std::size_t) kWays * host_stride)
             host.resize((std::size_t) kWays * host_stride);
+        register_prefetch_block_meta(block_index, base, stride);
         ok = true;
         return true;
     }
@@ -2633,7 +2826,7 @@ struct ExpertSlices {
         // Plan all hits and staging destinations using pool-local indices.
         TierPool& q = pools[pool_i];
         const int g0 = q.g0;
-        const int permanent = q.n - q.overflow;
+        const int permanent = q.n - q.overflow - q.prefetch_slots;
         { OffloadNvtx plan_nvtx("hy4-flash.cache_plan");
         std::vector<uint8_t> hit_mask;
         if(!plan_slots(block,pool_i,ids,k,idx_host,hit_mask,miss))return false;
@@ -4587,10 +4780,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         err="hy4-flash window path requires ASYNC_MOE=1, PDL=0, top16/kpool4";
         return false;
     }
-    const bool async_decode=!wk.team && !(window_option && opt.speculative && opt.decode_equivalent) && !g_layer_major && async_option && wk.async_primed && nt==1 && base_pos>0 && !wk.slices.complete && opt.on_routing==nullptr && opt.on_block==nullptr && opt.teacher_state==nullptr && pt==nullptr && !opt.poison_scratch;
+    strata::moe::ExpertTraceDumper* const trace_dumper = strata::moe::ExpertTraceDumper::global_from_env();
+    const bool async_decode=!wk.team && !(window_option && opt.speculative && opt.decode_equivalent) && !g_layer_major && async_option && wk.async_primed && nt==1 && base_pos>0 && !wk.slices.complete && opt.on_routing==nullptr && trace_dumper==nullptr && opt.on_block==nullptr && opt.teacher_state==nullptr && pt==nullptr && !opt.poison_scratch;
     const bool window_decode=!opt.picture && window_option && opt.speculative && opt.decode_equivalent &&
         nt>=1 && nt<=kWindowTokens && !g_layer_major && res && opt.cache && base_pos>0 &&
-        !wk.slices.complete && !opt.on_routing && !opt.on_block &&
+        !wk.slices.complete && !opt.on_routing && trace_dumper==nullptr && !opt.on_block &&
         !opt.teacher_state && !pt && !opt.poison_scratch;
     if(window_decode && !wk.slices.prepare_window(gg,nt,g.expert_dim,g.expert_ff,g.swiglu_clamp)) {
         err="window supply initialization failed (requires 32 staging slots per pool)";return false;
@@ -5075,7 +5269,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         const bool can_capture = !wk.team && !observe_routes && !opt.picture && (!opt.speculative || spec_capture) && !g_layer_major && !token_path && opt.dfly == nullptr && res != nullptr && opt.cache != nullptr && (nt == 1 || spec_capture) && base_pos > 0 &&
                                  opt.on_block == nullptr && opt.teacher_state == nullptr &&
                                  opt.on_attn == nullptr &&
-                                 opt.on_routing == nullptr && pt == nullptr && !opt.poison_scratch &&
+                                 opt.on_routing == nullptr && trace_dumper == nullptr && pt == nullptr && !opt.poison_scratch &&
                                  graphs_enabled() && wk.warm && (!async_option || wk.async_primed || spec_capture);
         // Capture attention alone when isolating FFN capture failures.
         static const bool capture_attn_only = [] {
@@ -5482,6 +5676,24 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // The pair this half's projections read `reduced` through - the router, the shared expert and the
         // experts' down-projection all take it.
         const MatIn f_cur_in = mat_staged(mc, reduced.as<float>(), f_cur_q8.p, n_embd, nt, stream);
+        if (slices.expert_net && !slices.complete && (async_decode || window_decode)) {
+            const uint32_t var = slices.expert_net->header().variant;
+            if (il == 0 && (var == static_cast<uint32_t>(strata::moe::PredictorVariant::SpecDecUnion) ||
+                            var == static_cast<uint32_t>(strata::moe::PredictorVariant::Hybrid))) {
+                const int32_t* d_draft = (!capturing && !tokens.empty())
+                    ? slices.expert_net->upload_draft_tokens(tokens.data(), nt, stream)
+                    : nullptr;
+                slices.expert_net->predict_specdec_window(reduced.as<float>(), d_draft, nt, stream);
+            }
+            if (var == static_cast<uint32_t>(strata::moe::PredictorVariant::CrossLayerMLP) ||
+                var == static_cast<uint32_t>(strata::moe::PredictorVariant::Hybrid)) {
+                const int32_t* prev_ids_dev = nullptr;
+                if (async_decode && il > 1 && async_groups[(std::size_t)(il - 1)].mailbox != nullptr) {
+                    prev_ids_dev = const_cast<const int32_t*>(async_groups[(std::size_t)(il - 1)].mailbox->ids);
+                }
+                slices.expert_net->predict_cross_layer(il, reduced.as<float>(), nt, prev_ids_dev, stream);
+            }
+        }
         if (pt != nullptr) tick(pt->weights, t_fw);
 
         const auto t_ff = std::chrono::steady_clock::now();
@@ -5500,6 +5712,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             // clamped.
             dense_ffn(reduced.as<float>(), fg.p, fg.type, fu.p, fu.type, fd.p, fd.type, pfn.as<float>(), n_embd, n_ff,
                       nt, rms_eps, ffn_out.as<float>(), f_sc.p, stream, f_cur_in);
+            if (trace_dumper != nullptr) {
+                const uint32_t phase = (base_pos == 0) ? 0u : (nt == 1 ? 1u : 2u);
+                trace_dumper->record_block(il, base_pos, tokens.data(), nt, phase,
+                                           reduced.as<float>(), n_embd, nullptr, 0, stream);
+            }
         } else {
             int t_ge = 0, t_ue = 0, t_de = 0;
             std::vector<int64_t> ge_shape;
@@ -5809,7 +6026,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                        g.routed_scale, g.swiglu_clamp, rms_eps, ffn_out.as<float>(), m_sc.p, stream,
                        // Collect routing traces only when requested to avoid host-visible work on the normal
                        // path.
-                       opt.on_routing != nullptr ? &tr : nullptr,
+                       (opt.on_routing != nullptr || trace_dumper != nullptr) ? &tr : nullptr,
                        // AND THE MatIn, NOT THE RAW Q8 (ours): the projections dispatch on it.
                        f_cur_in);
             if (mw.collect) {
@@ -5865,6 +6082,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             if (opt.on_routing != nullptr) {
                 cudaStreamSynchronize(stream);
                 opt.on_routing(il, tr.ids, opt.user);
+            }
+            if (trace_dumper != nullptr) {
+                const uint32_t phase = (base_pos == 0) ? 0u : (nt == 1 ? 1u : 2u);
+                trace_dumper->record_block(il, base_pos, tokens.data(), nt, phase,
+                                           reduced.as<float>(), n_embd, tr.ids, g.top_k, stream);
             }
         }
         if (pt != nullptr) {
