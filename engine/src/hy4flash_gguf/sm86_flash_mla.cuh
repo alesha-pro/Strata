@@ -2,6 +2,9 @@
 // Hy4.1 single-plane MLA. Included by attention.cu on CUDA only.
 #pragma once
 #include "strata/kernels/mla_latent_attn.hpp"
+#if __has_include("strata/kernels/tree_rows.cuh")
+#include "strata/kernels/tree_rows.cuh"
+#endif
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cstdlib>
@@ -79,17 +82,37 @@ struct alignas(16) Tile {
 
 template<bool Q8>
 __device__ __forceinline__ void stage(Tile& b, const Args& a, int t, int start, int end,
-                                      int live, int qp, int buf) {
+                                      int live, int qp, int buf, const uint8_t* tree_mask) {
     const int tid = threadIdx.x;
     if (tid < 32) {
         int j = start + tid;
         int slot = j < end ? (a.sel ? a.sel[t * a.sel_tok + j] : j) : -1;
-        if (slot >= live) slot = -1;
+        // Filter logical slots before resolving the branch and wrapping.
+        if (slot >= live || (tree_mask && slot > qp)) slot = -1;
         if (slot >= 0 && a.kv_pos && !a.kv_pos_linear) {
             int p = a.kv_pos[slot];
             if (p > qp || (a.window && qp - p >= a.window)) slot = -1;
         }
+#if __has_include("strata/kernels/tree_rows.cuh")
+        slot = strata::kernels::tree_slot(tree_mask, a.q_pos, t, slot);
+#else
+        // Standalone build against the linear cache API.
+        if (tree_mask && slot >= a.q_pos[0]) {
+            unsigned ancestors = tree_mask[t];
+            int row = -1;
+            while (ancestors) {
+                int i = __ffs(ancestors)-1;
+                if (i <= t && a.q_pos[i] == slot) { row = a.q_pos[0]+i; break; }
+                ancestors &= ancestors-1;
+            }
+            slot = row;
+        }
+#endif
         if (slot >= 0 && a.ring_mask) slot &= a.ring_mask;
+        if (slot >= 0 && a.page_table) {
+            int pg = a.page_table[t*a.pt_tok + slot/a.page_size];
+            slot = pg < 0 ? -1 : pg*a.page_size + slot%a.page_size;
+        }
         b.slot[buf][tid] = slot;
     }
     __syncthreads();
@@ -132,7 +155,7 @@ __device__ __forceinline__ void expand(half* dst, const half* src) {
 }
 
 template<bool Q8>
-__global__ __launch_bounds__(256,1) void partial(Args a) {
+__global__ __launch_bounds__(256,1) void partial(Args a, const uint8_t* tree_mask) {
 #if __CUDA_ARCH__ >= 800
     extern __shared__ __align__(16) unsigned char space[];
     Tile& b = *reinterpret_cast<Tile*>(space);
@@ -140,11 +163,11 @@ __global__ __launch_bounds__(256,1) void partial(Args a) {
     const int w = threadIdx.x / 32, l = threadIdx.x % 32, g = l/4, u = 2*(l%4);
     const int qp = a.q_pos[t];
     int live = a.n_kv_dev ? a.n_kv_dev[t*a.n_kv_dev_stride] : a.n_kv;
-    if (a.n_kv_cap_by_qpos || a.kv_pos_linear) live = min(live,qp+1);
+    if (!tree_mask && (a.n_kv_cap_by_qpos || a.kv_pos_linear)) live = min(live,qp+1);
     const int lo = a.window && a.kv_pos_linear ? max(0,qp+1-a.window) : 0;
-    const int end = a.sel ? a.n_sel : live;
+    const int end = a.sel ? a.n_sel : (tree_mask ? qp+1 : live);
     const int begin = lo + split*32, step = 32*a.n_split;
-    if (begin < end) stage<Q8>(b,a,t,begin,end,live,qp,0);
+    if (begin < end) stage<Q8>(b,a,t,begin,end,live,qp,0,tree_mask);
 
     // Each pair of four warps contributes half of K for a 32x32 score tile.
     Frag q[18];
@@ -166,7 +189,7 @@ __global__ __launch_bounds__(256,1) void partial(Args a) {
     for (int j = begin; j < end; j += step, buf ^= 1) {
         asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
-        if (j + step < end) stage<Q8>(b,a,t,j+step,end,live,qp,buf^1);
+        if (j + step < end) stage<Q8>(b,a,t,j+step,end,live,qp,buf^1,tree_mask);
         half* kv = b.data + (Q8 ? 2*32*336 : buf*32*576);
         if (Q8) {
             expand(kv,b.data+buf*32*336);
@@ -251,15 +274,21 @@ __global__ __launch_bounds__(256,1) void partial(Args a) {
 #endif
 }
 
-inline bool launch(const Args& a, cudaStream_t stream) {
+inline bool launch(const Args& a, cudaStream_t stream, const uint8_t* tree_mask = nullptr) {
+#if __has_include("strata/kernels/tree_rows.cuh")
+    if (!tree_mask) tree_mask = a.tree_mask;
+#endif
     static const char* opt = std::getenv("STRATA_HY41_FLASH_MLA");
-    if (!opt || !std::atoi(opt) || a.n_tok <= 8 || !supported() ||
+    static const char* verify = std::getenv("STRATA_HY41_FLASH_VERIFY");
+    const char* mode = a.n_tok <= 8 ? verify : opt;
+    if (!mode || !std::atoi(mode) || !supported() || (tree_mask && a.n_tok>8) ||
+        (a.page_table && a.page_size<=0) ||
         a.precision != strata::kernels::MlaPrecision::kTcFast || a.sel_mask ||
-        (a.sel && a.window) || a.page_table || (a.ring_mask && !a.kv_pos_linear)) return false;
+        (a.sel && a.window) || (a.ring_mask && !a.kv_pos_linear)) return false;
     auto fn = a.type == Cache::kQ8_0 ? partial<true> : partial<false>;
     if (cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,sizeof(Tile)) != cudaSuccess)
         throw std::runtime_error("Hy4 Flash MLA shared memory configuration failed");
-    fn<<<dim3(a.n_tok,a.n_head/32,a.n_split),256,sizeof(Tile),stream>>>(a);
+    fn<<<dim3(a.n_tok,a.n_head/32,a.n_split),256,sizeof(Tile),stream>>>(a,tree_mask);
     return true;
 }
 } // namespace strata::hy4_flash::flash86
@@ -327,8 +356,12 @@ inline void bmm(const unsigned char* w, const float* x, float* y, int n, int H, 
 }
 
 inline bool product(const void* w, int type, const float* x, float* y, int k, int n, int H, int T, cudaStream_t s) {
-    static const char* opt = std::getenv("STRATA_HY41_FLASH_BMM");
-    if (!opt || !std::atoi(opt) || T<2 || n%16 || !supported()) return false;
+    static const int mode = [] {
+        const char* v=std::getenv("STRATA_HY41_FLASH_BMM");
+        return v ? std::atoi(v) : 0;
+    }();
+    // Mode 2 keeps the one-column reduction for exact verify.
+    if (!mode || (mode==2 && T<=8) || T<2 || n%16 || !supported()) return false;
     auto p=static_cast<const unsigned char*>(w);
     if (k==512 && type==14) bmm<512,14>(p,x,y,n,H,T,s);
     else if (k==512 && type==8) bmm<512,8>(p,x,y,n,H,T,s);

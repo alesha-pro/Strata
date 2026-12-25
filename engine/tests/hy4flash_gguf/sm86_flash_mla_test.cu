@@ -34,7 +34,7 @@ template<class F> float us(F fn) {
 static std::mt19937 gen(91);
 static float rnd() { return (int(gen()%255)-127)/128.f; }
 
-static void run(int n,int T,bool sparse,bool q8,bool bench) {
+static void run(int n,int T,bool sparse,bool q8,bool bench,bool tree=false,bool paged=false) {
     int H=sparse?32:64, S=T>32?1:4, L=sparse?n:4096, B=q8?544:1024;
     const int K=std::min(n,2048);
     Buffer<float> qa(H*T*512),qr(H*T*64),part(H*T*S*512),md(H*T*S*2);
@@ -63,6 +63,24 @@ static void run(int n,int T,bool sparse,bool q8,bool bench) {
         for(int k=0;k<K;++k)sel[t*K+k]=k%29==2?-1:int((long long)k*n/K);
     }
     qa.put(); qr.put(); pe.put(); lat.put(); qp.put(); lens.put(); sel.put();
+    Buffer<unsigned char> masks(8);
+    Buffer<int> pages(4096/16);
+    if(tree) {
+        for(int t=0;t<T;++t) {
+            int i=t;
+            masks[t]=0;
+            qp[t]=n-T;
+            while(i) {
+                masks[t]|=1<<i;
+                i=(i-1)/2;
+                ++qp[t];
+            }
+            masks[t]|=1;
+        }
+        qp.put(); masks.put();
+    }
+    for(int i=0;i<256;++i)pages[i]=255-i;
+    pages.put();
     Args a;
     a.n_head=H; a.n_tok=T; a.scale=0.0625f;
     a.q_abs=qa.p; a.qa_head=T*512; a.qa_tok=512;
@@ -73,8 +91,9 @@ static void run(int n,int T,bool sparse,bool q8,bool bench) {
     a.pe=pe.p; a.pe_stride=64;
     if(sparse){a.sel=sel.p;a.sel_tok=a.n_sel=K;}
     else {a.kv_pos_linear=true;a.window=512;a.ring_mask=4095;}
+    if(paged) {a.page_table=pages.p;a.page_size=16;a.pt_tok=0;}
     a.part=part.p; a.pmd=md.p; a.n_split=S; a.precision=sk::MlaPrecision::kTcFast;
-    auto f=[&](){if(!launch(a,nullptr))throw std::runtime_error("unexpected fallback");};
+    auto f=[&](){if(!launch(a,nullptr,tree?masks.p:nullptr))throw std::runtime_error("unexpected fallback");};
     if(bench) {
         auto base=[&](){ck(sk::mla_latent_attn_partials(a,nullptr));};
         float b=us(base), c=us(f);
@@ -83,7 +102,7 @@ static void run(int n,int T,bool sparse,bool q8,bool bench) {
     }
     f(); part.get(); md.get();
     double worst=0, kl=0;
-    for(int t:{0,T-1})for(int h=0;h<H;h+=7) {
+    for(int t=0;t<T;t+=tree||T==1?1:T-1)for(int h=0;h<H;h+=7) {
         int id=(h*T+t)*S;
         double m=0, den=0, ref[512]={}, got[512]={};
         for(int s=0;s<S;++s)m=std::max(m,double(md[2*(id+s)]));
@@ -93,8 +112,14 @@ static void run(int n,int T,bool sparse,bool q8,bool bench) {
             for(int i=0;i<512;++i)got[i]+=w*part[(id+s)*512+i];
         }
         double sum=0;
-        for(int j=sparse?0:std::max(0,qp[t]-511);j<(sparse?K:lens[t]);++j) {
+        for(int j=sparse?0:std::max(0,qp[t]-511);j<(sparse?K:qp[t]+1);++j) {
             int r=sparse?sel[t*K+j]:j&4095;
+            if(tree && j>=qp[0]) {
+                int i=t;
+                while(qp[i]>j)i=(i-1)/2;
+                r=(qp[0]+i)&4095;
+            }
+            if(paged) r=(255-r/16)*16+r%16;
             if(r<0||(sparse&&r>=lens[t]))continue;
             double x=0;
             auto p=&lat[size_t(r)*B];
@@ -161,14 +186,20 @@ static void projection(int K,int type,int T) {
 }
 int main(int argc,char**) {
     setenv("STRATA_HY41_FLASH_MLA","1",1);
+    setenv("STRATA_HY41_FLASH_VERIFY","1",1);
     setenv("STRATA_HY41_FLASH_BMM","1",1);
     if(argc>1) {
-        for(int T:{512,128,16})for(bool sparse:{false,true})run(32768,T,sparse,true,true);
+        for(int T:{512,128,16,8,1})for(bool sparse:{false,true})run(32768,T,sparse,true,true);
         return 0;
     }
     for(int n:{16,129,4096,4136,32768,65536,262144})
         for(bool sparse:{false,true})run(n,16,sparse,true,false);
     for(bool sparse:{false,true})run(4136,16,sparse,false,false);
+    for(int t=1;t<=8;++t) {
+        run(4136,t,false,true,false);
+        run(32768,t,true,true,false);
+    }
+    run(4102,8,false,true,false,true,true);
     for(int T:{2,8,16,129,512,4096}) {
         projection(192,8,T); projection(512,14,T); projection(512,8,T);
     }

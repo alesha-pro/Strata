@@ -17,6 +17,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "sm86_select.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -463,22 +464,11 @@ __global__ __launch_bounds__(kBlock) void select_k(const float* __restrict__ sco
 /// Fast sm_86 Tensor-Core indexer scorer for 16 heads x 128 dims (FP16, BF16, or Q8_0 pooled keys).
 /// Each warp holds the entire 16x128 query in 32 registers (zero barriers, zero shared memory) and scores
 /// 8 pools simultaneously via 8 mma.sync.m16n8k16 instructions.
-template <int kFmt>
-__global__ __launch_bounds__(256) void score_tc_16x128_k(const float* __restrict__ iq,
-                                                         const float* __restrict__ wgt,
-                                                         const void* __restrict__ pooled,
-                                                         float* __restrict__ score, int pool_stride,
-                                                         int n_tok, int kpool,
-                                                         const int32_t* __restrict__ cnt,
-                                                         int n_live_override) {
-    const int t = (int) blockIdx.y;
-    if (t >= n_tok) return;
-    const int n_live = cnt != nullptr ? (idx_npool(cnt) + idx_nnew(cnt, n_tok, kpool)) : n_live_override;
-    if (n_live <= 0) return;
-
+template<int kFmt, int kWarpsPerBlock>
+__device__ __forceinline__ void score_tc_row(const float* iq, const float* wgt, const void* pooled,
+                                              float* sc_out, int t, int n_live) {
     const int lane = (int) (threadIdx.x & 31);
     const int warp = (int) (threadIdx.x >> 5);
-    constexpr int kWarpsPerBlock = 8;
     const int grp = lane >> 2;   // 0..7
     const int tid = lane & 3;    // 0..3
 
@@ -512,7 +502,6 @@ __global__ __launch_bounds__(256) void score_tc_16x128_k(const float* __restrict
 
     const int stride_pools = (int) gridDim.x * kWarpsPerBlock * 8;
     const int start_pool = ((int) blockIdx.x * kWarpsPerBlock + warp) * 8;
-    float* sc_out = score + (std::size_t) t * pool_stride;
 
     for (int j0 = start_pool; j0 < n_live; j0 += stride_pools) {
         const int j = j0 + grp;
@@ -615,9 +604,25 @@ __global__ __launch_bounds__(256) void score_tc_16x128_k(const float* __restrict
             for (int m = 16; m; m >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, m);
             if (lane == 0) total = __fmaf_rn(fmaxf(dot, 0.f), wgt[(std::size_t) t * 16 + h], total);
         }
-        if (lane == 0) score[(std::size_t) t * pool_stride + j] = total;
+        if (lane == 0) sc_out[j] = total;
     }
 #endif
+}
+
+template <int kFmt>
+__global__ __launch_bounds__(256) void score_tc_16x128_k(const float* __restrict__ iq,
+                                                         const float* __restrict__ wgt,
+                                                         const void* __restrict__ pooled,
+                                                         float* __restrict__ score, int pool_stride,
+                                                         int n_tok, int kpool,
+                                                         const int32_t* __restrict__ cnt,
+                                                         int n_live_override) {
+    const int t = (int) blockIdx.y;
+    if (t >= n_tok) return;
+    const int n_live = cnt != nullptr ? (idx_npool(cnt) + idx_nnew(cnt, n_tok, kpool)) : n_live_override;
+    if (n_live <= 0) return;
+
+    score_tc_row<kFmt,8>(iq, wgt, pooled, score + (std::size_t)t * pool_stride, t, n_live);
 }
 
 /// Fast warp-per-pool FP32 scorer keeping all 16x128 queries in 8 KB shared memory (zero loop barriers).
@@ -665,15 +670,9 @@ __global__ __launch_bounds__(256) void score_fast_f32_16x128_k(const float* __re
 /// 3-pass radix histogram top-k select (11 + 11 + 10 bits) with exact index-order tie-breaking
 /// matching `select_k`, replacing 32 binary-search passes with at most 3 scans.
 constexpr int kSelectBlock = 512;
-__global__ __launch_bounds__(kSelectBlock) void select_radix_k(const float* __restrict__ score,
-                                                               int32_t* __restrict__ sel, int pool_stride,
-                                                               int n_sel, int kpool, int n_keep,
-                                                               const int32_t* __restrict__ q_pos,
-                                                               bool select_tail) {
-    const int t = (int) blockIdx.x;
-    const float* sc = score + (std::size_t) t * pool_stride;
-    int32_t* out = sel + (std::size_t) t * n_sel;
-    const int pos = (int) q_pos[t];
+template<bool Sample>
+__device__ __forceinline__ void select_row(const float* sc, int* out, int n_keep, int kpool,
+                                          int pos, bool select_tail) {
     const int nv = select_tail ? pos / kpool : (pos + 1) / kpool;
     const int keep = nv < n_keep ? nv : n_keep;
 
@@ -687,6 +686,16 @@ __global__ __launch_bounds__(kSelectBlock) void select_radix_k(const float* __re
                 out[n_keep * kpool + k] = k < n_tail ? (int32_t) (tail_start + k) : -1;
         }
         return;
+    }
+
+    if constexpr (Sample) {
+        __shared__ flash86::Selection state;
+        if (flash86::sampled(state, sc, nv, keep, kpool, out)) {
+            if (select_tail)
+                for (int k = threadIdx.x; k < kpool; k += kSelectBlock)
+                    out[keep*kpool+k] = k <= pos%kpool ? nv*kpool+k : -1;
+            return;
+        }
     }
 
     auto key = [](float f) -> uint32_t {
@@ -879,6 +888,56 @@ __global__ __launch_bounds__(kSelectBlock) void select_radix_k(const float* __re
     }
 }
 
+template<bool Sample>
+__global__ __launch_bounds__(kSelectBlock) void select_radix_k(const float* __restrict__ score,
+                                                               int32_t* __restrict__ sel, int pool_stride,
+                                                               int n_sel, int kpool, int n_keep,
+                                                               const int32_t* __restrict__ q_pos,
+                                                               bool select_tail) {
+    int t = blockIdx.x;
+    select_row<Sample>(score + (std::size_t)t * pool_stride, sel + (std::size_t)t * n_sel,
+                       n_keep, kpool, q_pos[t], select_tail);
+}
+
+// One block owns a complete query, so only causal pools need scoring.
+// The short rows fit in shared memory. Long rows reuse indexer scratch.
+template<int Fmt>
+__global__ __launch_bounds__(512) void fused_select_k(const float* iq, const float* weights,
+        const void* pooled, float* scores, int* cells, int stride, int n_sel, int kp, int top,
+        const int* positions, bool tail) {
+    const int t = blockIdx.y;
+    int pos = positions[t], n = (pos + !tail) / kp;
+    __shared__ float local[4096];
+    float* row = n <= 4096 ? local : scores + (std::size_t)t * stride;
+    if (n > top) score_tc_row<Fmt,16>(iq, weights, pooled, row, t, n);
+    __syncthreads();
+    select_row<true>(row, cells + (std::size_t)t * n_sel, top, kp, pos, tail);
+}
+
+bool fuse_rows(int format, const float* iq, const float* weights, const void* pooled,
+               float* scores, int* cells, int stride, int n_sel, int kp, int top,
+               const int* positions, bool tail, int tokens, cudaStream_t s) {
+    static const bool fuse = [] {
+        const char* p = std::getenv("STRATA_HY41_SAMPLED_TOPK");
+        return p && std::atoi(p) == 2;
+    }();
+    if (!fuse || tokens < 256 || format != kIdxF16 || own::compute_major() < 8) return false;
+    fused_select_k<kIdxF16><<<dim3(1,tokens),512,0,s>>>(iq, weights, pooled, scores, cells,
+                                                      stride, n_sel, kp, top, positions, tail);
+    return true;
+}
+
+void select_rows(const float* scores, int* cells, int stride, int n_sel, int kp, int top,
+                 const int* positions, bool tail, int tokens, cudaStream_t stream) {
+    static const bool sample = [] {
+        const char* p = std::getenv("STRATA_HY41_SAMPLED_TOPK");
+        return p && std::atoi(p) != 0;
+    }();
+    auto fn = sample && stride >= 4096 && own::compute_major() >= 8
+            ? select_radix_k<true> : select_radix_k<false>;
+    fn<<<tokens, kSelectBlock, 0, stream>>>(scores, cells, stride, n_sel, kp, top, positions, tail);
+}
+
 bool fast_indexer_enabled() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_FAST_INDEXER");
@@ -1008,8 +1067,8 @@ void indexer_score_and_select(const float* iqr, const float* wgt, const void* po
             score_fast_f32_16x128_k<<<g, 256, 0, s>>>(iqr, wgt, static_cast<const float*>(pooled), score,
                                                       pool_stride, n_tok, kpool, nullptr, n_live);
         }
-        select_radix_k<<<n_tok, kSelectBlock, 0, s>>>(score, sel_cells, pool_stride, n_sel, kpool, n_top, q_pos,
-                                                      select_tail);
+        select_rows(score, sel_cells, pool_stride, n_sel, kpool, n_top, q_pos,
+                    select_tail, n_tok, s);
     } else {
         // Legacy F32 baseline path (uses a temporary counters pair if needed, here we use score_k via device cnt).
         int32_t* d_cnt = nullptr;
@@ -1239,7 +1298,10 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     // Grid-stride over the live pool count read on device (fixed grid for CUDA Graph replay).
     const int sms = std::max(1, idx_sm_count());
     const bool fast_idx = fast_indexer_enabled() && !reference;
-    if (fast_idx) {
+    if (fast_idx && fuse_rows(c.format, iqr, wgt, c.pooled[(std::size_t)layer], score, sel_cells,
+                              c.max_pool, plan.n_sel, kp, plan.n_top, q_pos, plan.select_tail, n_tok, s)) {
+        // The fused path has already emitted the cells, including the tail.
+    } else if (fast_idx) {
         const int target_blocks = std::max(4 * sms, n_tok);
         const int score_blocks =
             std::max(1, std::min((c.max_pool + 63) / 64, (target_blocks + n_tok - 1) / n_tok));
@@ -1259,8 +1321,8 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
                 n_tok, pool_stride, cnt, 0);
         }
         if (tree_mask) tree_scores<<<1, 32, 0, s>>>(score, c.max_pool, kp, cnt, tree_mask, q_pos, n_tok);
-        select_radix_k<<<n_tok, kSelectBlock, 0, s>>>(score, sel_cells, c.max_pool, plan.n_sel, kp, plan.n_top,
-                                                      q_pos, plan.select_tail);
+        select_rows(score, sel_cells, c.max_pool, plan.n_sel, kp, plan.n_top,
+                    q_pos, plan.select_tail, n_tok, s);
     } else {
         if (c.format != kIdxF32)
             throw std::invalid_argument("indexer_select: legacy scorer requires STRATA_HY4_FLASH_INDEXER_FMT=f32");
