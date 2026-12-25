@@ -16776,6 +16776,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY41_DFLY_FAST_HEAD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/dfly.cu",
+     "line": 640,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY41_DFLY_FAST_HEAD_AUDIT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/dfly.cu",
+     "line": 641,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY41_DFLY_Q8",
    "backends": [
     "cuda-hip"
@@ -16783,7 +16849,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/dfly.cu",
-     "line": 503,
+     "line": 510,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -16939,7 +17005,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/engine.cpp",
-     "line": 817,
+     "line": 816,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17211,7 +17277,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/attention.cu",
-     "line": 2800,
+     "line": 2811,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17352,7 +17418,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/attention.cu",
-     "line": 2798,
+     "line": 2809,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17391,7 +17457,7 @@
     },
     {
      "file": "engine/src/hy4flash_gguf/attention.cu",
-     "line": 2794,
+     "line": 2805,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17457,7 +17523,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/attention.cu",
-     "line": 1415,
+     "line": 1417,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17490,7 +17556,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/attention.cu",
-     "line": 1235,
+     "line": 1237,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17523,7 +17589,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/attention.cu",
-     "line": 1315,
+     "line": 1317,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17556,7 +17622,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/attention.cu",
-     "line": 1292,
+     "line": 1294,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17589,7 +17655,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/attention.cu",
-     "line": 1298,
+     "line": 1300,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17622,7 +17688,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/attention.cu",
-     "line": 1424,
+     "line": 1426,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17655,13 +17721,13 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/attention.cu",
-     "line": 1247,
+     "line": 1249,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/hy4flash_gguf/attention.cu",
-     "line": 1329,
+     "line": 1331,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17766,7 +17832,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/attention.cu",
-     "line": 3343,
+     "line": 3354,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17838,7 +17904,7 @@
     },
     {
      "file": "engine/src/hy4flash_gguf/attention.cu",
-     "line": 2670,
+     "line": 2681,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -18496,7 +18562,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/attention.cu",
-     "line": 3232,
+     "line": 3243,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -18700,7 +18766,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/dfly.cu",
-     "line": 763,
+     "line": 790,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19147,7 +19213,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/attention.cu",
-     "line": 2446,
+     "line": 2457,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19213,7 +19279,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/attention.cu",
-     "line": 1397,
+     "line": 1399,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19246,7 +19312,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/attention.cu",
-     "line": 1406,
+     "line": 1408,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19411,7 +19477,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/engine.cpp",
-     "line": 1518,
+     "line": 1517,
      "backend": "cuda-hip",
      "fn": "env_on"
     },
@@ -20045,7 +20111,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/engine.cpp",
-     "line": 1985,
+     "line": 1984,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20239,7 +20305,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/engine.cpp",
-     "line": 867,
+     "line": 866,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -20327,7 +20393,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/engine.cpp",
-     "line": 820,
+     "line": 819,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -20692,7 +20758,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/attention.cu",
-     "line": 3098,
+     "line": 3109,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -20964,7 +21030,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/attention.cu",
-     "line": 3346,
+     "line": 3357,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21030,7 +21096,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/attention.cu",
-     "line": 2550,
+     "line": 2561,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21063,13 +21129,13 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/attention.cu",
-     "line": 1602,
+     "line": 1613,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/hy4flash_gguf/attention.cu",
-     "line": 1642,
+     "line": 1653,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21102,7 +21168,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/attention.cu",
-     "line": 2491,
+     "line": 2502,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21240,7 +21306,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/attention.cu",
-     "line": 1698,
+     "line": 1709,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21279,7 +21345,7 @@
     },
     {
      "file": "engine/src/hy4flash_gguf/engine.cpp",
-     "line": 1828,
+     "line": 1827,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -21618,7 +21684,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/engine.cpp",
-     "line": 1517,
+     "line": 1516,
      "backend": "cuda-hip",
      "fn": "env_on"
     },
@@ -21690,7 +21756,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 6691,
+     "line": 6694,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -54238,7 +54304,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/engine.cpp",
-     "line": 903,
+     "line": 902,
      "backend": "cuda-hip",
      "fn": "getenv"
     }

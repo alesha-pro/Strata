@@ -14,6 +14,8 @@
 #include <cuda_runtime.h>
 #ifdef STRATA_HY41_SM86_MOE
 #include "own/dfly_q8.cuh"
+#include "own/dfly_head.cuh"
+#include <chrono>
 #endif
 
 #include <algorithm>
@@ -187,6 +189,8 @@ struct DflyDrafter::Impl {
     bool is_loaded = false, v21 = false;
 #ifdef STRATA_HY41_SM86_MOE
     bool packed = false;
+    sm86::head::Head head;
+    std::array<int, DflyDrafter::kMaxK> exact_ids{};
 #endif
 
     // ---- the binding
@@ -241,6 +245,9 @@ struct DflyDrafter::Impl {
             g = {};
         }
         if (scratch) { cudaFree(scratch); scratch = nullptr; }
+#ifdef STRATA_HY41_SM86_MOE
+        head = {};
+#endif
         scratch_bytes = 0;
         res = nullptr; cache = nullptr; tw = DflyTargetWeights{};
         is_bound = false;
@@ -629,6 +636,13 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         {(void**) &m.logits, f4((long long) m.vocab * (m.v21 ? W : 1))},
         {(void**) &m.lc_logits, f4(m.v21 ? m.vocab : 0)}, {(void**) &m.conf, f4(DflyDrafter::kMaxK)},
     };
+#ifdef STRATA_HY41_SM86_MOE
+    const char* fast = std::getenv("STRATA_HY41_DFLY_FAST_HEAD");
+    const char* audit = std::getenv("STRATA_HY41_DFLY_FAST_HEAD_AUDIT");
+    if (m.v21 && n == sm86::head::D && m.vocab == sm86::head::V && fast && std::atoi(fast))
+        m.head.reserve(plan, tw.output_type, W, audit && std::atoi(audit));
+    auto build_start = std::chrono::steady_clock::time_point{};
+#endif
     std::size_t total = 0;
     for (auto& e : plan) total += (e.second + 255) & ~(std::size_t) 255;
     if (cudaMalloc(&m.scratch, total) != cudaSuccess) {
@@ -655,6 +669,12 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         if (cudaMemsetAsync(m.arg_sc, 0, (std::size_t) kernels::argmax_rows_scratch_bytes(1), m.stream) != cudaSuccess)
             throw std::runtime_error("the argmax scratch did not clear");
         own::dequant_f32(tw.token_embd_type, tw.token_embd, m.mask_id, 1, n, m.emask, m.stream);
+#ifdef STRATA_HY41_SM86_MOE
+        if (m.head.q) {
+            build_start = std::chrono::steady_clock::now();
+            m.head.build(tw.output_type, tw.output, m.logits, m.stream);
+        }
+#endif
     } catch (const std::exception& e) {
         cudaStreamSynchronize(m.stream);
         m.release_binding();
@@ -666,6 +686,13 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         err = "dfly bind: the setup kernels failed";
         return false;
     }
+#ifdef STRATA_HY41_SM86_MOE
+    if (m.head.q) {
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-build_start).count();
+        std::fprintf(stderr, "HY41_DFLY_FAST_HEAD type=%d candidates=%d build_ms=%.3f audit=%d\n",
+                     tw.output_type, sm86::head::N, ms, int(m.head.shadow != nullptr));
+    }
+#endif
     m.res = &res;
     m.cache = &cache;
     m.tw = tw;
@@ -871,17 +898,23 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         // The uncorrected head is independent of previous picks in DFly2.1.
         // Read the large shared matrix once per column group.
         if (v21) {
-            if (tw.output_type == 30) {
-                // The BF16 kernel decomposes non-powers of two into separate
-                // matrix reads. Pad the last columns in our 8-row scratch so
-                // K=7 needs one read instead of three (4 + 2 + 1).
+            float* full = logits;
+#ifdef STRATA_HY41_SM86_MOE
+            if (head.q) {
+                own::quantize_act(hs, h_q8, n, k, s);
+                head.screen(k, h_q8, logits, s);
+                full = head.shadow;
+            }
+#endif
+            if (full && tw.output_type == 30) {
+                // Pad to one column group so BF16 reads the shared weights once.
                 const int cols = k <= 2 ? k : k <= 4 ? 4 : 8;
                 if (cols > k)
                     check(cudaMemsetAsync(hs + k * n, 0, (cols - k) * n * sizeof(float), s), "head padding");
-                own::bf16_gemv_cols(hs, static_cast<const uint16_t*>(tw.output), logits, n, vocab, cols, s);
-            } else {
-                own::quantize_act(hs, h_q8, n, k, s);
-                own::mmvq(tw.output_type, tw.output, h_q8, logits, n, vocab, k, s);
+                own::bf16_gemv_cols(hs, static_cast<const uint16_t*>(tw.output), full, n, vocab, cols, s);
+            } else if (full) {
+                if (full == logits) own::quantize_act(hs, h_q8, n, k, s);
+                own::mmvq(tw.output_type, tw.output, h_q8, full, n, vocab, k, s);
             }
         }
 
@@ -919,6 +952,17 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
 #endif
                 own::mmvq(kQ8_0, glob[G_LC_OUT].p, c_q8, lc_logits, kRank, vocab, 1, s);
                 kernels::add_inplace(scores, lc_logits, vocab, s);
+#ifdef STRATA_HY41_SM86_MOE
+                if (head.q) {
+                    if (head.shadow) {
+                        float* ref = head.shadow + (j-1) * vocab;
+                        kernels::add_inplace(ref, lc_logits, vocab, s);
+                        kernels::argmax_rows(ref, 1, vocab, arg_sc, head.reference + j-1, s);
+                    }
+                    head.rescore(tw.output_type, tw.output, hj, static_cast<const char*>(h_q8) + (j-1) * own::act_size(n),
+                                 lc_logits, scores, s);
+                }
+#endif
             } else {
                 own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, c_delta, n_corr, n, 1, s);
                 check(cudaMemcpyAsync(h_corr, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "h copy");
@@ -969,6 +1013,10 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         }
         check(cudaGraphLaunch(entry.exec, s), "launch DFly graph");
     }
+#ifdef STRATA_HY41_SM86_MOE
+    if (head.shadow)
+        check(cudaMemcpyAsync(exact_ids.data(), head.reference, k * sizeof(int), cudaMemcpyDeviceToHost, s), "audit copy");
+#endif
     check(cudaMemcpyAsync(host_ids.data(), d_ids, (std::size_t) k * 4, cudaMemcpyDeviceToHost, s), "draft copy");
     check(cudaMemcpyAsync(host_flags.data(), d_flags, (std::size_t) k * kernels::kNonfiniteBlocks * 4,
                           cudaMemcpyDeviceToHost, s), "flag copy");
@@ -977,6 +1025,13 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         err = "dfly propose: the device failed at the end of the round";
         return DflyResult::restart_worker;
     }
+#ifdef STRATA_HY41_SM86_MOE
+    if (head.shadow) {
+        int same = 0;
+        for (int j = 0; j < k; ++j) same += exact_ids[j] == host_ids[j];
+        std::fprintf(stderr, "HY41_DFLY_FAST_HEAD_AUDIT matches=%d slots=%d\n", same, k);
+    }
+#endif
     for (int j = 1; j <= k; ++j) {
         bool bad = host_ids[(std::size_t) (j - 1)] < 0 || host_ids[(std::size_t) (j - 1)] >= vocab;
         for (int b = 0; b < kernels::kNonfiniteBlocks; ++b)

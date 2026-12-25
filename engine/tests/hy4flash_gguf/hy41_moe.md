@@ -205,3 +205,41 @@ IQ2/IQ3 and Q4_K/Q6_K. Six batches per visit exercise reuse and a short
 tail. Every routed output must equal the resident result. The proposal
 test checks eager versus graph IDs, confidence and KV tails for K=1..7.
 The final diff compares all 42 ID and hexadecimal confidence traces.
+
+### DFly2.1 fast draft head
+
+With the CUDA build above, set `STRATA_HY41_DFLY_FAST_HEAD=1` to opt in.
+At bind, the drafter fits a symmetric two-bit codebook per 128 weights
+of the resident 3072 by 120832 output matrix. Codes take 88.5 MiB and
+FP16 scales take 5.53 MiB. The full target weights stay in place.
+Rebinding a different head discards the old accelerator and its graphs.
+
+Schema 2 projects the whole window together. Each slot then adds its
+sequential logit correction to all vocabulary scores. A radix selection
+keeps the 512 highest corrected scores, breaking ties by lower token ID.
+Only those rows are scored again with the original matvec and correction.
+A true winner can fall outside this shortlist. The target verifier still
+uses its original full head and sampler. The option has no effect on
+other geometries or schema 1.
+
+Run `hy41_draft_test` as above to check the selector against a CPU
+partial sort on eight consecutive graph replays. This includes tied
+cutoffs and signed zeros. For the proposal test, use a target GGUF
+containing both the embedding and output tensors.
+
+```sh
+export STRATA_HY41_DFLY_Q8=1 STRATA_HY4_FLASH_DFLY_PROPOSAL_GRAPH=1
+export STRATA_HY4_FLASH_INDEXER_FMT=f32 STRATA_DFLY_BENCH=1
+for mode in 0 1; do
+    STRATA_HY41_DFLY_FAST_HEAD=$mode "$B/hy4_flash_dfly21_proposal" > "$TMPDIR/head-$mode.log"
+    grep '^draft ' "$TMPDIR/head-$mode.log" > "$TMPDIR/head-$mode.ids"
+done
+diff "$TMPDIR/head-0.ids" "$TMPDIR/head-1.ids"
+```
+
+For a separate quality run set `STRATA_HY41_DFLY_FAST_HEAD_AUDIT=1`
+with the fast head enabled. Sum the logged matches and slots to compare
+picks against the full head with identical activations and correction
+history. This doubles up on projections, so exclude audit runs from
+timings. A match here measures proposal agreement. The server's
+`HY4_FLASH_DFLY_STATS` measures acceptance by the target separately.

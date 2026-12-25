@@ -2,6 +2,8 @@
 // Isolate the five DFly2.1 FFNs. Time graph replay only, including the
 // two activation quantizers, without the attention or target head.
 #include "own/dfly_q8.cuh"
+#include "own/dfly_head.cuh"
+#include <algorithm>
 #include "strata/artifact/gguf_reader.hpp"
 #include <cmath>
 #include <cstdio>
@@ -24,6 +26,52 @@ struct Allocation {
         check(cudaMemcpy(p, src, n, cudaMemcpyHostToDevice));
     }
 };
+
+// Reuse one captured selector for consecutive inputs, including cutoffs
+// with thousands of ties spanning CTA boundaries and both signed zeros.
+static void check_selection(cudaStream_t s) {
+    using namespace sm86::head;
+    Allocation data(V * sizeof(float)), list(N * sizeof(int)), scratch(sizeof(Threshold));
+    auto* state = static_cast<Threshold*>(scratch.p);
+    check(cudaMemsetAsync(state, 0, sizeof(*state), s));
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    check(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+    select(data.f(), state, static_cast<int*>(list.p), s);
+    check(cudaStreamEndCapture(s, &graph));
+    check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    std::vector<float> scores(V);
+    std::vector<int> ids(N), order(V);
+    for (int test = 0; test < 8; ++test) {
+        for (int i = 0; i < V; ++i) {
+            float x = std::sin(.017f * i);
+            switch (test) {
+                case 0: x = -1.f; break;
+                case 1: x = i % 2 ? -0.f : 0.f; break;
+                case 2: x = float(i % 29) - 38.f; break;
+                case 3: x = i >= V - N ? 1.f : 0.f; break;
+                case 4: x = i % 5 ? -FLT_MAX : float(i % 341); break;
+                case 5: x = 1 + x * 1.e-5f; break;
+                case 6: x = i >= V - N/2 ? FLT_MAX : 12.f; break;
+            }
+            scores[i] = x;
+            order[i] = i;
+        }
+        check(cudaMemcpyAsync(data.p, scores.data(), V * 4, cudaMemcpyHostToDevice, s));
+        check(cudaGraphLaunch(exec, s));
+        check(cudaMemcpyAsync(ids.data(), list.p, N * 4, cudaMemcpyDeviceToHost, s));
+        check(cudaStreamSynchronize(s));
+        std::partial_sort(order.begin(), order.begin() + N, order.end(), [&](int a, int b) {
+            return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
+        });
+        std::sort(order.begin(), order.begin() + N);
+        std::sort(ids.begin(), ids.end());
+        if (!std::equal(ids.begin(), ids.end(), order.begin())) throw std::runtime_error("shortlist mismatch");
+    }
+    check(cudaGraphExecDestroy(exec));
+    check(cudaGraphDestroy(graph));
+    std::puts("PASS exact top-512 on eight graph replays with ties");
+}
 
 int main(int argc, char** argv) try {
     if (argc != 2) throw std::runtime_error("usage: hy41_draft_test draft.gguf");
@@ -50,6 +98,7 @@ int main(int argc, char** argv) try {
     dx.upload(x.data(), x.size()*4);
     cudaStream_t s;
     check(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    check_selection(s);
     cudaEvent_t start, end;
     check(cudaEventCreate(&start));
     check(cudaEventCreate(&end));

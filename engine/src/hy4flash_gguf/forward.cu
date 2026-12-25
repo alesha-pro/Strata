@@ -5019,7 +5019,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     S next = sc_pool.get(Scratch::kNext, (std::size_t) n_embd * hc * nt * 4);
     S attn_out = sc_pool.get(Scratch::kAttnOut, (std::size_t) n_embd * nt * 4);
     S ffn_out = sc_pool.get(Scratch::kFfnOut, (std::size_t) n_embd * nt * 4);
-    const bool window_option = !wk.team && expert_window_enabled();
+    const bool window_option = !wk.team && !hy41_split_enabled() && expert_window_enabled();
     if(window_option && (pdl_on || !async_option ||
        g.top_k!=kWindowTopK || g.idx_kpool!=4)) {
         err="hy4-flash window path requires ASYNC_MOE=1, PDL=0, top16/kpool4";
@@ -6687,6 +6687,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
 
 
 bool expert_window_enabled() {
+    // DFly can verify a partial tier through either backend. Hybrid joins
+    // all CPU misses itself, without the asynchronous staging window.
+    if (hy41_split_enabled()) return true;
     static const bool enabled = [] {
         const char* value = std::getenv("STRATA_HY4_FLASH_WINDOW");
         return smart::enabled() || (value && std::atoi(value) != 0);
