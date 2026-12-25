@@ -4,6 +4,7 @@ import importlib.util
 from pathlib import Path
 import struct
 import tempfile
+import threading
 import unittest
 
 if __package__:
@@ -38,6 +39,67 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(tensors["x"]["bytes"], 96)
             path.write_bytes(data.ljust(start + 96, b"\0"))
             self.assertEqual(ref.header(path)[2], start)
+
+
+class TracePublicationTests(unittest.TestCase):
+    def test_existing_ready_skips_computation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = Path(tmp) / "teacher-5120"
+            dst.mkdir()
+            (dst / "READY").write_text("gpu")
+            self.assertFalse(ref.publish_trace(dst, lambda _: self.fail("recomputed")))
+            self.assertEqual((dst / "READY").read_text(), "gpu")
+
+    def test_unsealed_output_is_never_visible(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = Path(tmp) / "teacher-5120"
+
+            def incomplete(stage):
+                stage.mkdir()
+                (stage / "hidden.f16").write_bytes(b"partial")
+                self.assertFalse(dst.exists())
+
+            with self.assertRaisesRegex(ValueError, "unsealed"):
+                ref.publish_trace(dst, incomplete)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+            dst.mkdir()
+            with self.assertRaises(FileExistsError):
+                ref.publish_trace(dst, incomplete)
+
+    def test_competing_writers_only_publish_one_complete_trace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = Path(tmp) / "teacher-5120"
+            barrier = threading.Barrier(2, timeout=10)
+
+            def writer(label):
+                def produce(stage):
+                    stage.mkdir()
+                    (stage / "hidden.f16").write_text(label)
+                    self.assertFalse(dst.exists())
+                    barrier.wait()
+                    (stage / "READY").write_text(label)
+                return ref.publish_trace(dst, produce)
+
+            with ref.ThreadPoolExecutor(2) as pool:
+                published = list(pool.map(writer, ("cpu", "gpu")))
+            self.assertEqual(sum(published), 1)
+            winner = ("cpu", "gpu")[published.index(True)]
+            self.assertEqual((dst / "READY").read_text(), winner)
+            self.assertEqual((dst / "hidden.f16").read_text(), winner)
+            self.assertEqual(list(Path(tmp).iterdir()), [dst])
+
+    def test_empty_directory_created_mid_run_is_not_replaced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = Path(tmp) / "teacher-5120"
+
+            def produce(stage):
+                stage.mkdir()
+                (stage / "READY").write_text("cpu")
+                dst.mkdir()
+
+            with self.assertRaises(FileExistsError):
+                ref.publish_trace(dst, produce)
+            self.assertEqual(list(dst.iterdir()), [])
 
 
 @unittest.skipIf(np is None, "NumPy is only required for CPU forward")

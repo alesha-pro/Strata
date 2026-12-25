@@ -9,11 +9,15 @@ import collections
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import ctypes
+import errno
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import struct
+import sys
+import tempfile
 
 
 P = "hy_v4_flash."
@@ -564,7 +568,55 @@ def compare(ref, other):
             "max_abs": float(np.max(np.abs(ref - other)))}
 
 
+def rename_exclusive(src, dst):
+    """Do not replace even an empty output directory opened by another writer."""
+    if os.name == "nt":
+        os.rename(src, dst)  # Windows rename never replaces an existing path.
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "linux" and hasattr(libc, "renameat2"):
+        # AT_FDCWD, RENAME_NOREPLACE
+        rc = libc.renameat2(-100, os.fsencode(src), -100, os.fsencode(dst), 1)
+    elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        rc = libc.renamex_np(os.fsencode(src), os.fsencode(dst), 4)  # RENAME_EXCL
+    else:
+        raise OSError(errno.ENOTSUP, "exclusive directory rename unavailable")
+    if rc:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(dst))
+
+
+def publish_trace(dst, produce):
+    """Publish a sealed directory or leave the winner untouched."""
+    if os.path.lexists(dst):
+        if (dst / "READY").is_file():
+            return False
+        raise FileExistsError(f"{dst} exists without READY; another writer may be active")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{dst.name}-", dir=dst.parent) as tmp:
+        stage = Path(tmp) / "trace"
+        produce(stage)
+        require((stage / "READY").is_file(), "refusing to publish an unsealed trace")
+        if (dst / "READY").is_file():
+            return False
+        try:
+            rename_exclusive(stage, dst)
+        except OSError as exc:
+            if exc.errno in (errno.EEXIST, errno.ENOTEMPTY) and (dst / "READY").is_file():
+                return False
+            raise
+    return True
+
+
 def run(args, cfg, tensors, locations):
+    if args.hidden:
+        if not publish_trace(args.out, lambda path: compute(args, cfg, tensors, locations, path)):
+            print(f"Skipping CPU trace: {args.out}/READY already exists; output unchanged")
+    else:
+        compute(args, cfg, tensors, locations, args.out)
+
+
+def compute(args, cfg, tensors, locations, out):
     global np
     import numpy as np
 
@@ -577,18 +629,18 @@ def run(args, cfg, tensors, locations):
     if args.workers > 1:
         import threadpoolctl  # noqa: F401  fail before creating output if unavailable
     model = Weights(tensors, locations, args.ggml, args.scales)
-    args.out.mkdir(parents=True, exist_ok=False)
+    out.mkdir(parents=True, exist_ok=False)
     routes = np.empty((len(ids), 41, 16), dtype="<u2")
-    np.save(args.out / "tokens.npy", ids)
-    with (args.out / "run.json").open("x") as f:
+    np.save(out / "tokens.npy", ids)
+    with (out / "run.json").open("x") as f:
         json.dump(dict(files=[str(p) for p in args.files], scales=str(args.scales),
                        ggml=str(args.ggml), ids_sha256=hashlib.sha256(raw).hexdigest(),
                        numpy=np.__version__, decode_start=args.decode_start, workers=args.workers,
                        mode="teacher-forced", **summary(tensors)), f, indent=2)
-    with (args.out / "hidden.f16").open("xb") if args.hidden else nullcontext() as hidden:
+    with (out / "hidden.f16").open("xb") if args.hidden else nullcontext() as hidden:
         short = None
         for n in ([len(ids)] if args.batch_only else sorted({1, min(16, len(ids)), len(ids)})):
-            folder = args.out / str(n)
+            folder = out / str(n)
             folder.mkdir()
             # Keep the short reference serial even when parallelizing a long batch.
             with (ThreadPoolExecutor(args.workers) if n > 16 and args.workers > 1 else nullcontext()) as pool:
@@ -603,9 +655,9 @@ def run(args, cfg, tensors, locations):
                 metrics = compare(short, logits[:len(short)])
                 (folder / "prefix.json").write_text(json.dumps(metrics, indent=2) + "\n")
             short = logits
-    write_trace(args.out, ids, routes, args.decode_start)
+    write_trace(out, ids, routes, args.decode_start)
     if args.hidden:
-        seal_trace(args.out, ids, routes, args.decode_start)
+        seal_trace(out, ids, routes, args.decode_start)
 
 
 def main():

@@ -18,13 +18,13 @@ the code in this change is under Strata's MIT license.
 | [Tencent Hy4.1](https://huggingface.co/tencent/Hy4.1-flash/tree/e08355106a4203e212bc512c809912a28d2509ff) | 132 SafeTensors and metadata | 1,968 tensors, 440,533,691,524 bytes |
 | [Tencent INT4](https://huggingface.co/tencent/Hy4.1-flash-INT4/tree/511b3709fccd1889fbc2f5abb8b957fbdbaf1872) | 132 SafeTensors and metadata | 2,213 tensors, 215,391,551,556 bytes |
 | [AngelSlim](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF/tree/68a67da720ac2fe79f950a713855cbf538ee4915) | IQ2_AH, IQ2_CH, Q3_K, Q4_K_M, SPARK-4Bit | 1,416 tensors each, including the table and 36 NextN tensors |
-| [Maya](https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF/tree/aa76eaa985a566c411e2cc555c7f1b6b4e7e7dfe) | XS, S, M, common Engram, scales | 1,379 + 1 tensors, plus a raw scale file |
+| [Maya](https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF/tree/aa76eaa985a566c411e2cc555c7f1b6b4e7e7dfe) | XS-8GB, XS, S, M, common Engram, scales | 1,379 + 1 tensors, plus a raw scale file |
 | [L3Digital Unbound](https://huggingface.co/L3Digital/Hy4.1-flash-Unbound-v1.0-Q6_K-Basalt/tree/02aef5f3128e0e0103674ffe19137109e0585a9a) | BASALTMF v2 directory, meta, dense.index, experts.layout | 13 sections, 195,358,239,748 file bytes. Different fine-tune, not a numerical control |
 | [bulletshimeji oQ3.5e](https://huggingface.co/bulletshimeji/Hy4.1-flash-oQ3.5e-mtp/tree/4e764ff6171b1de2ad8f80a3be35ecc133ba3452) | 18 model + 4 Engram SafeTensors | 3,422 tensors, 207,282,416,818 payload bytes |
 
 All 434 SafeTensors headers matched the corresponding index name sets. For
 each shard the last data offset plus the header length matched the repository
-file size. For all eight GGUF variants the names and dimensions matched the
+file size. For all nine GGUF variants the names and dimensions matched the
 ledger in [the checker](../tools/hy41_parity_ref.py); calculated extents matched
 the advertised sizes up to alignment. These checks do not prove payload
 integrity or numerical parity. The download job checks whole-file SHA-256
@@ -251,6 +251,7 @@ split packs this is shard 1 only. G/U/D means gate, up, down.
 
 | Variant | File bytes | Fixed | Experts | NextN | G/U/D GGML types in 41 MoEs |
 |---|---:|---:|---:|---:|---|
+| Maya XS-8GB | 43,565,100,064 | 4.893 | 35.675 | 0 | 16/16/16 |
 | Maya XS IQ2_XXS | 44,786,173,984 | 6.031 | 35.675 | 0 | 16/16/16 |
 | Maya S IQ2_S | 52,970,756,128 | 6.059 | 43.269 | 0 | blocks 1..23 type 16; 24..41 type 18, all three. No type 22 |
 | Maya M IQ3_XXS | 68,391,812,128 | 7.211 | 56.479 | 0 | 18 except 9,10,12..16 use 23 on all three |
@@ -410,10 +411,24 @@ The output contract is 209,920 JSONL records in token then block order,
 `{pos,token_id,phase,block_id,true_top16}`, plus optional little-endian
 `hidden.f16` [41,5120,3072] in block-major order. `coverage.json` computes
 per-phase, per-layer exp(entropy) and held-out top-N coverage (80/20 time
-split). With `--hidden` the tool validates every JSONL record against the
-in-memory choices, checks the size and finiteness of the hidden inputs
-and the per-phase coverage totals, then renames a temporary marker to
-`READY`. A directory by itself does not mean the job completed.
+split). With `--hidden` the tool writes the entire run in a private
+temporary directory on the output filesystem. It validates every JSONL
+record against the in-memory choices, checks the size and finiteness of
+the hidden inputs and the per-phase coverage totals, then seals the
+staged directory with `READY`. A single exclusive directory rename
+publishes all files at once. Existing `READY` means skip, including when
+another writer finishes during this run. An existing incomplete directory
+is left untouched and reported as a conflict, even if it is empty.
+
+Always compare distinct runs in distinct directories. The original CPU
+run at `w01/teacher-5120` was already complete before the directory-level
+publication change. It has block-major hidden inputs [41,5120,3072].
+The separate GPU run at `20261225T115055Z-1c7f8ca0/fp32-5120` has
+token-major inputs [5120,41,3072]. Do not mix hidden inputs and router
+labels from different runs. Replaying the CPU command against the
+completed directory skipped computation and preserved all three SHA-256
+values recorded below. A fresh one-token smoke run using the staged path
+matched all 272 checksums from the serial reference.
 
 Tokens using the same expert share one dequantization of each of its
 three projections per layer, not one per token. `--workers N` for N > 1
@@ -426,8 +441,8 @@ separate long run. Use fresh output directories.
 
 ### What was exercised
 
-All eight unit tests passed on the EPYC host with Python 3.10, NumPy
-2.2.6 and threadpoolctl 3.6.0. The two stdlib tests also passed on the Mac; six numerical tests
+All 12 unit tests passed on the EPYC host with Python 3.10, NumPy
+2.2.6 and threadpoolctl 3.6.0. The six stdlib tests also passed on the Mac; six numerical tests
 were skipped there without NumPy. On the rig, a separate **partial** smoke
 test used an available Maya-S prefix, the 16 actual table rows for token
 653 fetched by range, and the SHA-verified scale file. With four BLAS
@@ -501,6 +516,64 @@ of the 656 picks per token on average. The fitted model would be
 `a + 219.10 * cost` for that workload only. Neither parameter was measured
 by this reference run. This is one code sequence, not an application mix.
 
+### Verified AngelSlim Q3_K pack
+
+Both final files matched the pinned LFS SHA-256 values. The checker
+also compared all 1,416 tensor entries in the complete pack to the
+earlier byte-range inventory, including types, shapes, offsets and sizes.
+
+| Shard | File bytes | SHA-256 |
+|---|---:|---|
+| 1, target + NextN on SSD2 | 92,010,389,536 | `f254417f51860a692a5a09b3785704fc0befa26d162e21ef2f8c018a2a0ab335` |
+| 2, Engram on NVMe2 | 63,360,616,128 | `653156720fd560fea0f2c9b9cd5d25bef4b6946008d8624709e88bd3ad693ae3` |
+
+The Xet transfer averaged 38.08 MB/s in a 120-second sample before
+handoff. The contiguous prefixes were 30,304,503,450 and 40,169,600,746
+bytes with matching 64 KiB remote tails. Two 16-connection aria2c jobs
+finished the remaining 84,896,901,468 bytes in 2,483.54 seconds (34.18 MB/s).
+Both checksums and publications finished 2,727.52 seconds after handoff.
+Another transfer shared the link for part of this run. This is not a
+controlled comparison of download backends or a Q3_K inference result.
+
+The separate Q3_K CPU check used the same 16 input IDs as Maya S, with
+the native AngelSlim E4M3 table at offset 192 and no Maya scale sidecar.
+Only the 42 target blocks ran; NextN was not used. With the two verified
+shards, the trusted dequantization library and the saved input file:
+
+```sh
+OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 python3 -B tools/hy41_parity_ref.py \
+  "$q3k_trunk" "$q3k_table" --ggml "$ggml_base" --ids engine-16.ids \
+  --hidden --out parity-16-q3k
+```
+
+On the EPYC host the two passes and verification took 115.78 s. Each
+pass had 272 valid checksums, including 42 block states. At position
+zero the 1- and 16-token runs both selected ID 20739; KL was 9.23e-13
+and maximum absolute logit difference was 1.29e-5. This is a CPU prefix
+self-check, not a GPU parity or cross-quant quality measurement.
+
+| FP32 file | Shape | SHA-256 |
+|---|---|---|
+| 1/logits.npy | [1,120832] | `bc40241afd3b105d1c818b4c7a665fbf356721580562ba3269e801f2f772865a` |
+| 16/logits.npy | [16,120832] | `7ea5bf46431665a49acab280e6b13183475ad9fc9b2512f87abe422b42e49a92` |
+
+### Verified Maya XS-8GB trunk
+
+The existing W13 aria2c download passed a second full SHA-256 check:
+`63dc212300285ae74f78e26cf0b58f0bc9b38b4f3c32f4ec0196beb340f4e02f`.
+All 1,379 trunk shapes match ordinary XS. Exactly 252 attention matrices
+change from Q6_K to Q4_K: q_a, q_b, kv_a_mqa, output, gate and v_b in
+each of 42 layers. All 123 routed expert projections remain IQ2_XXS.
+All eight Engram/PLE metadata fields match Maya S, including every token
+map entry, head offset, bucket count and multiplier. The complete pack
+with shared table and scales is 108,245,729,056 bytes, but only the
+40.57 GiB trunk is incremental.
+
+Under the same 1 x 24 GiB, 262,144-position planning assumptions, that
+leaves 9.34 GiB for routed weights with linear Q8 KV (26.2% by bytes)
+or 14.25 GiB with the SWA ring (40.0%). These are storage calculations,
+not measured residency, throughput or evidence of an 8 GB fit.
+
 ## Rig handoff
 
 - **Metadata:** project `/mnt/nvme/projects/hy41-strata-opt`, run
@@ -508,18 +581,20 @@ by this reference run. This is one code sequence, not an application mix.
   card/config/index/template files in repository-named subdirectories,
   shard headers, Basalt sections, sampled rows and expanded inventories
   in `headers/`. The old Maya documentation is from git object 82a77bf.
-- **SSD2:** under `/mnt/ssd2/models/hy4.1-flash/`, Maya trunk in
-  `peasantsmith/Maya-S/`, Q3_K shard 1 in `AngelSlim/`.
+- **SSD2:** under `/mnt/ssd2/models/hy4.1-flash/`, Maya trunks in
+  `peasantsmith/Maya-S/` and `peasantsmith/Maya-XS-8GB/` (the latter ends
+  in `.gguf_file`), Q3_K shard 1 in `AngelSlim/`.
 - **NVMe2:** under `/mnt/nvme2/models/hy4.1-flash/`, shared Maya table
   and scales in `peasantsmith/Engram/`, Q3_K shard 2 in `AngelSlim/`, and
   only Tencent shard 132 in `tencent/DFly2.1/` for the hot drafter. Maya S,
-  Q3_K and this BF16 shard total 274,726,632,328 bytes (255.86 GiB).
+  XS-8GB, Q3_K and this BF16 shard total 318,291,732,392 bytes (296.43 GiB)
+  with the common Maya table and scales counted once.
   SPARK transfer was cancelled; only its header sample is retained.
-  No second Maya trunk or additional IQ2_AH download.
+  No additional IQ2_AH download.
 - **Verification:** `/mnt/nvme/projects/model-downloads/runs/20261225T111943Z-cd0564e9/w01.log`.
-  Only a `verified` entry means full SHA-256 passed. The staged CPU job
-  writes `stages.log` in the run and two output directories under
-  `/mnt/nvme2/scratch/hy41-strata-opt/w01/`: `parity-16/` for the short
-  runs and `teacher-5120/` for the full trace. The rig wrapper publishes
-  the short-run marker after checking the 42 states and checksums for
-  each prefix. No GPU performance, measured VRAM or 256K pass is implied.
+  Only a `verified` entry means full SHA-256 passed. The CPU jobs logged
+  to `stages.log` and `q3k-parity-16.log` in the run. Outputs under
+  `/mnt/nvme2/scratch/hy41-strata-opt/w01/` are `parity-16/` for Maya S,
+  `teacher-5120/` for the long Maya S trace and `parity-16-q3k/` for
+  Q3_K. Each short run includes both 1- and 16-position outputs. No GPU
+  performance, measured VRAM or 256K pass is implied.
