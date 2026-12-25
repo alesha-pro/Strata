@@ -20,9 +20,17 @@ __device__ __forceinline__ void encode(float v, Byte* row, int width, int group)
 
 // Keep the existing expert-major input stride so successive calls can pack
 // disjoint chunks before sorting. The internal SwiGLU rows need no padding.
+// At the dense limit the last element fits uint32, but its packed row
+// starts nearly 8 GiB into the buffer.
+__host__ __device__ constexpr size_t row_offset(unsigned i, unsigned col) {
+    return size_t(i - col)*2;
+}
+static_assert(row_offset(0xffffffffu, 65535) == 65535ull*65536*2);
+
 __global__ void encode_input(const float* x, Byte* dst, int width) {
-    int i = blockIdx.x*256 + threadIdx.x;
-    encode(x[i],dst+2*(i/width)*width,width,i%width/32);
+    const unsigned i = blockIdx.x*256 + threadIdx.x;
+    const unsigned col = i%unsigned(width);
+    encode(x[i],dst+row_offset(i,col),width,col/32);
 }
 
 struct alignas(16) Plane {
