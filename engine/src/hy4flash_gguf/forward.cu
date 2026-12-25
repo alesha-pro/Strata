@@ -3308,7 +3308,9 @@ struct DenseResidency::Work {
     // One entry per (width, engaged). All entries use the persistent scratch and are invalidated
     // together when any captured allocation changes. A real eager pass warms each new width first.
     struct VerifyGraph { cudaGraphExec_t exec = nullptr; bool warm = false, replay_reported = false; };
-    std::array<VerifyGraph, (DflyDrafter::kMaxK + 1) * 2> verify_graphs{};
+    static constexpr int kMaxVerifyNt =
+        (DflyDrafter::kMaxK + 1 > kWindowTokens) ? (DflyDrafter::kMaxK + 1) : kWindowTokens;
+    std::array<VerifyGraph, kMaxVerifyNt * 2> verify_graphs{};
     uint64_t verify_scratch_generation = 0;
     std::vector<const void*> verify_addresses;
     std::vector<int> verify_shape;
@@ -4319,7 +4321,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     const bool peer_verify = wk.team && res && res->peer_full &&
                              std::getenv("STRATA_HY4_FLASH_DFLY_GRAPH") != nullptr;
     const bool verify_prepare = (!wk.team || peer_verify) && !observe_routes && dfly_graph_option && graphs_enabled() && opt.exact_columns &&
-        opt.dfly != nullptr && opt.dfly->mode == DflyCapture::Mode::verify_window && nt >= 1 && nt <= DflyDrafter::kMaxK + 1 &&
+        opt.dfly != nullptr && opt.dfly->mode == DflyCapture::Mode::verify_window && nt >= 1 &&
+        nt <= DenseResidency::Work::kMaxVerifyNt && nt <= opt.dfly->capacity_rows &&
         res != nullptr && opt.cache != nullptr && kv_format(*opt.cache) != kKvF32 && !g_layer_major &&
         !opt.on_block && !opt.on_attn && !opt.on_routing && !opt.teacher_state && !pt && !opt.poison_scratch;
     const bool persistent_prepare = persistent_graph_enabled() && graphs_enabled() &&
@@ -5771,7 +5774,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }();
         static const int verify_graph_max_nt = [] {
             const char* v = std::getenv("STRATA_HY4_FLASH_VERIFY_GRAPH_MAX_NT");
-            const int n = v != nullptr ? std::atoi(v) : 8;
+            const int n = v != nullptr ? std::atoi(v) : kWindowTokens;
             return n < 1 ? 1 : (n > kWindowTokens ? kWindowTokens : n);
         }();
         // Prompt chunks in a speculative request also set speculative. Only decode-equivalent

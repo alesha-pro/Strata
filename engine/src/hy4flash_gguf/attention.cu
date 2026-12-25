@@ -2762,7 +2762,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     }
     // The exact window's buffers, taken last so nothing above moves (see latent_moe_scratch_bytes).
     const bool window = w.exact_window && w.context_n_tok == 1 && resident && !asynchronous && n_tok > 1 &&
-                        trace == nullptr && n_tok <= 4 && (std::size_t) k * n_tok <= 1024;
+                        trace == nullptr && n_tok <= 8 && (std::size_t) k * n_tok <= 1024;
     // The wide form: the same single-launch-per-stage shape as the window, but every (token, pick) group
     // keeps its own token's input and its own expert - no sorting, no sharing, the per-token kernels' grid.y
     // widened. Mutually exclusive with the window (the caller picks one).
