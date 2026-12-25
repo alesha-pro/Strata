@@ -132,14 +132,20 @@ struct ConversationCache::Pinned {
     };
     std::vector<Slot> slots;
     Buffer spare;
-    cudaStream_t stream = nullptr;
+    cudaStream_t stream = nullptr, save = nullptr;
+    cudaEvent_t saved = nullptr;
     uint64_t age = 0;
     size_t capacity = 0;
     ~Pinned() {
+        if (save) {
+            cudaStreamSynchronize(save);
+            cudaStreamDestroy(save);
+        }
         if (stream) {
             cudaStreamSynchronize(stream);
             cudaStreamDestroy(stream);
         }
+        if (saved) cudaEventDestroy(saved);
     }
 
     static Buffer allocate(size_t bytes, unsigned flags = cudaHostAllocDefault) {
@@ -182,6 +188,8 @@ void ConversationCache::reserve(const ServeState& s, int slots) {
     auto pool = std::make_unique<Pinned>();
     pool->capacity = device;
     checked(cudaStreamCreateWithFlags(&pool->stream, cudaStreamNonBlocking));
+    checked(cudaStreamCreateWithFlags(&pool->save, cudaStreamNonBlocking));
+    checked(cudaEventCreateWithFlags(&pool->saved, cudaEventDisableTiming));
     pool->spare = Pinned::allocate(device);
     pool->slots.resize(slots - 1);
     for (auto& slot : pool->slots) {
@@ -293,14 +301,25 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
                 m.host.reset(static_cast<unsigned char*>(host));
                 host = incoming;
                 std::swap(alias, m.alias);
+                // The two mapped planes are adjacent in append_regions.
+                // Hot rows only depend on their new backing, so refresh them
+                // as soon as both pointers are installed.
+                if (r.is_pe) refresh_tiered_vram(kv, b, best, pool.stream);
                 continue;
             }
             const size_t out = region_park_bytes(r, capture / group);
             const size_t in = region_park_bytes(r, stored);
             if (wr + out > pool.capacity || rd + in > pool.capacity)
                 throw std::logic_error("session region layout exceeds reserved image");
-            if (out) checked(cudaMemcpyAsync(pool.spare.get() + wr, r.ptr, out,
-                                             cudaMemcpyDeviceToHost, pool.stream));
+            if (out) {
+                checked(cudaMemcpyAsync(pool.spare.get() + wr, r.ptr, out, cudaMemcpyDeviceToHost, pool.save));
+                if (donor) {
+                    // Only this region must finish saving before it is
+                    // overwritten. Later D2H reads can overlap the restore.
+                    checked(cudaEventRecord(pool.saved, pool.save));
+                    checked(cudaStreamWaitEvent(pool.stream, pool.saved, 0));
+                }
+            }
             if (donor) {
                 const size_t bytes = r.ring_cap_groups ? in : best / group * r.bytes_per_group;
                 checked(cudaMemcpyAsync(r.ptr, slot.image.get() + rd, bytes,
@@ -310,7 +329,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
             wr += out;
             rd += in;
         }
-        for (int b = 0; b < kv.n_blocks; ++b) refresh_tiered_vram(kv, b, best, pool.stream);
+        checked(cudaStreamSynchronize(pool.save));
         checked(cudaStreamSynchronize(pool.stream));
         if (!donor && !slot.ids.empty()) ++evictions_;
         slot.ids.assign(live.begin(), live.begin() + (capture ? valid : 0));
