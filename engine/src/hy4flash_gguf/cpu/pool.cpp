@@ -746,6 +746,7 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     if (tasks < 0 || tasks > kMaxTasks) throw std::invalid_argument("expert pool tasks must be in 0..4096");
     pinned_ = pin;
     layout_ = logical_cpu_layout();   // now, before anything pins the caller (Linux reads the calling thread's allowed CPUs)
+    if (spread_ccx) spin_before_sleep_ = std::chrono::microseconds(200);
     if (const char* e = std::getenv("STRATA_POOL_SPIN_US"))   // a test knob; see kSpinBeforeSleep
         spin_before_sleep_ = std::chrono::microseconds((std::max)(0, std::atoi(e)));
     // STRATA_NUMA_SPLIT, read here for the worker count (the split itself is decided below, once the count is known).
@@ -1249,7 +1250,9 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 const NodeSync& ns = nsync_[(size_t) s];
                 R = ns.rows; T = ns.tasks; h = ns.h; row0 = ns.row0; j = ci - ns.base;
             }
-            const int64_t g0 = R * j / T, g1 = R * (j + 1) / T;
+            // Keep complete Q8_1 groups on the thread which produced them.
+            const int tile = fused_quant_ && mode_ == 5 ? 32 : 1;
+            const int64_t g0 = (R/tile * j / T)*tile, g1 = (R/tile * (j + 1) / T)*tile;
             for (int64_t g = g0; g < g1;) {
                 const int e = (int) (g / h), l0 = (int) (g % h);
                 const int l1 = (int) std::min<int64_t>(h, l0 + (g1 - g));
@@ -1277,6 +1280,12 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                         native_gu_rows_invariant(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
                     else
                         native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
+                    if (fused_quant_) {
+                        NativeFmt slice = *nfmt;
+                        slice.n_ff = r1-r0;
+                        for (int t=0; t<mjobs_[e].nt; ++t)
+                            native_quant_h(slice,ff[t]+r0,sb.hq[t]+(r0/32)*40);
+                    }
                 } else if (q2_native_kernels(nfmt->d_type)) {
                     // Q2_0 down (most IQ layers): the AVX-512 kernel, ggml-cpu has only a scalar one on x86
                     const ActQ* a2[MAXT];
@@ -1326,13 +1335,18 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
 }
 
 void ExpertPool::run_phase(int mode, int n_tasks) {
-    wait_parked("before a phase");
+    // Flat Q8_1 phases publish through the epoch-tagged CAS head.
+    // After the last release increment no worker touches job data until
+    // another successful claim. A preempted late worker cannot claim
+    // across generations. NUMA phases still need the drain timestamps.
+    const bool flat = mode >= 5 && fused_quant_;
+    if (!flat) wait_parked("before a phase");
     mode_ = mode;
     njobs_ = n_tasks;
     const uint32_t e = begin_batch(n_tasks);
     if (host_works_) drain(-1, host_scratch_, e);
     wait_done(n_tasks);
-    wait_parked("after a phase");
+    if (!flat) wait_parked("after a phase");
     // Each slice's stamp is stored after its last `done` increment, so `wait_done` can return before it lands; the
     // thread that stored it has parked again since (it left the park to claim), and that re-park is what the wait
     // above acquired.  So the stamps are read here, not in `wait_done`.
@@ -1418,12 +1432,15 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         mjobs_ = jobs + b0;
         nfmt_ = &f;
         narithmetic_ = arithmetic;
+        fused_quant_ = f.q8_1 && !numa_n_ && f.n_ff%32==0 &&
+                       !q2_native_kernels(f.gu_type) && !q2_native_kernels(f.d_type);
         mrows_ = (int64_t) nb * f.n_ff;
         mtasks_ = numa_n_ > 0 ? numa_plan_phase((int) f.n_ff, nb) : phase_tasks(mrows_);
+        if (fused_quant_) mtasks_ = (std::min)(mtasks_, int(mrows_/32));
         const auto a = std::chrono::steady_clock::now();
         run_phase(5, mtasks_);
         const auto b = std::chrono::steady_clock::now();
-        for (int e = 0; e < nb; ++e)
+        if (!fused_quant_) for (int e = 0; e < nb; ++e)
             for (int t = 0; t < mjobs_[e].nt; ++t)
                 // Size the down activation from the current layer's expert width.
                 if (q2_native_kernels(f.d_type))

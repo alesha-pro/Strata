@@ -382,6 +382,7 @@ private:
         alignas(64) uint8_t hq[MAXT][kNativeHBytesMax];
     };
     const NativeFmt* nfmt_ = nullptr;
+    bool fused_quant_ = false;
     NativeArithmetic narithmetic_ = NativeArithmetic::Default;
     std::vector<SplitBufMulti> split_multi_;
     std::vector<SplitBufNative> split_native_;

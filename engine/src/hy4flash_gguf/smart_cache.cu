@@ -17,6 +17,9 @@
 #include <thread>
 #if defined(__linux__)
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <linux/mempolicy.h>
+#include <unistd.h>
 #endif
 
 namespace strata::hy4_flash::smart {
@@ -47,6 +50,15 @@ struct Locked {
         allocation=mmap(nullptr,bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
         if (allocation==MAP_FAILED) { allocation=nullptr; throw std::runtime_error("smart host mmap failed"); }
         auto* base=reinterpret_cast<uint8_t*>((uintptr_t(allocation)+align-1)&~(align-1));
+        // Only bind our private copy, before its first touch. On NPS1 the
+        // memory controller selects channels within the single Linux node.
+        if (option("STRATA_HY4_FLASH_SMART_INTERLEAVE",0,1)) {
+            unsigned long nodes[16]={};
+            constexpr unsigned long bits=sizeof(nodes)*8;
+            if (syscall(SYS_get_mempolicy,nullptr,nodes,bits,nullptr,MPOL_F_MEMS_ALLOWED) ||
+                syscall(SYS_mbind,base,n,MPOL_INTERLEAVE,nodes,bits,0))
+                throw std::runtime_error("smart RAM interleave failed");
+        }
         return base;
 #else
         (void)n;

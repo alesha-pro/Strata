@@ -31,6 +31,30 @@ inline __m256i unpack(const uint8_t* p, int g) {
         if constexpr (T == 40) codes = _mm256_permute4x64_epi64(codes, 0xd8);
         const auto lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(table)));
         return _mm256_shuffle_epi8(lut, _mm256_and_si256(codes, _mm256_set1_epi8(15)));
+    } else if constexpr (T == 16 || T == 22) {
+        // The magnitude codebooks have 256/1024 entries. Gather four
+        // 8-byte vectors, then expand sign codes entirely in registers.
+        const auto* codes = p + 2 + (T == 16 ? 8 : 4)*g;
+        auto idx = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(lowbit::u32(codes)));
+        __m128i signs;
+        if constexpr (T == 22) {
+            auto hi = _mm_srlv_epi32(_mm_set1_epi32(p[66+g]), _mm_setr_epi32(0,2,4,6));
+            idx = _mm_or_si128(idx,_mm_slli_epi32(_mm_and_si128(hi,_mm_set1_epi32(3)),8));
+            signs = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(lowbit::u32(p+34+4*g)));
+        } else {
+            const auto bits = _mm_set1_epi32(lowbit::u32(codes+4));
+            signs = _mm_and_si128(_mm_srlv_epi32(bits,_mm_setr_epi32(0,7,14,21)),_mm_set1_epi32(127));
+            // The eighth sign is the parity of the first seven.
+            const auto parity = _mm_setr_epi8(0,-128,-128,0,-128,0,0,-128,-128,0,0,-128,0,-128,-128,0);
+            signs = _mm_or_si128(signs,_mm_shuffle_epi8(parity,_mm_xor_si128(signs,_mm_srli_epi32(signs,4))));
+        }
+        const auto* table = T == 16 ? iq2xxs_grid : iq2s_grid;
+        const auto mag = _mm256_i32gather_epi64(reinterpret_cast<const long long*>(table),idx,8);
+        const auto bits = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(signs),
+            _mm256_set_epi64x(0x0c0c0c0c0c0c0c0cLL,0x0808080808080808LL,0x0404040404040404LL,0));
+        const auto sel = _mm256_set1_epi64x(0x8040201008040201ULL);
+        const auto neg = _mm256_cmpeq_epi8(_mm256_and_si256(bits,sel),sel);
+        return _mm256_sub_epi8(_mm256_xor_si256(mag,neg),neg);
     } else {
         const auto a = lowbit::grid<T>(p,g,0), b = lowbit::grid<T>(p,g,1);
         const auto c = lowbit::grid<T>(p,g,2), d = lowbit::grid<T>(p,g,3);
