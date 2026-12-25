@@ -545,7 +545,7 @@ __device__ __forceinline__ void flush_block_max_lb(
 }
 
 // --- Mode 1: Q8Row screening (1.00 B/elem; 1 lane = 1 full 32-elem block, 8 dp4a / 1 FMA) ---
-template <int NC, bool HIST>
+template <int NC, bool HIST, int Rows = 1>
 __global__ void __launch_bounds__(128) screen_q8row_dp4a_k(
     const signed char* __restrict__ q8, const float* __restrict__ row_scale,
     const float* __restrict__ err_w, const float* __restrict__ row_norm,
@@ -556,27 +556,33 @@ __global__ void __launch_bounds__(128) screen_q8row_dp4a_k(
     int n_in, int n_out, int n_tok) {
     const int lane = threadIdx.x & 31;
     const int warp_id = threadIdx.x >> 5;
-    const int row0 = blockIdx.x * 4;
+    const int row0 = blockIdx.x * 4 * Rows;
     const int row = row0 + warp_id;
 
-    __shared__ float s_block_max[4][NC];
+    __shared__ float s_block_max[Rows][4][NC];
     if constexpr (!HIST) {
         if (lane == 0) {
 #pragma unroll
-            for (int j = 0; j < NC; ++j) s_block_max[warp_id][j] = -INFINITY;
+            for (int r = 0; r < Rows; ++r)
+#pragma unroll
+                for (int j = 0; j < NC; ++j) s_block_max[r][warp_id][j] = -INFINITY;
         }
     }
 
     if (row < n_out) {
         const char* wr = reinterpret_cast<const char*>(q8 + (size_t) row * n_in);
         const int nb = n_in / 32;
-        float acc[NC];
-#pragma unroll
-        for (int j = 0; j < NC; ++j) acc[j] = 0.0f;
-
+        // Paired dispatch requires a whole eight-row tile. Reuse the
+        // activation block for two vocabulary rows, each shared over NC.
+        float acc[Rows][NC] = {};
         for (int b = lane; b < nb; b += 32) {
-            const int4 w0 = ld_i32x4(wr + 32 * (size_t) b);
-            const int4 w1 = ld_i32x4(wr + 32 * (size_t) b + 16);
+            int4 lo[Rows], hi[Rows];
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                const char* p = wr + size_t(4 * r) * n_in + 32 * size_t(b);
+                lo[r] = ld_i32x4(p);
+                hi[r] = ld_i32x4(p + 16);
+            }
 #pragma unroll
             for (int j = 0; j < NC; ++j) {
                 if (j < n_tok) {
@@ -584,35 +590,46 @@ __global__ void __launch_bounds__(128) screen_q8row_dp4a_k(
                     const float da = ld_f32(xc + n_in + 4 * b);
                     const int4 a0 = ld_i32x4(xc + 32 * (size_t) b);
                     const int4 a1 = ld_i32x4(xc + 32 * (size_t) b + 16);
-                    int s = dp4a_s8(w0.x, a0.x, 0);
-                    s = dp4a_s8(w0.y, a0.y, s);
-                    s = dp4a_s8(w0.z, a0.z, s);
-                    s = dp4a_s8(w0.w, a0.w, s);
-                    s = dp4a_s8(w1.x, a1.x, s);
-                    s = dp4a_s8(w1.y, a1.y, s);
-                    s = dp4a_s8(w1.z, a1.z, s);
-                    s = dp4a_s8(w1.w, a1.w, s);
-                    acc[j] = __fmaf_rn(static_cast<float>(s), da, acc[j]);
+#pragma unroll
+                    for (int r = 0; r < Rows; ++r) {
+                        const int4 w0 = lo[r], w1 = hi[r];
+                        int s = dp4a_s8(w0.x, a0.x, 0);
+                        s = dp4a_s8(w0.y, a0.y, s);
+                        s = dp4a_s8(w0.z, a0.z, s);
+                        s = dp4a_s8(w0.w, a0.w, s);
+                        s = dp4a_s8(w1.x, a1.x, s);
+                        s = dp4a_s8(w1.y, a1.y, s);
+                        s = dp4a_s8(w1.z, a1.z, s);
+                        s = dp4a_s8(w1.w, a1.w, s);
+                        acc[r][j] = __fmaf_rn(static_cast<float>(s), da, acc[r][j]);
+                    }
                 }
             }
         }
 
-        const float sc = __ldg(row_scale + row);
-        const float ew = __ldg(err_w + row);
-        const float rn = __ldg(row_norm + row);
-        float s_dot[NC];
 #pragma unroll
-        for (int j = 0; j < NC; ++j) {
-            s_dot[j] = (j < n_tok) ? (warp_butterfly_sum(acc[j]) * sc) : 0.0f;
+        for (int r = 0; r < Rows; ++r) {
+            const int vocab = row + 4 * r;
+            const float sc = __ldg(row_scale + vocab);
+            const float ew = __ldg(err_w + vocab);
+            const float rn = __ldg(row_norm + vocab);
+            float s_dot[NC];
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                s_dot[j] = (j < n_tok) ? (warp_butterfly_sum(acc[r][j]) * sc) : 0.0f;
+            }
+            screen_finalize_warp<NC, HIST>(s_dot, vocab, n_out, n_tok, ew, rn, d_x_norm, d_dx_norm,
+                                           logits_out, d_lb, d_hist, d_thresh_bits, d_overflow,
+                                           s_block_max[r], warp_id, lane);
         }
-        screen_finalize_warp<NC, HIST>(s_dot, row, n_out, n_tok, ew, rn, d_x_norm, d_dx_norm,
-                                       logits_out, d_lb, d_hist, d_thresh_bits, d_overflow,
-                                       s_block_max, warp_id, lane);
     }
 
     if constexpr (!HIST) {
-        const int active = min(4, max(0, n_out - row0));
-        if (active > 0) flush_block_max_lb<NC>(s_block_max, n_tok, active, d_thresh_bits);
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const int active = min(4, max(0, n_out - row0 - 4 * r));
+            if (active > 0) flush_block_max_lb<NC>(s_block_max[r], n_tok, active, d_thresh_bits);
+        }
     }
 }
 
@@ -1076,7 +1093,13 @@ void launch_stage1(const HeadScreenIndex& idx, const char* screen_act_q8, size_t
     const unsigned grid = static_cast<unsigned>((idx.n_out + 3) / 4);
     if (idx.mode == HeadScreenMode::Q8Row) {
         const auto* q8 = reinterpret_cast<const signed char*>(idx.screen_data);
-        screen_q8row_dp4a_k<NC, HIST><<<grid, 128, 0, s>>>(
+        static const bool pair = [] {
+            const char* v = std::getenv("STRATA_HY41_PAIRED_SCREEN");
+            return v && std::atoi(v) != 0;
+        }();
+        const bool paired = NC == 8 && n_tok == 8 && idx.n_out % 8 == 0 && pair;
+        const auto screen = paired ? screen_q8row_dp4a_k<NC, HIST, 2> : screen_q8row_dp4a_k<NC, HIST>;
+        screen<<<paired ? grid / 2 : grid, 128, 0, s>>>(
             q8, idx.row_scale, idx.err_w, idx.row_norm, screen_act_q8, act_col_stride,
             idx.d_x_norm, idx.d_dx_norm, logits_out, idx.d_lb, idx.d_hist, idx.d_thresh_bits,
             idx.d_overflow, idx.n_in, idx.n_out, n_tok);

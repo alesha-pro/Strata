@@ -5,6 +5,7 @@
 #include "strata/hy4flash_gguf/mat.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #include "own/device.hpp"
+#include "compact.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -1123,7 +1124,10 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
 
     // Derive pooled values and gates from the normalized key projection.
     const MatIn cur_in = mat_staged(mc, const_cast<float*>(cur_f16), cur_q8, n_embd, n_tok, stream, kSiteQA);
-    mat_apply(cur_in, w.attn_k_type, w.attn_k, ik, n_embd, kd, n_tok, stream, kSiteQA);
+    const bool joined = plan.engaged && compact_projections() && w.attn_k_type == w.proj_type &&
+                        concat_decode(w.attn_k_type, w.attn_k, kd, ik, w.proj, heads, wgt,
+                                      cur_in, n_embd, n_tok, stream);
+    if (!joined) mat_apply(cur_in, w.attn_k_type, w.attn_k, ik, n_embd, kd, n_tok, stream, kSiteQA);
     // The hook that switched this site to another engine's matmul and pooling is gone: always the own paths.
     const bool reference = false;
     {
@@ -1200,7 +1204,7 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     // The same layout rule as the pooled key, and it has to be: the score is their dot product, so a query
     // roped into different channels from the key is a different function, not a different rounding.
     rope_norm_head_tail(iq, iqr, kd, n_rot, heads, n_tok, q_pos, freq_base, stream, image);
-    mat_apply(cur_in, w.proj_type, w.proj, wgt, n_embd, heads, n_tok, stream, kSiteQA);
+    if (!joined) mat_apply(cur_in, w.proj_type, w.proj, wgt, n_embd, heads, n_tok, stream, kSiteQA);
     scale_k<<<grid_for((long long) heads * n_tok), kBlock, 0, s>>>(
         wgt, 1.f / std::sqrt((float) (kd * heads)), (long long) heads * n_tok);
 

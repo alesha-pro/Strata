@@ -27,6 +27,7 @@
 #include <string>
 
 #include "own/act_quant.cuh"
+#include "../compact.hpp"
 #include "own/lowbit.hpp"
 
 namespace strata::hy4_flash::own {
@@ -309,6 +310,40 @@ __device__ __forceinline__ float butterfly1(float v) {
     return v;
 }
 
+// Virtual concatenation avoids repacking resident GGUF tensors. Every warp
+// uses the normal MMVQ reduction and writes directly to the consumer layout.
+template<int Type, int NC>
+__global__ void concat_k(const char* a, int na, float* ya, const char* b, int nb, float* yb,
+                         const char* x, int width, int tokens, size_t pitch) {
+    int row = blockIdx.x * kWarpsPerBlock + threadIdx.x / 32;
+    if (row >= na + nb) return;
+    const bool second = row >= na;
+    if (second) row -= na;
+    const int stride = second ? nb : na;
+    float* out = second ? yb : ya;
+    const int lane = threadIdx.x & 31;
+    const size_t bytes = (width / WType<Type>::kBlockElems) * WType<Type>::kBlockBytes;
+    const char* w[1] = {(second ? b : a) + row * bytes};
+    float acc[1][NC] = {};
+    row_dot<Type, NC, 1>(w, width, row_dsz(width), x, pitch, tokens, lane, acc);
+#pragma unroll
+    for (int t = 0; t < NC; ++t) {
+        const float v = butterfly1(acc[0][t]);
+        if (lane == 0 && t < tokens) out[t * stride + row] = v;
+    }
+}
+
+template<int Type>
+void concat_launch(const void* a, int na, float* ya, const void* b, int nb, float* yb,
+                   const void* x, int width, int tokens, void* stream) {
+    const int grid = (na + nb + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    const auto kernel = tokens == 1 ? concat_k<Type, 1> : tokens <= 2 ? concat_k<Type, 2> :
+                        tokens <= 4 ? concat_k<Type, 4> : concat_k<Type, 8>;
+    kernel<<<grid, kBlockThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const char*>(a), na, ya, static_cast<const char*>(b), nb, yb,
+        static_cast<const char*>(x), width, tokens, act_row_size(width));
+}
+
 struct DArgs {
     const char* w0;
     size_t ws0;
@@ -547,6 +582,16 @@ std::size_t mmvq_weight_bytes(int type, int n_in, int n_out) {
             if (n_in % block_elems(type) != 0) throw std::invalid_argument("mmvq_weight_bytes: n_in is not a whole number of blocks");
             return (std::size_t) (n_in / block_elems(type)) * block_bytes(type) * (std::size_t) n_out;
         default: throw std::invalid_argument("mmvq_weight_bytes: unsupported weight type " + std::to_string(type));
+    }
+}
+
+void mmvq_concat(int type, const void* a, int na, float* ya, const void* b, int nb, float* yb,
+                 const void* x, int width, int tokens, void* stream) {
+    switch (type) {
+        case kTypeQ8_0: return concat_launch<kTypeQ8_0>(a, na, ya, b, nb, yb, x, width, tokens, stream);
+        case kTypeQ4_K: return concat_launch<kTypeQ4_K>(a, na, ya, b, nb, yb, x, width, tokens, stream);
+        case kTypeQ6_K: return concat_launch<kTypeQ6_K>(a, na, ya, b, nb, yb, x, width, tokens, stream);
+        default: throw std::invalid_argument("mmvq_concat: unsupported type");
     }
 }
 

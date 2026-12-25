@@ -197,6 +197,19 @@ bool DenseGemm::init_external(void* stream, void* wscratch, std::int64_t wscratc
     return true;
 }
 
+bool DenseGemm::joined(const std::uint16_t* x16, int type, const void* a, int na, const void* b, int nb,
+                       float* y, int tokens, int width) {
+    Impl& s = *p_;
+    const int rows = na + nb;
+    if (!s.h || !x16 || !dequant_supported(type) || s.scratch_elems < int64_t(rows) * width) return false;
+    if (!dequant_f16(type, a, 0, na, width, s.scratch, s.stream) ||
+        !dequant_f16(type, b, 0, nb, width, s.scratch + int64_t(na) * width, s.stream)) return false;
+    const float one = 1.f, zero = 0.f;
+    return cublasGemmEx(s.h, CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, width, &one,
+                        s.scratch, CUDA_R_16F, width, x16, CUDA_R_16F, width, &zero,
+                        y, CUDA_R_32F, rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
+}
+
 bool DenseGemm::native(const std::uint16_t* x16, int type, const void* w, float* y, int T, std::int64_t n_out, std::int64_t n_in) {
     Impl& s = *p_;
     if (s.h == nullptr || x16 == nullptr || w == nullptr || y == nullptr || T <= 0 || n_out <= 0 || n_in <= 0) return false;

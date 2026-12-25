@@ -30,7 +30,9 @@ void gather_slice(const float* src, float* out, int src_head_dim, int off, int n
 std::size_t mla_project_scratch_bytes(int n_embd, int q_lora, int kv_lora, int qk_head, int n_rot,
                                       int n_head, int n_tok);
 
+struct KvCache;
 struct MlaProjected {
+    bool appended = false;      ///< direct Q8 append, kv_cmpr and k_pe unused
     float* q = nullptr;         ///< [qk_head * n_head, nt]; each head's nope part at offset 0, rope at `nope`
     float* q_pe = nullptr;      ///< [n_rot, n_head, nt], roped
     float* kv_cmpr = nullptr;   ///< [kv_lora, nt], normed
@@ -46,7 +48,8 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
                  int n_embd, int q_lora, int kv_lora, int qk_head, int n_rot, int n_head, int n_tok,
                  const int32_t* positions, float rms_eps, float rope_base, void* scratch, MlaProjected& out,
                  const MatIn& cur_in,
-                 void* stream, ImageRope image = {});
+                 void* stream, ImageRope image = {}, KvCache* cache = nullptr, int layer = -1,
+                 const int32_t* append_at = nullptr);
 
 /// Absorb the per-head key projection into the query before scoring compressed keys.
 struct MlaPerQuery {

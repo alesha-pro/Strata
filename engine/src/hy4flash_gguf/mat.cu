@@ -1,3 +1,4 @@
+#include "compact.hpp"
 // src/hy4flash_gguf/mat.cu - see include/strata/hy4flash_gguf/mat.hpp.
 #include "strata/hy4flash_gguf/mat.hpp"
 #include "teacher_fp32.hpp"
@@ -487,6 +488,24 @@ static bool mat_sgemm(MatCtx* mc, const float* w, const float* x, float* y, std:
                       std::int64_t n_out, int T, void* stream, bool allow_tf32);
 
 #include "teacher_product.inc"
+
+bool compact_projections() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_HY41_COMPACT_MLA");
+        return v && std::atoi(v) != 0;
+    }();
+    return enabled && !teacher_fp32;
+}
+
+bool concat_prompt(const MatIn& input, int type, const void* a, int na, const void* b, int nb,
+                   float* tmp, int width, int tokens, void* stream) {
+    auto* mc = input.mc;
+    if (!mat_gemm_path(mc, tokens, kSiteQA) || !mat_gemm_path(mc, tokens, kSiteKVA) ||
+        mc->stream != stream || (mc->q8 && dense_mmq_on() &&
+        (MMQ::dense_fits(type, na, width) || MMQ::dense_fits(type, nb, width)))) return false;
+    const auto* x16 = input.f16 ? input.f16 : prep(mc, input.f32, width, tokens, stream);
+    return x16 && mc->gemm->joined(x16, type, a, na, b, nb, tmp, tokens, width);
+}
 
 void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int64_t n_in,
                std::int64_t n_out, int T, void* stream, unsigned site) {

@@ -7,6 +7,7 @@
 
 #include "strata/hy4flash_gguf/mat.hpp"
 #include "teacher_fp32.hpp"
+#include "compact.hpp"
 #include "strata/hy4flash_gguf/prefill_moe.hpp"
 #include "pgemm/prompt_gemm.hpp"
 
@@ -113,6 +114,8 @@ __device__ __forceinline__ float warp_max_f(float v) {
     for (int m = 16; m; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, m, 32));
     return v;
 }
+
+#include "compact_kv.cuh"
 
 /// Rotate adjacent pairs using the CUDA RoPE angle calculation.
 template<bool Picture, bool Teacher = false>
@@ -378,7 +381,7 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
                  int q_lora, int kv_lora, int qk_head, int n_rot, int n_head, int n_tok,
                  const int32_t* positions, float rms_eps, float rope_base, void* scratch, MlaProjected& out,
                  const MatIn& cur_in,
-                 void* stream, ImageRope image) {
+                 void* stream, ImageRope image, KvCache* cache, int layer, const int32_t* append_at) {
     if (cur == nullptr || wq_a == nullptr || wq_b == nullptr || wkv_a_mqa == nullptr || q_a_norm == nullptr ||
         kv_a_norm == nullptr || positions == nullptr || scratch == nullptr || stream == nullptr)
         throw std::invalid_argument("mla_project: a stream and non-null buffers");
@@ -407,7 +410,21 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
     MatIn cur_im = cur_in;
     if (cur_im.q8 == nullptr)
         cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteQA);
-    mat_apply(cur_im, wq_a_type, wq_a, out.q_resid, n_embd, q_lora, n_tok, stream, kSiteQA);
+    const int kv_width = kv_lora + n_rot;
+    const bool compact = compact_projections() && !cur_in.packed_draft;
+    bool joined = false;
+    if (compact && cur_in.q8 && wq_a_type == wkv_a_mqa_type) {
+        joined = concat_decode(wq_a_type, wq_a, q_lora, out.q_resid, wkv_a_mqa, kv_width,
+                               kv_pe, cur_im, n_embd, n_tok, stream);
+        if (!joined && n_tok > gemm_t() && q_lora + kv_width <= qk_head * n_head &&
+            concat_prompt(cur_im, wq_a_type, wq_a, q_lora, wkv_a_mqa, kv_width,
+                          out.q, n_embd, n_tok, stream)) {
+            split_prompt_k<<<n_tok, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+                out.q, q_lora, kv_width, out.q_resid, kv_pe);
+            joined = true;
+        }
+    }
+    if (!joined) mat_apply(cur_im, wq_a_type, wq_a, out.q_resid, n_embd, q_lora, n_tok, stream, kSiteQA);
     // Apply weighted RMS normalization in place (or fused with Q8_1 quantisation under opt-in glue).
     if (own::fused_glue_enabled() && (q_lora % 32) == 0) {
         own::rms_norm_quantize_act(out.q_resid, q_a_norm, out.q_resid, q8, n_tok, q_lora, rms_eps, stream);
@@ -430,7 +447,15 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
     // half, so the same Q8 - but `q8` now holds q_resid's, hence `curq` and not `q8`.
     if (cur_in.q8 == nullptr)
         cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteKVA);
-    mat_apply(cur_im, wkv_a_mqa_type, wkv_a_mqa, kv_pe, n_embd, kv_lora + n_rot, n_tok, stream, kSiteKVA);
+    if (!joined) mat_apply(cur_im, wkv_a_mqa_type, wkv_a_mqa, kv_pe, n_embd, kv_width, n_tok, stream, kSiteKVA);
+    out.appended = compact && cache && cache->q8 && layer >= 0 && layer < cache->n_blocks &&
+                   append_at && !image.axes && kv_lora == 512 && n_rot == 64 &&
+                   cache->kv_lora == kv_lora && cache->n_rot == n_rot;
+    if (out.appended) {
+        append_latent(*cache, layer, kv_pe, kv_a_norm, positions, append_at, n_tok, rms_eps, rope_base, stream);
+        out.kv_cmpr = out.k_pe = nullptr;
+        return;
+    }
     // The latent is the FIRST kv_lora channels; only it is normed. Gathered rather than normed in place
     // because the rope part shares the row and must not be touched by the norm.
     gather_slice(kv_pe, out.kv_cmpr, kv_lora + n_rot, 0, kv_lora, 1, n_tok, stream);
@@ -2436,20 +2461,7 @@ __global__ __launch_bounds__(kBlock) void add_inplace_k(float* out_,
         out[i] += add[i];
 }
 
-/// Multiply FP32 weights by the activation rows.
-__global__ __launch_bounds__(kBlock) void f32_matvec_k(const float* __restrict__ w,
-                                                       const float* x_, float* y_,
-                                                       int n_in, int n_out, int n_tok) {
-    // `w` is a weight and may be loaded before the wait; `x` is the activation the kernel in front wrote.
-    const float* STRATA_PDL_RESTRICT x = x_;
-    float* STRATA_PDL_RESTRICT y = y_;
-    pdl_trigger();
-    pdl_wait();
-    const int ot = (int) blockIdx.x;
-    const int o = ot % n_out, t = ot / n_out;
-    if (t >= n_tok) return;
-    const float* wr = w + (long long) o * n_in;
-    const float* xr = x + (long long) t * n_in;
+__device__ __forceinline__ void f32_dot(const float* wr, const float* xr, int n_in, float* dst) {
     float acc = 0.f;
     // Preserve the reference's two-value grouping in the FP32 accumulation.
     if ((n_in & 1) == 0 && ((std::uintptr_t) wr & 7) == 0 && ((std::uintptr_t) xr & 7) == 0) {
@@ -2470,8 +2482,34 @@ __global__ __launch_bounds__(kBlock) void f32_matvec_k(const float* __restrict__
     if (threadIdx.x < 32) {
         float v = threadIdx.x < kBlock / 32 ? part[threadIdx.x] : 0.f;
         v = warp_sum(v);
-        if (threadIdx.x == 0) y[(long long) t * n_out + o] = v;
+        if (threadIdx.x == 0) *dst = v;
     }
+}
+
+/// Multiply FP32 weights by the activation rows.
+__global__ __launch_bounds__(kBlock) void f32_matvec_k(const float* __restrict__ w,
+                                                       const float* x_, float* y_,
+                                                       int n_in, int n_out, int n_tok) {
+    // `w` is a weight and may be loaded before the wait; `x` is the activation the kernel in front wrote.
+    const float* STRATA_PDL_RESTRICT x = x_;
+    float* STRATA_PDL_RESTRICT y = y_;
+    pdl_trigger();
+    pdl_wait();
+    const int ot = (int) blockIdx.x;
+    const int o = ot % n_out, t = ot / n_out;
+    if (t >= n_tok) return;
+    const float* wr = w + (long long) o * n_in;
+    const float* xr = x + (long long) t * n_in;
+    f32_dot(wr, xr, n_in, y + (long long) t * n_out + o);
+}
+
+__global__ void concat_f32_k(const float* a, int na, float* ya, const float* b, int nb, float* yb,
+                             const float* x, int width) {
+    const int t = blockIdx.y, row = blockIdx.x;
+    const bool second = row >= na;
+    const int i = second ? row - na : row;
+    f32_dot((second ? b : a) + i * width, x + t * width, width,
+            (second ? yb : ya) + t * (second ? nb : na) + i);
 }
 
 /// Gather one token's column out of a [width, n_tok] block.
@@ -2596,6 +2634,18 @@ void latent_moe_route_sync_cost(double& secs, double& backlog, long& count) {
     secs = g_route_sync;
     backlog = g_route_backlog;
     count = g_route_syncs;
+}
+
+bool concat_decode(int type, const void* a, int na, float* ya, const void* b, int nb, float* yb,
+                   const MatIn& input, int width, int tokens, void* stream) {
+    if (tokens > gemm_t() || input.packed_draft) return false;
+    if (type == 0 && input.f32) {
+        concat_f32_k<<<dim3(na + nb, tokens), kBlock, 0, static_cast<cudaStream_t>(stream)>>>(
+            static_cast<const float*>(a), na, ya, static_cast<const float*>(b), nb, yb, input.f32, width);
+    } else if (own::mmvq_supported(type) && input.q8 && width % (type == 8 ? 32 : 256) == 0) {
+        own::mmvq_concat(type, a, na, ya, b, nb, yb, input.q8, width, tokens, stream);
+    } else return false;
+    return true;
 }
 
 void mat_f32(const float* w, const float* x, float* y, int n_in, int n_out, int T, void* stream) {

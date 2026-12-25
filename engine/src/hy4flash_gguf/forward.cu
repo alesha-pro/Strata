@@ -6347,7 +6347,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if (profile) profile->project.mark(stream);
         mla_project(reduced.as<float>(), qa.p, qa.type, qan.as<float>(), qb.p, qb.type, kvm.p, kvm.type,
                     kvn.as<float>(), n_embd, q_lora, kv_lora, qk_head, n_rot, n_head, nt,
-                    d_pos.as<int32_t>(), rms_eps, rope_base, p_sc.p, pj, cur_in, stream, opt.picture ? opt.picture->rope : ImageRope{});
+                    d_pos.as<int32_t>(), rms_eps, rope_base, p_sc.p, pj, cur_in, stream, opt.picture ? opt.picture->rope : ImageRope{},
+                    opt.cache, il, d_len.as<int32_t>());
         probe("mla_project");
         const bool shard_heads = wk.team && opt.cache && kv_format(*opt.cache) == kKvQ8 &&
             (peer::attention_mode() & (nt > kWindowTokens ? 1 : 2)) && !opt.picture &&
@@ -6381,7 +6382,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         int keys_format = kKvF32;
         const int32_t* kv_pos = d_pos.as<int32_t>();
         if (opt.cache != nullptr) {
-            if (!kv_cache_append_dev(*opt.cache, il, d_len.as<int32_t>(), pj.kv_cmpr, pj.k_pe, nt, err,
+            if (!pj.appended && !kv_cache_append_dev(*opt.cache, il, d_len.as<int32_t>(), pj.kv_cmpr, pj.k_pe, nt, err,
                                      stream))
                 return false;
             probe("kv_cache_append_dev");

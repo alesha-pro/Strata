@@ -39,6 +39,8 @@ public:
     bool init_external(void* stream, void* wscratch, std::int64_t wscratch_elems, void* workspace, std::size_t ws_bytes,
                        std::string& err);
     /// x16: [T][n_in] fp16 token-major. y: [T][n_out] float32. Returns false when it cannot run (type, scratch smaller than one row).
+    bool joined(const std::uint16_t* x16, int type, const void* a, int na, const void* b, int nb,
+                float* y, int tokens, int width);
     bool native(const std::uint16_t* x16, int type, const void* w, float* y, int T, std::int64_t n_out, std::int64_t n_in);
 
 private:
