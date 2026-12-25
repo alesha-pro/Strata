@@ -34,8 +34,11 @@ For four reserved devices set CUDA_VISIBLE_DEVICES=0,1,2,3 and
 STRATA_HY4_FLASH_EP=4. For AngelSlim Q3_K omit the Maya scale option.
 Set STRATA_HY4_FLASH_EP=0 or unset it to return to the single-device tier.
 Do not combine EP with the host-only reference, expert-major packing, automatic chunk size,
-borrowed prefill arena, or the single-device async/window scheduler. A failed peer mesh
-aborts the requested mode. It never silently reports single-device results as EP.
+borrowed prefill arena, or the single-device async/window scheduler. At startup
+each ordered pair must pass a peer copy and a direct 64-bit store followed by
+a system fence. A clean capability or data mismatch reports HY4_FLASH_EP_FALLBACK
+and returns to the ordinary tier. CUDA runtime errors abort the load. Require
+HY4_FLASH_EP_PROBE and HY4_FLASH_EP with the requested rank count in a benchmark.
 
 ## Placement and arithmetic
 
@@ -66,8 +69,8 @@ aborts the requested mode. It never silently reports single-device results as EP
   workers. A miss-heavy request can be slower than the resident control.
 - **Tensor split:** Attention output and shared down projections use independent
   row ranges of the quantized weight on each device for small MMVQ calls.
-  The primary keeps the original matrix for prompt GEMM. Scores, KV, other
-  dense matrices, the head, and drafter are not distributed. Set
+  The primary keeps the original matrix for prompt GEMM. By default it owns
+  attention, KV, other dense matrices, the head, and drafter. Set
   STRATA_HY4_FLASH_TP=0 to isolate EP.
 - **Prefill:** Each owner stages its cold complement once per input chunk.
   The SM86 kernel works in tiles up to 4096 rows. Partial vectors use an
@@ -85,6 +88,38 @@ aborts the requested mode. It never silently reports single-device results as EP
   is independent of the predictor. No trained weights are bundled.
 
 ## Larger prompts and verification
+
+The following experiments are independently opt-in. Unset a switch or set it
+to zero to return to ordinary EP.
+
+- STRATA_HY4_FLASH_PREFILL_PROFILE=1 records CUDA events on prompt tiles.
+  HY4_FLASH_EP_TIMING reports attention and FFN intervals. The project, index,
+  KV/attention/value and output intervals are inside attention. Routed time
+  includes transport and falls inside the FFN interval. Do not sum them twice.
+- STRATA_HY4_FLASH_EP_DSA_STAGE=1 serves tiered sparse prompts directly from
+  the recent ring until it wraps. After wrapping, one layer of compressed KV
+  is copied to GPU0 for all queries. Budget an extra 672 bytes per reserved
+  token with Q8 latent and F16 rope. Layer-major execution reuses that copy
+  across consecutive tiles of the layer.
+- STRATA_HY4_FLASH_EP_ROOT=1 sends a contiguous input packet to each peer
+  for prompts. Only GPU0 consumes the reduced latent. Each peer copies its
+  FP32 output back once. For decode, each 64-bit posted store contains a
+  float and a replay counter. Both paths accumulate ranks in ascending
+  order. Changing the number of ranks still changes the partial sums.
+  EP_ORDERED takes precedence for comparisons across different layouts.
+- STRATA_HY4_FLASH_EP_HEADS=1 shards prompt attention. Use 2 for decode
+  and verifier windows or 3 for both. Supported layers use Q8 KV, 64 sliding
+  or 32 sparse heads, and 512 latent channels. Each rank absorbs the key
+  projection, scores its query heads and applies the matching value weights.
+  Sliding attention refreshes the union of live windows on each call. Sparse
+  prompts copy the visible prefix to peer scratch. Short sparse queries read
+  primary KV directly. Tiered sparse layers stay on the primary. Budget
+  additional room on every rank for weights, KV and attention scratch.
+- STRATA_HY4_FLASH_EP_CANONICAL=1 caps tiles at 128 and permits reuse only
+  through a complete prompt tile. Mode 2 caps tiles at four, uses the
+  verifier's per-query visibility and permits reuse of generated rows.
+  These are correctness diagnostics. Check both the restored token count and
+  the complete output against a fresh request with identical input IDs.
 
 Set STRATA_HY4_FLASH_PREFILL_CHUNK=4096 to use 4096-row tiles. For a partial
 tier, STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR=1 with
