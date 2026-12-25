@@ -3621,6 +3621,7 @@ struct DenseResidency::Work {
     Buf router_fused_sc;            // dedicated zero-initialized scratch for fused single-launch router
     own::HeadScreenIndex head_screen;
     own::ShardedHead sharded_head;
+    cudaEvent_t replay_start = nullptr, replay_end = nullptr;
     void invalidate_persistent_graphs() {
         for (auto& g : persistent_graphs) {
             if (g.exec) cudaGraphExecDestroy(g.exec);
@@ -3660,6 +3661,8 @@ struct DenseResidency::Work {
         invalidate_verify_graphs();
         invalidate_persistent_graphs();
         head_screen.release();
+        if (replay_start) cudaEventDestroy(replay_start);
+        if (replay_end) cudaEventDestroy(replay_end);
         if (pinned_meta) { cudaFreeHost(pinned_meta); pinned_meta = nullptr; }
         for (cudaGraphExec_t g : attn_graph)
             if (g != nullptr) cudaGraphExecDestroy(g);
@@ -8165,6 +8168,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         wk.idx->carry = have % g.idx_kpool;
         wk.idx->valid_pos = base_pos + nt;
     }
+    static const int graph_census = [] {
+        const auto* flag = std::getenv("STRATA_HY41_GRAPH_CENSUS");
+        return flag ? std::atoi(flag) : 0;
+    }();
     if (token_capturing) {
         cudaGraph_t graph = nullptr;
         const cudaError_t ended = cudaStreamEndCapture(stream, &graph);
@@ -8178,7 +8185,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         std::size_t nodes = 0;
         cudaGraphGetNodes(graph, nullptr, &nodes);
 #if CUDART_VERSION >= 12080
-        if (const char* flag = std::getenv("STRATA_HY41_GRAPH_CENSUS"); flag && std::atoi(flag)) {
+        if (graph_census) {
             std::vector<cudaGraphNode_t> list(nodes);
             std::map<std::string, int> counts;
             if (cudaGraphGetNodes(graph, list.data(), &nodes) == cudaSuccess) {
@@ -8228,10 +8235,24 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                      std::chrono::duration<double, std::milli>(capture_end-capture_start).count(),
                      std::chrono::duration<double, std::milli>(instantiate_end-instantiate_start).count());
     }
+    // Time only replay. The existing pass drain completes both events.
+    // Host setup, prompt work, capture and logits download are excluded.
+    const bool time_graph = token_replay && graph_census >= 2;
     if (token_capturing || token_replay) {
         if (profile::active) profile::launch(whole_entry ? whole_entry->exec : pass_graph, token_capturing);
+        if (time_graph &&
+            ((!wk.replay_start && cudaEventCreate(&wk.replay_start) != cudaSuccess) ||
+             (!wk.replay_end && cudaEventCreate(&wk.replay_end) != cudaSuccess) ||
+             cudaEventRecord(wk.replay_start, stream) != cudaSuccess)) {
+            err = "forward_prefill: graph timing start failed";
+            return false;
+        }
         if (cudaGraphLaunch(whole_entry ? whole_entry->exec : pass_graph, stream) != cudaSuccess) {
             err = "forward_prefill: token graph launch failed";
+            return false;
+        }
+        if (time_graph && cudaEventRecord(wk.replay_end, stream) != cudaSuccess) {
+            err = "forward_prefill: graph timing end failed";
             return false;
         }
         if (verify_replay && !whole_entry->replay_reported) {
@@ -8264,6 +8285,14 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     if (cudaStreamSynchronize(stream) != cudaSuccess || cudaGetLastError() != cudaSuccess) {
         err = "forward_prefill: the pass did not complete on the device";
         return false;
+    }
+    if (time_graph) {
+        float elapsed = 0.f;
+        if (cudaEventElapsedTime(&elapsed, wk.replay_start, wk.replay_end) != cudaSuccess) {
+            err = "forward_prefill: graph timing unavailable";
+            return false;
+        }
+        std::fprintf(stderr, "HY41_REPLAY nt=%d position=%d gpu_ms=%.6f\n", nt, base_pos, elapsed);
     }
 #ifdef STRATA_HY41_SM86_MOE
     if (wk.hybrid && !wk.hybrid->finish(err)) { logits_out.clear(); return false; }

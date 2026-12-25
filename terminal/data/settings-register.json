@@ -17205,7 +17205,7 @@
    "doc_mentions": [],
    "status": "research",
    "owner": "hy4-flash",
-   "note": "Print a kernel histogram after whole-pass graph capture on CUDA 12.8 or newer. Disable when measuring graph setup time.",
+   "note": "Print a kernel histogram after whole-pass graph capture on CUDA 12.8 or newer. Set to 2 for CUDA event time per graph replay. Disable when measuring graph setup time.",
    "retire_after": "",
    "retired_in": ""
   },
