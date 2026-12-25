@@ -7,7 +7,8 @@ namespace strata::hy4_flash {
 struct MlaPerQuery;
 namespace peer {
 
-// 1 = prompt, 2 = decode/verify, 3 = both. The unsharded paths retain their
+// 1 = prompt, 2 = decode/verify, 3 = both. Add 4 to shard QB and RoPE.
+// The unsharded paths retain their
 // original kernel selection and graph layout.
 inline int attention_mode() {
     static const int mode = [] {
@@ -31,6 +32,11 @@ struct AttentionTile {
     // Contiguous linear Q8 rows already present on every peer, in this
     // layer of this superchunk. No reuse across calls or graph replays.
     int resident_rows = 0;
+    // Optional 1024-wide normalized latent and the global QB matrix.
+    const void* qb = nullptr;
+    const void* latent = nullptr;
+    int qt = 0;
+    float rope_base = 0;
 };
 
 } // namespace peer

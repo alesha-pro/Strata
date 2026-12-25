@@ -42,6 +42,10 @@ struct MlaProjected {
     float* q_resid = nullptr;   ///< [q_lora, nt]; kept because the indexer reads it too
     /// Reuse wq_b's quantized query residual for the indexer's query projection.
     const void* q_resid_q8 = nullptr;
+    // When requested and supported, leave QB and RoPE to the head owners.
+    // The staged input is valid through this layer's attention call.
+    bool peer_query = false;
+    const uint16_t* peer_query_f16 = nullptr;
 };
 
 /// Share the staged activation across projections that consume the same hidden state.

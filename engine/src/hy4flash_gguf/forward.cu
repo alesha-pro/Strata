@@ -6914,7 +6914,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             profile::start("qkv_a_proj", stream, 2. * nt * weights);
         }
         // Peer staging uses physical positions and cannot convey per-query ancestor masks.
-        const bool shard_heads = !opt.ragged && !tree_mask && wk.team && opt.cache && kv_format(*opt.cache) == kKvQ8 &&
+        const bool shard_heads = !teacher_fp32 && !opt.ragged && !tree_mask && wk.team && opt.cache && kv_format(*opt.cache) == kKvQ8 &&
             (peer::attention_mode() & (nt > kWindowTokens ? 1 : 2)) && !opt.picture &&
             (n_head == 32 || n_head == 64) && kv_lora == 512 && n_rot == 64 &&
             qk_head == 256 && nope == 192 && v_head == 256 &&
@@ -6922,6 +6922,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             (window ? opt.cache->is_swa_ring(il) : !opt.cache->is_dsa_tiered(il)) &&
             !opt.on_attn && !opt.teacher_state && !opt.poison_scratch;
         MlaProjected pj{};
+        pj.peer_query = shard_heads && (peer::attention_mode() & 4) && q_lora == 1024 &&
+            (nt <= kGemmT || nt >= 128) && (qb.type == 8 || qb.type == 12 || qb.type == 14) &&
+            own::mmvq_supported(qb.type);
         if (profile) profile->project.mark(stream);
         mla_project(reduced.as<float>(), qa.p, qa.type, qan.as<float>(), qb.p, qb.type, kvm.p, kvm.type,
                     kvn.as<float>(), n_embd, q_lora, kv_lora, qk_head, n_rot, n_head, nt,
@@ -7302,7 +7305,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                              window, attn_ring_mask, pj.q, pj.q_pe, sinks.as<float>(), kb.p, vb.p,
                              keys, keys_pe, kb.type, vb.type, d_pos.as<int32_t>(), attn_kv_pos,
                              attn_d_n_kv, attn_sel, n_sel, max_sel, attn_kv_pos_linear,
-                             attn_sel_is_slots, pq_merged ? &pq_meta : nullptr, kqv.as<float>(), resident}, stream);
+                             attn_sel_is_slots, pq_merged ? &pq_meta : nullptr, kqv.as<float>(), resident,
+                             pj.peer_query ? qb.p : nullptr, pj.peer_query_f16 ?
+                                 static_cast<const void*>(pj.peer_query_f16) : pj.q_resid_q8,
+                             qb.type, rope_base}, stream);
             if (g_layer_major) g_layer_major->peer_head_end = append ? attn_n_kv : 0;
         } else if (pq_merged) {
             // Every query's own count comes from pq_meta; n_kv is the largest of them.

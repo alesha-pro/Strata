@@ -437,7 +437,11 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
     out.q_resid_q8 = cur_in.q8 != nullptr ? q8 : nullptr;
     MatIn qr = mat_staged(cur_in.mc, out.q_resid, q8, q_lora, n_tok, stream, kSiteQB);
     qr.packed_draft = cur_in.packed_draft;
-    mat_apply(qr, wq_b_type, wq_b, out.q, q_lora, qk_head * n_head, n_tok, stream, kSiteQB);
+    out.peer_query = out.peer_query && (n_tok > kGemmT ? qr.f16 != nullptr :
+        out.q_resid_q8 != nullptr && !mat_gemm_path(cur_in.mc, n_tok, kSiteQB));
+    out.peer_query_f16 = out.peer_query ? qr.f16 : nullptr;
+    if (!out.peer_query)
+        mat_apply(qr, wq_b_type, wq_b, out.q, q_lora, qk_head * n_head, n_tok, stream, kSiteQB);
 
     // The rope half is channels [qk_head - n_rot, qk_head) of each head. Gathered contiguous first, which is
     // the shape the reference's roped view comes out as.
@@ -445,8 +449,8 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
     out.appended = compact && cache && cache->q8 && layer >= 0 && layer < cache->n_blocks &&
                    append_at && !image.axes && kv_lora == 512 && n_rot == 64 &&
                    cache->kv_lora == kv_lora && cache->n_rot == n_rot;
-    out.nope_q8 = out.appended && nope == 192 && n_tok <= 8 ? absorb_q8 : nullptr;
-    if (!out.nope_q8)
+    out.nope_q8 = !out.peer_query && out.appended && nope == 192 && n_tok <= 8 ? absorb_q8 : nullptr;
+    if (!out.peer_query && !out.nope_q8)
         rope_norm(out.q, out.q_pe, n_rot, n_rot, n_head, n_tok, positions, rope_base, stream, qk_head, nope, image);
 
     // ---- kv: one projection giving the latent and the rope part side by side. The same `cur` as the q

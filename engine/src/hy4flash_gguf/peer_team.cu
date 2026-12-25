@@ -110,6 +110,7 @@ struct Rank : Arena {
     std::map<std::pair<int,bool>, void*> projections;
     std::unique_ptr<pgemm::DenseGemm> wo;
     std::map<int, uint8_t*> wo_weights;
+    std::map<int, uint8_t*> qb_weights;
     std::map<int, char*> head_weights;
     std::pair<char*, size_t> head_work{}, head_kv{};
     cudaEvent_t sent{}, gathered{};
@@ -256,6 +257,7 @@ template<int R> class Group final : public Team {
     // Keep packet banks and replay epochs independent across the layouts.
     Mailbox<R> box[R]{}, small_box[R]{};
     int reported_heads = 0;
+    bool reported_wo = false;
     bool ordered = false;
     bool mapped_checks = false;
     bool root = false;
@@ -1325,12 +1327,28 @@ public:
         join(main);
     }
 
+    // QB and WO run sequentially and share the same rank-local GEMM arena.
+    void prepare_gemm(Rank& r) {
+        if (r.wo) return;
+        constexpr size_t elems = 3072*16384, workspace = 32u << 20;
+        auto* tmp = r.template alloc<uint16_t>(elems);
+        auto* ws = r.template alloc<char>(workspace);
+        r.wo = std::make_unique<pgemm::DenseGemm>();
+        std::string err;
+        if (!r.wo->init_external(r.stream, tmp, elems, ws, workspace, err))
+            throw std::runtime_error("EP projection: " + err);
+    }
+
     void attend(const AttentionTile& x, void* stream) override {
         Restore restore;
         const auto main = static_cast<cudaStream_t>(stream);
         const int h = x.heads / R, m = x.rows, ne = h * m;
         const auto kb = x.kt == 30 ? 192*512*2ull : own::mmvq_weight_bytes(x.kt,192,512);
         const auto vb = x.vt == 30 ? 512*256*2ull : own::mmvq_weight_bytes(x.vt,512,256);
+        const size_t qb = x.qb ? own::mmvq_weight_bytes(x.qt,1024,h*256) : 0;
+        const bool gemm = m > kGemmT;
+        if (x.qb && (!x.latent || !qb || (gemm && !pgemm::dequant_supported(x.qt))))
+            throw std::invalid_argument("EP query projection");
         if (m > tile || !kb || !vb || h*576 > picks*dim ||
             (x.resident_rows && (x.ring || m <= window || x.slots || x.resident_rows < 0 ||
                                  x.resident_rows != x.n_kv-m)) ||
@@ -1340,6 +1358,7 @@ public:
         const size_t scratch = std::max(mla_absorb_scratch_bytes(192,m,h),
             mla_attention_scratch_bytes(512,256,h,m,x.stride,x.max_sel,x.pq != nullptr,x.window));
         HeadPackets<R> packets{};
+        ProjectionInputs<R> residuals{};
         // Temporary query slices fit in the otherwise idle routed parts.
         // Preserve prior allocations referenced by already captured graphs.
         for (int g = R-1; g >= 0; --g) {
@@ -1352,7 +1371,17 @@ public:
                 buffer.second = absorbed + scratch;
                 buffer.first = r.template alloc<char>(buffer.second);
             }
+            if (qb && gemm) prepare_gemm(r);
             if (!g) continue;
+            if (qb) {
+                residuals.remote[g-1] = reinterpret_cast<uint4*>(r.input);
+                auto& image = r.qb_weights[x.block];
+                if (!image) {
+                    image = r.template alloc<uint8_t>(qb);
+                    check(cudaMemcpyPeerAsync(image,g,static_cast<const uint8_t*>(x.qb)+g*qb,
+                                              0,qb,r.stream), "EP query weights");
+                }
+            }
             const size_t rows = x.ring ? x.ring+1 : m > window ? x.stride : 0;
             const size_t bytes = rows * (x.ring ? 672 : 672 + sizeof(int32_t));
             if (bytes > r.head_kv.second) {
@@ -1368,9 +1397,17 @@ public:
                 check(cudaMemcpyPeerAsync(w+h*kb,g,static_cast<const char*>(x.vb)+g*h*vb,0,h*vb,r.stream), "EP value weights");
             }
         }
-        const int vectors = x.heads*m*64;
-        scatter_queries<R><<<(vectors+255)/256,256,0,main>>>(packets,
-            reinterpret_cast<const float4*>(x.query),reinterpret_cast<const float4*>(x.rope),x.heads,m);
+        if (qb) {
+            // A single 1024-element row replaces up to 64 projected FP32
+            // heads and their rotary channels. r.input is idle until MoE.
+            static_assert(1024 * 2 <= dim * sizeof(float));
+            const int n = int((gemm ? size_t(2048)*m : own::act_size(1024,m))/sizeof(uint4));
+            publish_projection<R><<<(n+255)/256,256,0,main>>>(residuals,static_cast<const uint4*>(x.latent),n);
+        } else {
+            const int vectors = x.heads*m*64;
+            scatter_queries<R><<<(vectors+255)/256,256,0,main>>>(packets,
+                reinterpret_cast<const float4*>(x.query),reinterpret_cast<const float4*>(x.rope),x.heads,m);
+        }
         if (x.ring) {
             scatter_window<R><<<((m+x.window-1)*42+255)/256,256,0,main>>>(packets,
                 static_cast<const uint4*>(x.lat), static_cast<const uint4*>(x.pe), x.pos,x.window,m,x.ring);
@@ -1387,6 +1424,17 @@ public:
             auto* qa = reinterpret_cast<float*>(buf);
             void* sc = buf + absorbed;
             float* y = packets.rope[g] + 64*ne;
+            if (qb) {
+                const void* weights = g ? r.qb_weights.at(x.block) : x.qb;
+                const void* qr = g ? r.input : x.latent;
+                if (gemm) {
+                    if (!r.wo->native(static_cast<const uint16_t*>(qr),x.qt,weights,packets.q[g],m,h*256,1024))
+                        throw std::runtime_error("EP query projection GEMM");
+                } else {
+                    own::mmvq(x.qt,weights,qr,packets.q[g],1024,h*256,m,s);
+                }
+                rope_norm(packets.q[g],packets.rope[g],64,64,h,m,x.pos,x.rope_base,s,256,192);
+            }
             // Per-query head indices start at zero on every shard. The
             // same prefix of the original metadata describes that layout.
             mla_absorb(packets.q[g], k, x.kt, 256,192,512,h,m,qa,sc,s,x.pq);
@@ -1426,8 +1474,8 @@ public:
         join(main);
         const int bit = 1 << (int(x.window != 0)*2 + int(m <= window));
         if (!(reported_heads & bit)) {
-            std::fprintf(stderr, "HY4_FLASH_EP_HEADS block=%d rows=%d heads=%d local=%d ring=%d\n",
-                         x.block,m,x.heads,h,x.ring);
+            std::fprintf(stderr, "HY4_FLASH_EP_HEADS block=%d rows=%d heads=%d local=%d ring=%d qb=%d\n",
+                         x.block,m,x.heads,h,x.ring,int(qb != 0));
             reported_heads |= bit;
         }
     }
@@ -1449,18 +1497,11 @@ public:
         for (int g = R-1; g >= 0; --g) {
             select(g);
             auto& r = a[g];
-            if (!r.wo) {
-                // The complete matrix is needed on every peer. Only activations
-                // for this rank's contiguous token interval cross the link.
-                constexpr size_t elems = 3072*16384, workspace = 32u << 20;
-                auto* tmp = r.template alloc<uint16_t>(elems);
-                auto* ws = r.template alloc<char>(workspace);
-                r.wo = std::make_unique<pgemm::DenseGemm>();
-                std::string err;
-                if (!r.wo->init_external(r.stream, tmp, elems, ws, workspace, err))
-                    throw std::runtime_error("EP output projection: " + err);
-                if (!g) std::fprintf(stderr, "HY4_FLASH_EP_WO ranks=%d rows=%d\n", R, rows);
+            if (!g && !reported_wo) {
+                std::fprintf(stderr, "HY4_FLASH_EP_WO ranks=%d rows=%d\n", R, rows);
+                reported_wo = true;
             }
+            prepare_gemm(r);
             const int start = rows*g/R, count = rows*(g+1)/R - start;
             const auto* x = input + start*in;
             auto* y = output + start*cols;

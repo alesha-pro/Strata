@@ -4,6 +4,7 @@
 #include "peer_plan.hpp"
 #include "peer_reduce.cuh"
 #include "peer_attention.hpp"
+#include "pgemm/dense_gemm.hpp"
 #include "strata/hy4flash_gguf/attention.hpp"
 #include "strata/hy4flash_gguf/indexer.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
@@ -109,6 +110,7 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
     };
     auto* k = matrix(192,512);
     auto* v = matrix(512,256);
+    auto* qb = matrix(1024,256);
     std::vector<uint8_t> lat(stride*544);
     std::vector<__half> pe(stride*64);
     std::vector<float> sink(heads);
@@ -129,8 +131,8 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
     auto* kp = gpu(stride, positions.data());
     // Prime a 128-row prefix with a deliberately invalid tail. Append a
     // second tile and then replace the prefix as a fresh request would.
-    for (int pass = window ? 2 : 0; pass < 4; ++pass) {
-        const int m = pass == 3 ? 8 : 128;
+    for (int pass = window ? 2 : 0; pass < 6; ++pass) {
+        const int m = pass == 3 || pass == 5 ? 8 : 128;
         const int live = pass == 0 ? m : stride;
         if (pass == 0) {
             check(cudaMemsetAsync(dl + m*544,0xff,m*544,stream), "poison tail");
@@ -156,6 +158,35 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
         for (int i=0; i<m; ++i) { pos[i]=live-m+i; len[i]=pos[i]+1; }
         for (int i=0; i<ne; ++i) groups[i] = i/m;
         auto* at = gpu(m, pos.data());
+        void* residual = nullptr;
+        if (pass >= 4) {
+            std::vector<float> in(1024*m);
+            for (auto& f : in) f = scalar();
+            if (m == 8) {
+                auto* raw = gpu(in.size(),in.data());
+                residual = gpu<char>(own::act_size(1024,m));
+                own::quantize_act(raw,residual,1024,m,stream);
+                own::mmvq(8,qb,residual,dq,1024,heads*256,m,stream);
+                check(cudaFree(raw),"free query input");
+            } else {
+                std::vector<__half> half(in.size());
+                for (size_t i=0; i<in.size(); ++i) half[i] = __float2half(in[i]);
+                auto* image = gpu(in.size(),half.data());
+                residual = image;
+                constexpr size_t elems = 1024*16384, workspace = 32u << 20;
+                auto* tmp = gpu<uint16_t>(elems);
+                auto* ws = gpu<char>(workspace);
+                pgemm::DenseGemm gemm;
+                std::string err;
+                if (!gemm.init_external(stream,tmp,elems,ws,workspace,err) ||
+                    !gemm.native(reinterpret_cast<const uint16_t*>(image),8,qb,dq,m,heads*256,1024))
+                    throw std::runtime_error("query reference GEMM: " + err);
+                check(cudaStreamSynchronize(stream),"query reference");
+                check(cudaFree(tmp),"free weights");
+                check(cudaFree(ws),"free workspace");
+            }
+            rope_norm(dq,dr,64,64,heads,m,at,10000.f,stream,256,192);
+        }
         auto* ends = gpu(m, len.data());
         auto* map = gpu(ne, groups.data());
         MlaPerQuery meta{ends, map};
@@ -167,7 +198,8 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
         check(cudaMemcpyAsync(ref.data(),out,ref.size()*4,cudaMemcpyDeviceToHost,stream), "heads reference");
         check(cudaMemsetAsync(out,0xff,got.size()*4,stream), "heads poison");
         team.attend({heads,heads,m,live,stride,window,ring,dq,dr,ds,k,v,dl,dp,8,8,
-                     at,kp,nullptr,nullptr,0,0,true,false,pq,out,pass==1 ? m : 0},stream);
+                     at,kp,nullptr,nullptr,0,0,true,false,pq,out,pass==1 ? m : 0,
+                     residual ? qb : nullptr,residual,8,10000.f},stream);
         check(cudaMemcpyAsync(got.data(),out,got.size()*4,cudaMemcpyDeviceToHost,stream), "heads result");
         check(cudaStreamSynchronize(stream), "heads join");
         float delta = 0;
@@ -177,9 +209,10 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
         }
         std::printf("heads=%d T=%d window=%d live=%d pass=%d max_abs=%g\n",heads,m,window,live,pass,delta);
         if (delta != 0) throw std::runtime_error("peer head mismatch with fixed split count");
+        if (residual) check(cudaFree(residual),"free query image");
         for (void* p : std::vector<void*>{dq,dr,qa,out,sc,at,ends,map}) check(cudaFree(p), "free");
     }
-    for (void* p : std::vector<void*>{k,v,dl,dp,ds,kp}) check(cudaFree(p), "free");
+    for (void* p : std::vector<void*>{k,v,qb,dl,dp,ds,kp}) check(cudaFree(p), "free");
 }
 
 static void check_growth(cudaStream_t stream) {
