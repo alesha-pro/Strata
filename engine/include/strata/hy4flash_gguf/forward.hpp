@@ -115,6 +115,8 @@ struct ForwardOptions {
     // Same row selection as logits. The buffer must outlive any captured graph.
     float* hidden_out = nullptr;
     bool hidden_all_rows = false;
+    /// True for generated input, never for a one-token tail of a reused prompt.
+    bool answer_decode = false;
     bool speculative = false;
     bool decode_equivalent = false; // preserve single-column projection arithmetic in verify windows
     // Opt-in sampler adapter: return synchronized device logits instead of D2H.

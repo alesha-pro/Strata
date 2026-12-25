@@ -1,0 +1,58 @@
+#pragma once
+#include "strata/hy4flash_gguf/cpu_experts.hpp"
+#include <memory>
+#include <vector>
+
+namespace strata::hy4_flash::smart {
+
+// Capturable dispatch. The attention-only test binaries do not link a CPU
+// pool, so the call site depends on this narrow interface only.
+struct Runner {
+    virtual void run(int block, const float* input, const int32_t* ids, const float* weights,
+                     float* parts, float* latent, int tokens, void* stream) const = 0;
+    virtual ~Runner() = default;
+};
+
+struct Weights {
+    int block = 0;
+    cpu::NativeFmt fmt;
+    const uint8_t* plane[3] = {};
+    std::shared_ptr<const void> locked;  // optional aligned copy shared across all blocks
+};
+// Called on model load, before READY, so pinning does not delay the first decode row.
+void lock_planes(std::vector<Weights>& layers);
+struct Config {
+    int pin_pct=50, min_picks=2, moves=8;
+    int peer=-1;
+    size_t peer_bytes=0;
+    bool freeze=false, locked_ram=false, pinned_source=false;
+    std::string profile, save_profile;
+};
+struct Stats {
+    uint64_t layers=0, picks=0, hits=0, pinned_hits=0, peer_hits=0;
+    uint64_t jobs=0, cpu_ns=0, return_bytes=0, moves=0, evictions=0, dma_bytes=0;
+    uint64_t unique=0, committed=0, seed_bytes=0, peer_bytes=0;
+    int capacity=0, resident=0;
+};
+
+// Owns its peer allocation and service threads. The caller retains the
+// primary VRAM arena, CPU pool and host weights until after destruction.
+class SmartExpertCache final : public Runner {
+public:
+    SmartExpertCache(const std::vector<Weights>& layers, void* arena, size_t bytes,
+                     CpuExperts& cpu, const Config& config);
+    ~SmartExpertCache() override;
+    SmartExpertCache(const SmartExpertCache&)=delete;
+    SmartExpertCache& operator=(const SmartExpertCache&)=delete;
+    void run(int block, const float* input, const int32_t* ids, const float* weights,
+             float* parts, float* latent, int tokens, void* stream) const override;
+    // After synchronization of the caller's inference stream.
+    bool check(std::string& error) const;
+    Stats stats() const;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+bool enabled();
+Config config_from_env();
+} // namespace strata::hy4_flash::smart

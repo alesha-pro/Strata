@@ -51,7 +51,7 @@ struct Hy4FlashWindowExecutor {
 
 void window_fail(const char* why) {
     if(!window_exec.failed.exchange(1))std::fprintf(stderr,"HY4_FLASH_WINDOW_ERROR %s\n",why);
-    for(auto& a:window_exec.layers)if(a)flag_store(&a->host->error,1);
+    for(auto& a:window_exec.layers)if(a && a->host)flag_store(&a->host->error,1);
 }
 bool drain_window() {
     if(!window_exec.worker.joinable())return true;

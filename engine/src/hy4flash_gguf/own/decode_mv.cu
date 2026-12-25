@@ -27,6 +27,7 @@
 #include <string>
 
 #include "own/act_quant.cuh"
+#include "own/lowbit.hpp"
 
 namespace strata::hy4_flash::own {
 namespace {
@@ -531,6 +532,11 @@ void mmvq_set_rows_per_warp(int r) { g_rows_override.store(r, std::memory_order_
 bool mmvq_supported(int type) noexcept { return type == kTypeQ8_0 || type == kTypeQ4_K || type == kTypeQ6_K; }
 
 std::size_t mmvq_weight_bytes(int type, int n_in, int n_out) {
+    // The smart lane uses indexed products not served by dense mmvq.
+    if (const int bytes=lowbit::bytes(type)) {
+        if (n_in%256) throw std::invalid_argument("low-bit expert: incomplete superblock");
+        return size_t(n_in/256)*bytes*n_out;
+    }
     switch (type) {
         case kTypeF32: return (std::size_t) n_in * n_out * 4;
         case kTypeF16:

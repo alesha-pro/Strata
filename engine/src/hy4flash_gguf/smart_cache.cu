@@ -1,0 +1,516 @@
+// The trunk graph owns slot visibility. A CPU worker services the current
+// misses and one independent DMA worker per GPU fills spare slots for later
+// requests. None of them calls a CUDA API from a graph host callback.
+#include "strata/hy4flash_gguf/smart_cache.hpp"
+#include "strata/hy4flash_gguf/cpu/pool.hpp"
+#include "strata/platform/cpu_relax.hpp"
+#include "own/device.hpp"
+#include "own/smart_kernels.cuh"
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <mutex>
+#include <thread>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
+namespace strata::hy4_flash::smart {
+namespace {
+using Clock = std::chrono::steady_clock;
+void cuda_ok(cudaError_t status) {
+    if (status!=cudaSuccess) throw std::runtime_error(std::string("smart cache: ")+cudaGetErrorString(status));
+}
+int option(const char* key, int fallback, int max) {
+    const char* text=std::getenv(key);
+    if (!text || !*text) return fallback;
+    char* end=nullptr;
+    const long value=std::strtol(text,&end,10);
+    if (*end || value<0 || value>max) throw std::invalid_argument(std::string("bad ")+key);
+    return int(value);
+}
+size_t plane_size(const cpu::NativeFmt& f, int r) { return r==2 ? f.bytes-f.down_off : f.up_off; }
+
+// Optional, explicit RAM copy. Don't change policy on somebody else's mmap,
+// request huge pages only on our own mapping, and report mlock failures.
+struct Locked {
+    void* allocation=nullptr;
+    size_t bytes=0;
+    uint8_t* make(size_t n) {
+#if defined(__linux__)
+        const size_t align=2u<<20;
+        bytes=n+align;
+        allocation=mmap(nullptr,bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+        if (allocation==MAP_FAILED) { allocation=nullptr; throw std::runtime_error("smart host mmap failed"); }
+        auto* base=reinterpret_cast<uint8_t*>((uintptr_t(allocation)+align-1)&~(align-1));
+        return base;
+#else
+        (void)n;
+        throw std::runtime_error("smart aligned mlock storage needs Linux");
+#endif
+    }
+    void seal(uint8_t* base,size_t n) {
+#if defined(__linux__)
+        // Populate on the copy, then advise. Requesting synchronous compaction
+        // on every first touch can stall for minutes on a fragmented host.
+        if (mlock(base,n)!=0) throw std::runtime_error("smart mlock failed: check RLIMIT_MEMLOCK and available RAM");
+        const bool advised=madvise(base,n,MADV_HUGEPAGE)==0;
+        std::fprintf(stderr,"HY4_FLASH_SMART_RAM bytes=%zu locked=1 alignment=2097152 thp_advised=%d\n",n,int(advised));
+#else
+        (void)base; (void)n;
+#endif
+    }
+    ~Locked() {
+#if defined(__linux__)
+        if (allocation) munmap(allocation,bytes);
+#endif
+    }
+};
+
+struct Layer {
+    Weights host;
+    ExpertGroup gpu;
+    Policy policy;
+    Counts observations{};
+    int ordinal;
+    bool peer;
+    Layer(const Weights& w, int idx, bool remote, int slots, uint8_t* base, const Counts& counts, int pct)
+        : host(w), policy(slots,pct,counts), ordinal(idx), peer(remote) {
+        gpu.gate=base;
+        gpu.up=base+slots*w.fmt.up_off;
+        gpu.down=base+slots*w.fmt.down_off;
+        gpu.gate_stride=gpu.up_stride=w.fmt.up_off;
+        gpu.down_stride=w.fmt.bytes-w.fmt.down_off;
+    }
+};
+
+// Each layer can have at most one outstanding fill. Thus this ring, sized
+// to the number of supported layers, can never need backpressure.
+struct Move { Layer* layer=nullptr; Patch patch; };
+struct Engine {
+    int device=-1;
+    uint8_t* arena=nullptr;
+    Work* work=nullptr;
+    Mail* mail=nullptr; // mapped alias on this particular device
+    float* parts=nullptr;
+    cudaStream_t dma=nullptr, compute=nullptr;
+    uint8_t* stage=nullptr;
+    bool owns_arena=false, quit=false;
+    std::thread worker;
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::array<Move,max_blocks> ring{};
+    unsigned head=0, tail=0;
+
+    void push(Move m) {
+        std::lock_guard<std::mutex> guard(mutex);
+        if (tail-head>=ring.size()) throw std::runtime_error("smart ring overflow");
+        ring[tail++%ring.size()]=m;
+        wake.notify_one();
+    }
+    void shutdown() {
+        { std::lock_guard<std::mutex> guard(mutex); quit=true; }
+        wake.notify_all();
+        if (worker.joinable()) worker.join();
+        if (device<0) return;
+        own::DeviceGuard guard(device);
+        if (dma) { cudaStreamSynchronize(dma); cudaStreamDestroy(dma); }
+        if (compute) { cudaStreamSynchronize(compute); cudaStreamDestroy(compute); }
+        if (work) cudaFree(work);
+        if (parts) cudaFree(parts);
+        if (stage) cudaFreeHost(stage);
+        if (owns_arena && arena) cudaFree(arena);
+    }
+};
+
+void upload(Engine& engine, const Layer& layer, int id, int slot, bool initializing) {
+    // Only the startup pass can use a pageable source directly. During
+    // decode even the fallback host memcpy runs on the DMA thread.
+    const auto& w=layer.host;
+    auto* base=static_cast<const uint8_t*>(layer.gpu.gate);
+    const void* targets[]={base,layer.gpu.up,layer.gpu.down};
+    size_t pos=0;
+    for (int r=0;r<3;++r) {
+        const size_t size=plane_size(w.fmt,r);
+        auto* dst=static_cast<uint8_t*>(const_cast<void*>(targets[r]))+size_t(slot)*size;
+        const uint8_t* src=w.plane[r]+size_t(id)*size;
+        if (engine.stage && !initializing) {
+            std::memcpy(engine.stage+pos,src,size);
+            src=engine.stage+pos;
+        }
+        cuda_ok(cudaMemcpyAsync(dst,src,size,cudaMemcpyHostToDevice,engine.dma));
+        pos+=size;
+    }
+}
+} // namespace
+
+void lock_planes(std::vector<Weights>& layers) {
+    size_t bytes=0;
+    for (const auto& w:layers) {
+        if (!w.plane[0] || !w.plane[1] || !w.plane[2] || !w.fmt.bytes ||
+            w.fmt.down_off!=2*w.fmt.up_off || w.fmt.down_off>=w.fmt.bytes ||
+            w.fmt.bytes>(SIZE_MAX-bytes-(2u<<20))/experts)
+            throw std::invalid_argument("invalid smart host plane");
+        bytes+=experts*w.fmt.bytes;
+    }
+    if (!bytes) throw std::invalid_argument("empty smart host copy");
+    auto storage=std::make_shared<Locked>();
+    auto* base=storage->make(bytes);
+    auto* ptr=base;
+    auto copy=layers;
+    for (auto& w:copy) {
+        for (int r=0;r<3;++r) {
+            const auto n=plane_size(w.fmt,r)*experts;
+            std::memcpy(ptr,w.plane[r],n);
+            w.plane[r]=ptr;
+            ptr+=n;
+        }
+        w.locked=storage;
+    }
+    storage->seal(base,bytes);
+    layers.swap(copy);
+}
+
+bool enabled() {
+    static const bool on=[] {
+        const auto* v=std::getenv("STRATA_HY4_FLASH_SMART_CACHE");
+        return v && std::strcmp(v,"1")==0;
+    }();
+    return on;
+}
+
+Config config_from_env() {
+    Config c;
+    c.pin_pct=option("STRATA_HY4_FLASH_SMART_PIN_PCT",c.pin_pct,100);
+    c.min_picks=option("STRATA_HY4_FLASH_SMART_MIN_PICKS",c.min_picks,65535);
+    c.moves=option("STRATA_HY4_FLASH_SMART_MOVES",c.moves,max_blocks);
+    c.freeze=option("STRATA_HY4_FLASH_SMART_FREEZE",0,1)!=0;
+    c.locked_ram=option("STRATA_HY4_FLASH_SMART_LOCKED_RAM",0,1)!=0;
+    if (const auto* s=std::getenv("STRATA_HY4_FLASH_SMART_PROFILE")) c.profile=s;
+    if (const auto* s=std::getenv("STRATA_HY4_FLASH_SMART_SAVE_PROFILE")) c.save_profile=s;
+    c.peer=own::peer_device();
+    c.peer_bytes=size_t(option("STRATA_HY4_FLASH_SMART_PEER_GIB",c.peer>=0?22:0,512))<<30;
+    return c;
+}
+
+struct SmartExpertCache::Impl {
+    CpuExperts& cpu;
+    const Config cfg;
+    Engine primary, peer;
+    std::array<std::unique_ptr<Layer>,max_blocks> layers;
+    int count=0;
+    uint64_t round=0;
+    Mail* host=nullptr;
+    Slot* map=nullptr;
+    std::atomic<bool> stop{false};
+    std::thread service;
+    mutable std::mutex mutex;
+    std::string error;
+    Stats stats;
+    bool initialized=false;
+
+    Impl(CpuExperts& executor, const Config& config):cpu(executor),cfg(config) {}
+    ~Impl() {
+        stop.store(true);
+        if (service.joinable()) service.join();
+        primary.shutdown();
+        peer.shutdown();
+        if (map) cudaFree(map);
+        if (host) cudaFreeHost(host);
+        if (!initialized) return;
+        if (!cfg.save_profile.empty() && error.empty()) {
+            std::ofstream f(cfg.save_profile);
+            for (const auto& l:layers) if (l)
+                for (int i=0;i<experts;++i) if (l->observations[i])
+                    f<<l->host.block<<' '<<i<<' '<<l->observations[i]<<'\n';
+            f.close();
+            if (!f) std::fprintf(stderr,"HY4_FLASH_SMART_ERROR cannot save answer profile\n");
+        }
+        const auto& a=stats;
+        std::fprintf(stderr,"HY4_FLASH_SMART_STATS layers=%llu picks=%llu hits=%llu pinned=%llu peer=%llu"
+            " cpu_unique=%llu compute_ms=%.3f return_bytes=%llu scheduled=%llu committed=%llu evictions=%llu"
+            " dma_bytes=%llu seed_bytes=%llu\n",
+            (unsigned long long)a.layers,(unsigned long long)a.picks,(unsigned long long)a.hits,
+            (unsigned long long)a.pinned_hits,(unsigned long long)a.peer_hits,(unsigned long long)a.jobs,
+            double(a.cpu_ns)*1e-6,(unsigned long long)a.return_bytes,(unsigned long long)a.moves,
+            (unsigned long long)a.committed,(unsigned long long)a.evictions,(unsigned long long)a.dma_bytes,
+            (unsigned long long)a.seed_bytes);
+    }
+    void fail(const char* why) {
+        std::lock_guard<std::mutex> guard(mutex);
+        if (error.empty()) {
+            error=why;
+            std::fprintf(stderr,"HY4_FLASH_SMART_ERROR %s\n",why);
+        }
+        own::store_release(&host->error,1u);
+        stop.store(true);
+    }
+    void init_engine(Engine& e, int dev, void* arena, size_t bytes, size_t max_size) {
+        e.device=dev;
+        own::DeviceGuard guard(dev);
+        int current=-1;
+        cuda_ok(cudaGetDevice(&current));
+        if (current!=dev) throw std::runtime_error("smart GPU selection failed");
+        e.arena=static_cast<uint8_t*>(arena);
+        if (!arena) {
+            e.owns_arena=true;
+            cuda_ok(cudaMalloc(&e.arena,bytes));
+            cuda_ok(cudaMalloc(&e.parts,rows*width*sizeof(float)));
+            cuda_ok(cudaStreamCreateWithFlags(&e.compute,cudaStreamNonBlocking));
+        }
+        cuda_ok(cudaStreamCreateWithFlags(&e.dma,cudaStreamNonBlocking));
+        cuda_ok(cudaHostGetDevicePointer(reinterpret_cast<void**>(&e.mail),host,0));
+        cuda_ok(cudaMalloc(&e.work,workspace_bytes()));
+        if (!cfg.pinned_source || cfg.locked_ram)
+            cuda_ok(cudaHostAlloc(&e.stage,max_size,cudaHostAllocPortable));
+    }
+    void init(std::vector<Weights> src, void* arena, size_t bytes) {
+        if (src.empty() || !arena || !bytes || cfg.moves<0 || cfg.moves>max_blocks ||
+            cfg.min_picks<1 || cfg.min_picks>65535 || (cfg.peer>=0)!=(cfg.peer_bytes!=0) ||
+            (cfg.peer>=0 && src.size()<2)) throw std::invalid_argument("invalid smart cache configuration");
+        if (!cfg.save_profile.empty() && cfg.save_profile==cfg.profile)
+            throw std::invalid_argument("smart profile output must differ from input");
+        size_t total=0, max_size=0;
+        int last=-1;
+        for (const auto& w:src) {
+            const auto& f=w.fmt;
+            std::string why;
+            cpu::NativeFmt checked;
+            if (w.block<=last || w.block>=max_blocks || !w.plane[0] || !w.plane[1] || !w.plane[2] ||
+                f.n_embd!=width || f.n_ff!=width || f.had_gu || f.had_d ||
+                !CpuExperts::make_format(f.gu_type,f.d_type,width,width,f.swiglu_clamp,checked,why) ||
+                checked.up_off!=f.up_off || checked.down_off!=f.down_off || checked.bytes!=f.bytes)
+                throw std::invalid_argument("invalid smart layer or weight geometry");
+            last=w.block;
+            total+=f.bytes;
+            max_size=std::max(max_size,f.bytes);
+        }
+        count=int(src.size());
+        std::vector<Counts> profile(last+1);
+        if (!cfg.profile.empty()) {
+            std::ifstream stream(cfg.profile);
+            if (!stream) throw std::runtime_error("cannot open answer profile");
+            profile=read_profile(stream,last+1);
+        }
+        // Balance whole layers in proportion to VRAM, allowing unequal
+        // expert sizes. No expert weights cross the GPU-to-GPU boundary.
+        int split=count;
+        size_t a=total;
+        int dev=-1;
+        cuda_ok(cudaGetDevice(&dev));
+        if (cfg.peer>=0) {
+            if (dev==cfg.peer) throw std::invalid_argument("smart peer is the primary GPU");
+            a=src[0].fmt.bytes;
+            split=1;
+            const double target=double(total)*double(bytes)/(double(bytes)+cfg.peer_bytes);
+            while (split<count-1 && a+src[split].fmt.bytes*.5<target) a+=src[split++].fmt.bytes;
+        }
+        const int local_slots=int(std::min<size_t>(experts,bytes/a));
+        const int remote_slots=split==count?0:int(std::min<size_t>(experts,cfg.peer_bytes/(total-a)));
+        if (local_slots<2 || (cfg.peer>=0 && remote_slots<2))
+            throw std::runtime_error("smart cache needs at least two physical slots per layer");
+        cuda_ok(cudaHostAlloc(&host,sizeof(Mail),cudaHostAllocMapped|cudaHostAllocPortable));
+        std::memset(host,0,sizeof(Mail));
+        cuda_ok(cudaMalloc(&map,max_blocks*experts*sizeof(Slot)));
+        init_engine(primary,dev,arena,bytes,max_size);
+        stats.peer_bytes=remote_slots*(total-a);
+        if (cfg.peer>=0) init_engine(peer,cfg.peer,nullptr,stats.peer_bytes,max_size);
+        if (cfg.locked_ram && !std::all_of(src.begin(),src.end(),[](const Weights& w){return bool(w.locked);}))
+            lock_planes(src);
+        uint8_t* ptr=primary.arena;
+        int pinned=0, resident=0, capacity=0;
+        for (int i=0;i<count;++i) {
+            const auto& w=src[i];
+            const bool remote=i>=split;
+            auto& engine=remote?peer:primary;
+            if (i==split) ptr=peer.arena;
+            const int n=remote?remote_slots:local_slots;
+            auto& l=layers[w.block];
+            l=std::make_unique<Layer>(w,i,remote,n,ptr,profile[w.block],cfg.pin_pct);
+            ptr+=n*w.fmt.bytes;
+            const auto& policy=l->policy;
+            pinned+=policy.pinned();
+            resident+=policy.size();
+            capacity+=policy.capacity();
+            stats.seed_bytes+=policy.size()*w.fmt.bytes;
+            cuda_ok(cudaMemcpy(map+w.block*experts,policy.slots().data(),sizeof(Slots),cudaMemcpyHostToDevice));
+            own::DeviceGuard selected(engine.device);
+            for (int id=0;id<experts;++id) if (policy.slots()[id]>=0)
+                upload(engine,*l,id,policy.slots()[id],true);
+        }
+        for (Engine* e:{&primary,&peer}) if (e->device>=0) {
+            own::DeviceGuard guard(e->device);
+            cuda_ok(cudaStreamSynchronize(e->dma));
+            e->worker=std::thread([this,e]{dma_loop(*e);});
+        }
+        stats.capacity=capacity;
+        stats.resident=resident;
+        service=std::thread([this]{serve();});
+        initialized=true;
+        std::fprintf(stderr,"HY4_FLASH_SMART_INIT primary_layers=%d peer_layers=%d primary_slots=%d peer_slots=%d"
+            " primary_bytes=%zu peer_bytes=%zu capacity=%d resident=%d pinned=%d moves=%d min_picks=%d freeze=%d host=%s\n",
+            split,count-split,local_slots,remote_slots,local_slots*a,size_t(stats.peer_bytes),
+            capacity,resident,pinned,cfg.moves,cfg.min_picks,int(cfg.freeze),
+            cfg.locked_ram?"mlock":cfg.pinned_source?"registered":"staged");
+    }
+    void dma_loop(Engine& e) try {
+        cuda_ok(cudaSetDevice(e.device));
+        for (;;) {
+            Move m;
+            {
+                std::unique_lock<std::mutex> lock(e.mutex);
+                e.wake.wait(lock,[&]{return e.quit || e.tail!=e.head;});
+                if (e.quit) return;
+                m=e.ring[e.head++%e.ring.size()];
+            }
+            upload(e,*m.layer,m.patch.incoming,m.patch.slot,false);
+            // Only this background worker waits, on its own nonblocking
+            // stream. The graph is free to use the previous slot meanwhile.
+            cuda_ok(cudaStreamSynchronize(e.dma));
+            own::store_release(&host->patch[m.layer->host.block],m.patch.encode());
+        }
+    } catch (const std::exception& ex) { fail(ex.what()); }
+
+    void peer_hot(const Layer& l, int nt, uint32_t epoch) {
+        auto& e=peer;
+        auto* work=e.work;
+        const auto& fmt=l.host.fmt;
+        cuda_ok(cudaMemcpyAsync(&work->frame,&host->frame,offsetof(Frame,input)+nt*width*sizeof(float),
+                                cudaMemcpyHostToDevice,e.compute));
+        hot(l.gpu,fmt.gu_type,fmt.d_type,fmt.swiglu_clamp,work,work->frame.input,work->frame.ids,work->frame.index,
+            e.parts,nt,e.compute);
+        merge<true><<<nt*width/256,256,0,e.compute>>>(e.mail,true,work->frame.index,e.parts,work->frame.weights,nullptr);
+        peer_signal<<<1,32,0,e.compute>>>(e.mail,epoch);
+        cuda_ok(cudaPeekAtLastError());
+    }
+    void serve() try {
+        if (peer.device>=0) cuda_ok(cudaSetDevice(peer.device));
+        const int core=cpu::planned_host_core();
+        if (core>=0 && !cpu::pin_current_thread(core).valid)
+            std::fprintf(stderr,"HY4_FLASH_SMART_CPU coordinator affinity unavailable\n");
+        uint32_t previous=0;
+        unsigned idle=0;
+        while (!stop.load()) {
+            const uint32_t epoch=own::load_acquire(&host->request);
+            if (epoch==previous) {
+                if (++idle<100000) strata_cpu_pause();
+                else { idle=100000; std::this_thread::sleep_for(std::chrono::microseconds(50)); }
+                continue;
+            }
+            idle=0;
+            const int b=host->block, nt=host->tokens;
+            if (epoch!=previous+1 || b<0 || b>=max_blocks || !layers[b] || nt<1 || nt>kWindowTokens)
+                throw std::runtime_error("invalid smart mailbox request");
+            previous=epoch;
+            auto& l=*layers[b];
+            auto& policy=l.policy;
+            auto& f=host->frame;
+            const auto patch=host->applied;
+            if (patch) {
+                policy.acknowledge(patch);
+                own::store_release(&host->patch[b],0u);
+            }
+            int hits=0, pinned=0, unique=0;
+            uint8_t seen[experts]={};
+            const int picks=nt*kWindowTopK;
+            for (int i=0;i<picks;++i) {
+                const int id=f.ids[i];
+                if (id<0 || id>=experts) throw std::runtime_error("invalid smart expert id");
+                const auto bit=uint8_t(1u<<(i/16));
+                if (seen[id]&bit) throw std::runtime_error("duplicate smart expert id");
+                unique+=!seen[id];
+                seen[id]|=bit;
+                const int slot=policy.slots()[id];
+                const bool miss=(host->masks[i/16]>>(i%16))&1;
+                if ((slot<0)!=miss || (l.peer && slot!=f.index[i]))
+                    throw std::runtime_error("smart CPU/GPU map mismatch");
+                hits+=!miss;
+                pinned+=!miss && slot<policy.pinned();
+                if (nt==1 && !cfg.save_profile.empty()) ++l.observations[id];
+            }
+            if (l.peer) peer_hot(l,nt,epoch);
+            // Rotate the budget over layers, rather than letting the first
+            // few layers consume every copy on every round.
+            if (!l.ordinal) ++round;
+            const int quota=std::min(count,cfg.moves*nt);
+            const bool admit=!cfg.freeze && (l.ordinal+round*quota)%count < unsigned(quota);
+            const auto move=policy.observe(f.ids,picks,admit,cfg.min_picks);
+            if (move.incoming>=0) (l.peer?peer:primary).push({&l,move});
+            int jobs=0;
+            uint64_t ns=0;
+            if (hits<picks) {
+                const auto t=Clock::now();
+                std::string why;
+                if (!cpu.compute_masked(l.host.fmt,l.host.plane,f.ids,f.weights,host->masks,
+                                        nt,f.input,host->partial,why,&jobs)) throw std::runtime_error(why);
+                ns=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-t).count();
+            }
+            {
+                std::lock_guard<std::mutex> guard(mutex);
+                ++stats.layers;
+                stats.picks+=picks;
+                stats.unique+=unique;
+                stats.hits+=hits;
+                stats.pinned_hits+=pinned;
+                if (l.peer) stats.peer_hits+=hits;
+                stats.jobs+=jobs;
+                stats.cpu_ns+=ns;
+                for (int t=0;t<nt;++t)
+                    if (host->masks[t]) stats.return_bytes+=width*sizeof(uint16_t);
+                if (patch) {
+                    ++stats.committed;
+                    if ((patch>>9)&1023) ++stats.evictions;
+                    else ++stats.resident;
+                    stats.dma_bytes+=l.host.fmt.bytes;
+                }
+                if (move.incoming>=0) {
+                    ++stats.moves;
+                }
+            }
+            own::store_release(&host->cpu_done,epoch);
+        }
+    } catch (const std::exception& ex) { fail(ex.what()); }
+};
+
+SmartExpertCache::SmartExpertCache(const std::vector<Weights>& w, void* arena, size_t bytes,
+                                   CpuExperts& cpu, const Config& cfg):impl_(std::make_unique<Impl>(cpu,cfg)) {
+    impl_->init(w,arena,bytes);
+}
+SmartExpertCache::~SmartExpertCache()=default;
+
+void SmartExpertCache::run(int b, const float* x, const int32_t* ids, const float* weights,
+                           float* parts, float* latent, int nt, void* stream) const {
+    auto& a=*impl_;
+    if (b<0 || b>=max_blocks || !a.layers[b] || nt<1 || nt>kWindowTokens || !stream || !x ||
+        !ids || !weights || !parts || !latent) throw std::invalid_argument("bad smart dispatch");
+    auto& l=*a.layers[b];
+    const auto& fmt=l.host.fmt;
+    auto s=static_cast<cudaStream_t>(stream);
+    auto* work=a.primary.work;
+    auto* mail=a.primary.mail;
+    publish<<<1,256,0,s>>>(mail,b,l.peer,a.map+b*experts,work->index,ids,weights,x,nt);
+    if (!l.peer)
+        hot(l.gpu,fmt.gu_type,fmt.d_type,fmt.swiglu_clamp,work,x,ids,work->index,parts,nt,s);
+    wait_results<<<1,32,0,s>>>(mail,l.peer);
+    merge<false><<<nt*width/256,256,0,s>>>(mail,l.peer,work->index,parts,weights,latent);
+    cuda_ok(cudaPeekAtLastError());
+}
+
+bool SmartExpertCache::check(std::string& why) const {
+    std::lock_guard<std::mutex> guard(impl_->mutex);
+    if (!impl_->error.empty()) { why=impl_->error; return false; }
+    if (const auto code=own::load_acquire(&impl_->host->error)) {
+        why=code==2?"smart CPU/peer result timeout":"smart worker failure or epoch exhausted";
+        return false;
+    }
+    return true;
+}
+Stats SmartExpertCache::stats() const {
+    std::lock_guard<std::mutex> guard(impl_->mutex);
+    return impl_->stats;
+}
+} // namespace strata::hy4_flash::smart

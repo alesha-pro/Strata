@@ -5,6 +5,8 @@
 #endif
 #include <set>
 #include "strata/hy4flash_gguf/expert_heat.hpp"
+#include "strata/hy4flash_gguf/smart_cache.hpp"
+#include "strata/hy4flash_gguf/smart_policy.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
 #include "expert_predictor.h"
 
@@ -231,7 +233,17 @@ bool layer_major_state_device(){
         return v && std::string(v)=="vram";}();
     return on;
 }
-bool prefill_borrow_on(){static const bool on=[]{const char* v=std::getenv("STRATA_HY4_FLASH_PREFILL_BORROW");return v?std::atoi(v)!=0:expert_major_on();}();return on;}
+bool prefill_borrow_on() {
+    static const bool on=[] {
+        const char* v=std::getenv("STRATA_HY4_FLASH_PREFILL_BORROW");
+        const bool want = v ? (std::atoi(v) != 0) : expert_major_on();
+        if (!want) return false;
+        if (!smart::enabled()) return true;
+        std::fprintf(stderr,"HY4_FLASH_SMART_CACHE prefill_borrow=0 (stable decode slot addresses)\n");
+        return false;
+    }();
+    return on;
+}
 thread_local bool g_auto_dispatch=false;
 thread_local int g_auto_chunk=0;
 bool auto_chunk_on(){
@@ -729,6 +741,9 @@ struct ExpertSlices {
     // Cache individual experts in VRAM so different layers can share the capacity.
     Buf tier;
     std::size_t tier_capacity = 0;
+    Buf smart_tier;
+    std::size_t smart_budget = 0, smart_capacity = 0;
+    std::vector<smart::Weights> smart_host;
     static constexpr int kMaxPools = 4;
     struct TierPool {
         std::size_t stride_r[3] = {0, 0, 0};   ///< bytes between one expert and the next, per role
@@ -879,6 +894,7 @@ struct ExpertSlices {
     bool complete = false;
     Buf slot_dev;                          ///< device copy of `slot_of`, uploaded once when `complete`
     std::size_t tier_bytes() const {
+        if (smart_budget) return tier_capacity + smart_capacity;
         std::size_t b = 0;
         for (int p = 0; p < n_pools; ++p) b += (std::size_t) pools[p].n * pools[p].slot_bytes;
         return b;
@@ -1119,6 +1135,7 @@ struct ExpertSlices {
     // The CPU pool belongs to its own coordinator, never to the staging Pool.
     // One layer is in flight: GPU done includes the CPU merge before the cursor advances.
     std::unique_ptr<CpuExperts> cpu_experts;
+    std::unique_ptr<smart::SmartExpertCache> smart_cache;
     std::thread cpu_thread;
     std::mutex cpu_mutex;
     std::condition_variable cpu_cv;
@@ -1652,7 +1669,11 @@ struct ExpertSlices {
     bool configure_cpu_experts() {
         if (cpu_experts) return true;
         const char* cap = std::getenv("STRATA_HY4_FLASH_CPU_MISS_MAX");
-        cpu_max = cap ? std::atoi(cap) : 0;
+        cpu_max = cap ? std::atoi(cap) : (smart::enabled() ? kWays : 0);
+        if (smart::enabled() && cpu_max!=kWays) {
+            std::fprintf(stderr,"HY4_FLASH_SMART_ERROR CPU_MISS_MAX must be 16 or unset\n");
+            return false;
+        }
         if (cpu_max < 0 || cpu_max > kWays) return false;
         if (!cpu_max) return true;
 
@@ -1677,9 +1698,9 @@ struct ExpertSlices {
             if (!cpu_fit.configure_auto(std::getenv("STRATA_HY4_FLASH_CPU_FIT"))) return false;
         }
         const char* cw = std::getenv("STRATA_HY4_FLASH_CPU_WORKERS");
-        const int workers = cw ? std::atoi(cw) : 8;
+        const int workers = cw ? std::atoi(cw) : (smart::enabled() ? 32 : 8);
         if (workers <= 0) return false;
-        cpu_experts = std::make_unique<CpuExperts>(workers);
+        cpu_experts = std::make_unique<CpuExperts>(workers,smart::enabled());
         cpu_cost.on = cpu_split == CpuSplit::Auto;
         std::fprintf(stderr,"HY4_FLASH_CPU_EXPERTS max_miss=%d workers=%d activation=%s cache_first=%d split=%s\n",
                      cpu_max,workers,"rule-E",(int)cpu_cache_first,
@@ -1859,6 +1880,8 @@ struct ExpertSlices {
         }
     }
     void stop_async() {
+        const auto done=smart_cache ? smart_cache->stats() : smart::Stats{};
+        smart_cache.reset(); // joins the lane before destroying its CPU pool or arena
         if(async_thread.joinable()) {
             if(!drain_async())async_fail(5,"async drain failed");
             async_stop.store(true,std::memory_order_release);
@@ -1880,7 +1903,7 @@ struct ExpertSlices {
         if(cpu_copy){cudaStreamSynchronize(cpu_copy);cudaStreamDestroy(cpu_copy);cpu_copy=nullptr;}
         if(cpu_experts) {
             std::fprintf(stderr,"HY4_FLASH_CPU_STATS experts=%llu result_h2d_bytes=%llu compute_us=%llu\n",
-                cpu_jobs.load(),cpu_result_bytes.load(),cpu_compute_us.load());
+                cpu_jobs.load()+done.jobs,cpu_result_bytes.load()+done.return_bytes,cpu_compute_us.load()+done.cpu_ns/1000);
             // Report fixed and marginal CPU and GPU costs used by the split decision.
             if(cpu_split!=CpuSplit::Fixed)
                 std::fprintf(stderr,"HY4_FLASH_CPU_SPLIT mode=%s samples=%llu solves=%llu dropped=%llu"
@@ -1911,6 +1934,77 @@ struct ExpertSlices {
     }
 
     #include "window_supply.inc"
+
+    bool prepare_smart_host(Gguf& file,const Geometry& g,bool lock,std::string& err) {
+        if (!smart_host.empty()) return true;
+        std::vector<smart::Weights> weights;
+        const int blocks=int(g.layers.size())-g.n_mtp_blocks;
+        for (int il=0;il<blocks;++il) if (g.layers[il].expert_ordinal>=0) {
+            smart::Weights w;
+            w.block=il;
+            const auto prefix=blk(il);
+            const TensorInfo* planes[]={file.info(prefix+"ffn_gate_exps.weight"),
+                                        file.info(prefix+"ffn_up_exps.weight"),
+                                        file.info(prefix+"ffn_down_exps.weight")};
+            if (!planes[0] || !planes[1] || !planes[2] || planes[0]->type!=planes[1]->type) {
+                err="missing or inconsistent smart expert planes"; return false;
+            }
+            if (!CpuExperts::make_format(planes[0]->type,planes[2]->type,g.expert_dim,g.expert_ff,
+                                         g.swiglu_clamp,w.fmt,err)) return false;
+            for (int r=0;r<3;++r) {
+                const auto& p=*planes[r];
+                const std::size_t size=smart::experts*(r<2?w.fmt.up_off:w.fmt.bytes-w.fmt.down_off);
+                if (p.shape.size()!=3 || p.shape[0]!=1536 || p.shape[1]!=1536 || p.shape[2]!=512 ||
+                    tensor_payload_bytes(p)!=size) {err="smart expert plane shape mismatch";return false;}
+                w.plane[r]=static_cast<const uint8_t*>(file.at(file.data_start()+p.offset,size));
+                if (!w.plane[r]) {err="smart cache requires mapped expert planes";return false;}
+            }
+            weights.push_back(w);
+        }
+        if (lock) smart::lock_planes(weights);
+        smart_host=std::move(weights);
+        return true;
+    }
+
+    bool prepare_smart(Gguf& file,const Geometry& g,std::string& err) try {
+        if (smart_cache) return smart_cache->check(err);
+        if (exclusive || !tier.p || smart_budget<=tier_capacity ||
+            n_expert!=smart::experts || g.expert_dim!=1536 || g.expert_ff!=1536 ||
+            !configure_cpu_experts() || !cpu_experts) {
+            err="smart cache needs 512 experts, 1536-wide planes, a host copy and a positive VRAM budget";
+            return false;
+        }
+        auto cfg=smart::config_from_env();
+        if (!prepare_smart_host(file,g,cfg.locked_ram,err)) return false;
+        for (const auto& w:smart_host) if (w.block>=int(pool_of.size()) || pool_of[w.block]<0) {
+            err="smart cache cannot cover this expert layout"; return false;
+        }
+        cfg.pinned_source=file.expert_pin_ready() && !cfg.locked_ram;
+        // The prompt has now populated the dense set, KV, indexer and scratch.
+        // Allocate once after those costs are known. Never move a captured slot.
+        smart_tier.reset();
+        const auto space=own::device_budget(own::engine_device(),std::size_t(512)<<20);
+        smart_capacity=std::min(smart_budget-tier_capacity,space.usable());
+        if (!smart_capacity || cudaMalloc(&smart_tier.p,smart_capacity)!=cudaSuccess) {
+            smart_capacity=0;
+            err="smart cache: insufficient VRAM after prompt, KV and graph headroom"; return false;
+        }
+        std::fprintf(stderr,"HY4_FLASH_SMART_BUDGET requested=%zu staging=%zu arena=%zu reserve=%zu\n",
+                     smart_budget,tier_capacity,smart_capacity,space.reserve_b);
+        smart_cache=std::make_unique<smart::SmartExpertCache>(smart_host,smart_tier.p,smart_capacity,*cpu_experts,cfg);
+        // Reuse the window descriptor at the dispatch site but not its
+        // staging worker, host mailbox or temporary buffers.
+        window_exec.layers.resize(pool_of.size());
+        for (const auto& w:smart_host) {
+            auto& entry=window_exec.layers[w.block];
+            entry=std::make_unique<WindowLayer>();
+            entry->device.smart=smart_cache.get();
+            entry->device.smart_block=w.block;
+        }
+        return true;
+    } catch (const std::exception& e) {
+        err=e.what(); return false;
+    }
 
     ~ExpertSlices() {
         if (expert_net) {
@@ -2044,6 +2138,12 @@ struct ExpertSlices {
         };
         double f = want == 0 ? 0.0 : (double) budget / (double) want;
         if (f > 1.0) f = 1.0;
+        // Keep only two ordinary staging groups per format during prefill.
+        // The answer cache gets a disjoint arena after the first prompt.
+        if (smart::enabled() && !reuse.p) {
+            smart_budget=std::min(budget,want);
+            f=0.;
+        }
         rescale(f);
         // Ask for what is there rather than what was asked for; `room_for` keeps the pass its scratch.
         // Step down by a tenth, not by half: the full tier for this model is 85.5 GiB on a 95.6 GiB card,
@@ -3599,6 +3699,9 @@ static void open_expert_tier(ExpertSlices& slices, Gguf& gg, const Geometry& g, 
 
 bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOptions& opt,
                               std::string& err) try {
+    if (smart::enabled() && (opt.resident_experts || !opt.expert_vram_bytes)) {
+        err="smart cache needs a positive --expert-vram and the full host copy; omit --resident-experts";return false;
+    }
     if (!opt.dense || opt.dense->file || opt.dense->work) {
         err = "expert initialization requires a fresh residency";
         return false;
@@ -3685,6 +3788,13 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
         return false;
     }
     if (!opt.resident_experts) {
+        if (smart::enabled() && smart::config_from_env().locked_ram) {
+            if (!s.prepare_smart_host(file,g,true,err)) return false;
+            for (const auto& w:s.smart_host) res.host_bytes+=smart::experts*w.fmt.bytes;
+            std::fprintf(stderr,"HY4_FLASH_EXPERT_HOST mode=locked tensors=%zu warmed_bytes=%zu\n",
+                         s.smart_host.size()*3,res.host_bytes);
+            return true;
+        }
         // Touch every mapped file page once, without allocating a second copy of the GGUF.
         std::vector<const TensorInfo*> tensors;
         for (int il = 0; il < blocks; ++il) {
@@ -4084,7 +4194,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // cache, so RoPE and the causal mask see the real position instead of 0 again.
     const int base_pos = opt.cache != nullptr ? opt.cache->len : opt.first_pos;
     static const char* async_env=std::getenv("STRATA_HY4_FLASH_ASYNC_MOE");
-    const bool async_option=async_env && std::atoi(async_env)!=0;
+    const bool smart_option=smart::enabled();
+    const bool async_option=smart_option || (async_env && std::atoi(async_env)!=0);
+    if (smart_option && (opt.resident_experts || !opt.expert_vram_bytes)) {
+        err="smart cache needs a positive --expert-vram and the full host copy; omit --resident-experts";return false;
+    }
     static const bool dfly_graph_option = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_DFLY_GRAPH");
         if (v && std::atoi(v) == 0) return false;
@@ -4783,12 +4897,17 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         return false;
     }
     strata::moe::ExpertTraceDumper* const trace_dumper = strata::moe::ExpertTraceDumper::global_from_env();
-    const bool async_decode=!wk.team && !(window_option && opt.speculative && opt.decode_equivalent) && !g_layer_major && async_option && wk.async_primed && nt==1 && base_pos>0 && !wk.slices.complete && opt.on_routing==nullptr && trace_dumper==nullptr && opt.on_block==nullptr && opt.teacher_state==nullptr && pt==nullptr && !opt.poison_scratch;
-    const bool window_decode=!opt.picture && window_option && opt.speculative && opt.decode_equivalent &&
+    const bool async_decode=!wk.team && !smart_option && !(window_option && opt.speculative && opt.decode_equivalent) && !g_layer_major && async_option && wk.async_primed && nt==1 && base_pos>0 && !wk.slices.complete && opt.on_routing==nullptr && trace_dumper==nullptr && opt.on_block==nullptr && opt.teacher_state==nullptr && pt==nullptr && !opt.poison_scratch;
+    const bool decode_rows=(opt.speculative && opt.decode_equivalent) ||
+                           (smart_option && !opt.speculative && opt.answer_decode && nt==1);
+    const bool window_decode=!opt.picture && window_option && decode_rows &&
         nt>=1 && nt<=kWindowTokens && !g_layer_major && res && opt.cache && base_pos>0 &&
         !wk.slices.complete && !opt.on_routing && trace_dumper==nullptr && !opt.on_block &&
         !opt.teacher_state && !pt && !opt.poison_scratch;
-    if(window_decode && !wk.slices.prepare_window(gg,nt,g.expert_dim,g.expert_ff,g.swiglu_clamp)) {
+    const bool smart_decode=smart_option && window_decode;
+    const bool legacy_window=window_decode && !smart_decode;
+    if(smart_decode && !wk.slices.prepare_smart(gg,g,err)) return false;
+    if(legacy_window && !wk.slices.prepare_window(gg,nt,g.expert_dim,g.expert_ff,g.swiglu_clamp)) {
         err="window supply initialization failed (requires 32 staging slots per pool)";return false;
     }
     struct WindowPassGuard {
@@ -4800,7 +4919,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 cudaStreamSynchronize(stream);
             }
         }
-    } window_guard{window_decode?&wk.slices:nullptr,stream};
+    } window_guard{legacy_window?&wk.slices:nullptr,stream};
+    if (smart_decode) guard.verify_barrier=true;
     std::vector<ExpertAsyncGroup> async_groups((std::size_t)n_blocks);
     if(async_decode) {
         for(int ai=0;ai<n_blocks;++ai)if(wk.slices.pool_of[(std::size_t)ai]>=0)
@@ -5097,7 +5217,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     }
     // The requested epoch is read BEFORE launch, never inferred from a temporarily idle worker.
     int window_last=-1;uint32_t window_epoch=0;
-    if(window_decode)for(int il=0;il<n_blocks;++il)if(wk.slices.pool_of[il]>=0) {
+    if(legacy_window)for(int il=0;il<n_blocks;++il)if(wk.slices.pool_of[il]>=0) {
         window_last=il;window_epoch=ExpertSlices::flag_load(&wk.slices.window_exec.layers[il]->host->request)+1;
     }
     if (token_path && !window_graph_path) {
@@ -5116,7 +5236,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // Reuse the FP16 activation arena after each block finishes reading its inputs.
         mat_pass_begin(mc);
         const LayerSpec& spec = g.layers[(std::size_t) il];
-        const uint32_t window_expected=window_decode && wk.slices.pool_of[il]>=0 ?
+        const uint32_t window_expected=legacy_window && wk.slices.pool_of[il]>=0 ?
             ExpertSlices::flag_load(&wk.slices.window_exec.layers[il]->host->request)+1:0;
         const bool async_this_layer=async_decode && wk.slices.pool_of[(std::size_t)il]>=0;
         const uint32_t async_expected=async_this_layer ? ExpertSlices::flag_load(&wk.slices.async_layers[(std::size_t)il]->host->request)+1 : 0;
@@ -6252,7 +6372,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             err = "forward_prefill: token graph instantiate failed";
             return false;
         }
-        if (verify_capturing)
+        if (verify_capturing || smart_decode)
         std::fprintf(stderr, "%s captured T=%d carry=%d nodes=%zu scratch_generation=%llu capture_ms=%.3f instantiate_ms=%.3f\n",
                      window_graph_path?"HY4_FLASH_WINDOW_GRAPH":"HY4_FLASH_TOKEN_GRAPH",nt,base_pos%4,nodes,(unsigned long long)sc_pool.generation,
                      std::chrono::duration<double, std::milli>(capture_end-capture_start).count(),
@@ -6269,7 +6389,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             verify_entry->replay_reported = true;
         }
         if(window_graph_path) {
-            if(window_last<0 || !slices.wait_window_layer(window_last,window_epoch) || !slices.drain_window()) {
+            if(legacy_window && (window_last<0 || !slices.wait_window_layer(window_last,window_epoch) || !slices.drain_window())) {
                 slices.window_fail("graph completion");cudaStreamSynchronize(stream);
                 err="window graph expert service failed";return false;
             }
@@ -6293,7 +6413,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         err = "forward_prefill: the pass did not complete on the device";
         return false;
     }
-    if(window_decode && !slices.drain_window()){err="window supply failed; output not committed";logits_out.clear();return false;}
+    if(smart_decode && !slices.smart_cache->check(err)){logits_out.clear();return false;}
+    if(legacy_window && !slices.drain_window()){err="window supply failed; output not committed";logits_out.clear();return false;}
     window_guard.complete=true;
     if(g_layer_major){
         auto& lm=*g_layer_major;
@@ -6391,6 +6512,24 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             (uint64_t)wk.slices.n_fetch+wk.slices.prefill_weight_transfers.load(),
             (uint64_t)wk.slices.hits,(uint64_t)wk.slices.misses,
             wk.slices.window_exec.windows,wk.slices.window_exec.entries,wk.slices.window_exec.unique};
+        if (wk.slices.smart_cache) {
+            const auto s=wk.slices.smart_cache->stats();
+            res->tier_slots=s.capacity;
+            res->tier_filled=s.resident;
+            res->tier_bytes+=s.peer_bytes;
+            res->tier_hits+=long(s.hits);
+            res->tier_misses+=long(s.picks-s.hits);
+            res->cpu_experts+=s.jobs;
+            res->cpu_result_bytes+=s.return_bytes;
+            res->h2d_bytes+=s.dma_bytes+s.seed_bytes;
+            res->offload.expert_bytes+=s.dma_bytes+s.seed_bytes;
+            res->offload.transfers+=s.resident+s.evictions; // seeds + committed fills/replacements
+            res->offload.hits+=s.hits;
+            res->offload.misses+=s.picks-s.hits;
+            res->offload.window_layers+=s.layers;
+            res->offload.window_entries+=s.picks;
+            res->offload.window_unique+=s.unique;
+        }
     }
     if (pt != nullptr) {
         tick(pt->total, t_call);
@@ -6418,7 +6557,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
 bool expert_window_enabled() {
     static const bool enabled = [] {
         const char* value = std::getenv("STRATA_HY4_FLASH_WINDOW");
-        return value && std::atoi(value) != 0;
+        return smart::enabled() || (value && std::atoi(value) != 0);
     }();
     return enabled;
 }

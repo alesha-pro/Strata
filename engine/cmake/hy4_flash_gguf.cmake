@@ -54,6 +54,7 @@ target_include_directories(strata_hy4_flash PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/i
 target_link_libraries(strata_hy4_flash PUBLIC strata_engine PRIVATE strata_hy4_flash_cpu strata_hy4_flash_own strata_warnings
                       ${_strata_gpu_runtime_target})
 target_link_libraries(strata PRIVATE strata_hy4_flash)
+target_sources(strata_hy4_flash PRIVATE src/hy4flash_gguf/smart_cache.cu)
 # HAVE: the family switch in generate.cpp calls the engine.  RUNS: `strata --families` lists hy_v4_flash, which is what setup, the
 # feed and `strata launch` read to decide that a Hy4-Flash GGUF may be offered with this engine.  This file is included only for the
 # CUDA (NVIDIA) builds with STRATA_BUILD_HY4_FLASH=ON, so only those engines say so; a build without it refuses a Hy4 file with a message.
@@ -145,6 +146,16 @@ if(STRATA_BUILD_TESTS)
   add_executable(hy4_flash_smart_rows_test tests/hy4flash_gguf/smart_rows_test.cpp src/hy4flash_gguf/cpu_experts.cpp)
   target_link_libraries(hy4_flash_smart_rows_test PRIVATE strata_hy4_flash_cpu strata_quant)
   add_test(NAME hy4_flash_smart_rows_test COMMAND hy4_flash_smart_rows_test)
+  add_executable(hy4_flash_smart_policy_test tests/hy4flash_gguf/smart_policy_test.cpp)
+  target_include_directories(hy4_flash_smart_policy_test PRIVATE include)
+  add_test(NAME hy4_flash_smart_policy_test COMMAND hy4_flash_smart_policy_test)
+  add_executable(hy4_flash_smart_cache_test tests/hy4flash_gguf/smart_cache_test.cpp)
+  target_link_libraries(hy4_flash_smart_cache_test PRIVATE strata_hy4_flash CUDA::cudart)
+  target_compile_definitions(hy4_flash_smart_cache_test PRIVATE
+    SMART_TEST_PROFILE="${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4flash_gguf/smart_profile.txt"
+    SMART_TEST_TOL=$<IF:$<BOOL:${STRATA_HY41_SM86_MOE}>,0.04,0.002>)
+  add_test(NAME hy4_flash_smart_cache_test COMMAND hy4_flash_smart_cache_test)
+  set_tests_properties(hy4_flash_smart_cache_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(hy4_flash_smart_lane_bench EXCLUDE_FROM_ALL tests/hy4flash_gguf/smart_lane_bench.cpp
                    src/hy4flash_gguf/cpu_experts.cpp)

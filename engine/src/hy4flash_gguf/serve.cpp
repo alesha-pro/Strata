@@ -1,6 +1,7 @@
 // src/hy4flash_gguf/serve.cpp - see include/strata/hy4flash_gguf/serve.hpp.
 #include "strata/hy4flash_gguf/serve.hpp"
 #include "strata/hy4flash_gguf/conversation_cache.hpp"
+#include "strata/hy4flash_gguf/smart_cache.hpp"
 #if defined(STRATA_HY4_FLASH_GPU_SAMPLER)
 #include "strata/hy4flash_gguf/gpu_sampler.hpp"
 #endif
@@ -347,6 +348,9 @@ int serve_loop(const ServeState& s) {
             ForwardOptions co=*s.fo;
             co.picture = picture.get();
             co.history=&history;co.want_logits=want;co.logits_last_only=last;
+            co.answer_decode=produced>0;
+            // The single logit row is also the complete output of a T1 graph.
+            if (co.answer_decode && input.size()==1 && smart::enabled()) co.logits_last_only=false;
             if(gpu_sampling && want)co.device_logits_out=&device_logits;
             if(request_mtp) {
                 co.hidden_out=hidden.p+(std::size_t)(base+1)*hd;

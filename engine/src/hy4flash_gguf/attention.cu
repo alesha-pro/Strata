@@ -2,6 +2,7 @@
 #include "strata/hy4flash_gguf/attention.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/hy4flash_gguf/window.hpp"
+#include "strata/hy4flash_gguf/smart_cache.hpp"
 
 #include "strata/hy4flash_gguf/mat.hpp"
 #include "teacher_fp32.hpp"
@@ -2632,9 +2633,11 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     if(single_phase && w.async_group->device_slot_of==nullptr)
         throw std::runtime_error("single-phase async requires device-plan");
     if (asynchronous && (n_tok != 1 || k != 16)) throw std::invalid_argument("async MoE requires T1 K16");
-    const bool windowed = w.window != nullptr;
+    const bool smart_window = w.window && w.window->smart;
+    const bool windowed = w.window && !smart_window;
+    // The smart callback supplies its own masked, batched products.
     // Collection defers the fetch until all attention tiles have been routed.
-    const bool fetched = !windowed && !resident && !asynchronous && (w.fetch_experts || w.collect);
+    const bool fetched = smart_window || (!windowed && !resident && !asynchronous && (w.fetch_experts || w.collect));
     if (cur == nullptr || out == nullptr || scratch == nullptr || stream == nullptr || w.gate_inp == nullptr ||
         w.routed_down == nullptr || w.routed_up == nullptr || w.gate_shexp == nullptr ||
         w.up_shexp == nullptr || w.down_shexp == nullptr || w.post_norm == nullptr ||
@@ -2884,6 +2887,9 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     bool batched = false;
     if (w.team) {
         w.team->moe(w.block, routed_in, ids, rw, latent, n_tok, stream);
+        batched = true;
+    } else if (smart_window) {
+        w.window->smart->run(w.window->smart_block, routed_in, ids, rw, parts, latent, n_tok, stream);
         batched = true;
     }
     // Report the expert kernel actually selected for the prompt.

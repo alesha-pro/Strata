@@ -2037,6 +2037,7 @@ int run_impl(int argc, char** argv) {
         std::vector<float> logits;
         rd.step = n;
         fo.history = &history;
+        fo.answer_decode = n > 0;
         // Only use the multi-row head above the GEMM threshold.
         fo.logits_last_only = (int) step.size() > kGemmT;
         if (want_phases) fo.timing = &pt;

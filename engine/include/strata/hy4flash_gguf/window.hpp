@@ -22,7 +22,10 @@ struct alignas(64) WindowMailbox {
     // Phase zero is resident; subsequent phases own at most 32 distinct misses.
     int32_t index[kWindowBatches+1][kWindowEntries]={};
 };
+namespace smart { struct Runner; }
 struct WindowExperts {
+    const smart::Runner* smart=nullptr;
+    int smart_block=-1;
     WindowMailbox* mailbox=nullptr;
     int32_t* index=nullptr;
     void* gate=nullptr; void* up=nullptr; void* down=nullptr;
