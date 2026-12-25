@@ -118,6 +118,8 @@ python3 tools/hy4_flash/check_dfly21.py --draft "$DRAFT" --nextn \
 
 The script shuffles the runs with a recorded seed, checks exact greedy IDs on both turns, checks cache restoration and rejects silent fallbacks. It writes `report.json` only after those checks. Decode time excludes the first token from prefill. The acceptance denominator counts proposals sent to verification.
 
+Use `--warmup 32` for a separate request with checkpointing disabled before each run. To compare a subset, pass for example `--arm k7 --arm p0.50 --arm hybrid`. The baseline always runs. The two rankings in `selection.json` identify the best accepted drafts per millisecond and the best net throughput on the tested cases. Run each GPU layout separately with the same cases and verify the winners on held-out dialogs.
+
 ## Launch options
 
 | Option | Default | Meaning |

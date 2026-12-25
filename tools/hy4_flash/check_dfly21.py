@@ -18,6 +18,7 @@ import threading
 
 
 def run(args, label, flags, extra, cases):
+    warmup = getattr(args, "warmup", 0)
     env = os.environ.copy()
     for key in ("DFLY_K_SEQ", "DFLY_KV_SEQ", "MTP_P_MIN", "DFLY_GATE", "DEVICE_CONTINUE", "DEVICE_LOOP",
                 "DEVICE_ACCEPT", "SUFFIX", "MTP_GRAPH", "DFLY_PROPOSAL_GRAPH"):
@@ -42,8 +43,8 @@ def run(args, label, flags, extra, cases):
                 raise RuntimeError(f"{label} failed ({line}), see {err.name}")
             return line
 
-        def generate(prompt, count):
-            proc.stdin.write(f"GEN {count} temperature=0 seed=42 cache_prompt=1 ignore_eos=1 " +
+        def generate(prompt, count, keep=True):
+            proc.stdin.write(f"GEN {count} temperature=0 seed=42 cache_prompt={int(keep)} ckpt={int(keep)} ignore_eos=1 " +
                              ",".join(map(str, prompt)) + "\n")
             proc.stdin.flush()
             ids = []
@@ -62,6 +63,8 @@ def run(args, label, flags, extra, cases):
         try:
             while not read().startswith("READY "):
                 pass
+            if warmup:
+                generate(cases[0]["interrupt"], warmup, keep=False)
             for case in cases:
                 first = generate(case["prompt"], args.tokens)
                 generate(case["interrupt"], 1)
@@ -93,13 +96,19 @@ def run(args, label, flags, extra, cases):
                 rf"HY4_FLASH_{kind}_STATS windows=(\d+) accepted=(\d+) offered=(\d+)", stderr)]
             graph = "HY4_FLASH_MTP_GRAPH captured" if kind == "MTP" else None
         else:
+            kind = "DFLY"
             stats = re.findall(r"HY4_FLASH_DFLY_STATS rounds=(\d+) accepted=(\d+) offered=(\d+) "
                                r"one_row=(\d+) fallbacks=(\d+)", stderr)
             graph = "HY4_FLASH_DFLY_PROPOSAL_GRAPH captured"
-        if len(stats) != 3 * len(cases) or any(int(s[4]) for s in stats):
+        if len(stats) != 3 * len(cases) + bool(warmup) or any(int(s[4]) for s in stats):
             raise RuntimeError(f"{label} missing stats or neural failure")
         if graph and graph not in stderr:
             raise RuntimeError(f"{label} graph inactive")
+        if warmup:
+            stats = stats[1:]
+            # The graph may have been captured on warmup, but a suffix hit
+            # there cannot substitute for a measured hybrid round.
+            stderr = stderr.split(f"HY4_FLASH_{kind}_STATS ", 1)[1]
         if label.endswith("hybrid") and "HY4_FLASH_SUFFIX rounds=" not in stderr:
             raise RuntimeError("no suffix hits, include a repeated edit")
         for row, stat in zip(results, (s for i, s in enumerate(stats) if i % 3 != 1)):
@@ -122,6 +131,8 @@ def main():
     parser.add_argument("--cases", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--tokens", type=int, default=400)
+    parser.add_argument("--warmup", type=int, default=0, help="unmeasured tokens on the interrupt prompt")
+    parser.add_argument("--arm", action="append", help="repeat to select contenders, always including the baseline")
     parser.add_argument("--timeout", type=int, default=1200)
     parser.add_argument("--seed", type=int, default=41)
     parser.add_argument("command", nargs=argparse.REMAINDER)
@@ -133,13 +144,14 @@ def main():
     cases = json.loads(args.cases.read_text())
     if not cases or args.tokens < 16:
         parser.error("need at least one dialog and 16 generated tokens")
+    if args.warmup < 0:
+        parser.error("warmup must be nonnegative")
     for case in cases:
         for key in ("prompt", "interrupt", "followup"):
             if not case[key] or not all(type(t) is int and t >= 0 for t in case[key]):
                 parser.error(f"invalid {key} token IDs")
         if case["prompt"] == case["interrupt"]:
             parser.error("interrupt should use an unrelated prompt")
-    args.out.mkdir(parents=True, exist_ok=False)
     lookup = {"STRATA_HY4_FLASH_SUFFIX": "1"}
     arms = [("off", [], {}), ("suffix", ["--draft", "suffix", "--draft-tokens", "7"], lookup)]
     if args.nextn:
@@ -158,6 +170,12 @@ def main():
         arms.append((f"p{floor}", draft + ["7", "--draft-window", "confidence"],
                      {**graph, "STRATA_HY4_FLASH_DFLY_GATE": f"p_min={floor}"}))
     arms.append(("hybrid", draft + ["7"], {**graph, **lookup}))
+    if args.arm:
+        names = {name for name, _, _ in arms} - {"off"}
+        if not set(args.arm) <= names:
+            parser.error("choose --arm from " + ", ".join(sorted(names)))
+        arms = [arm for arm in arms if arm[0] == "off" or arm[0] in args.arm]
+    args.out.mkdir(parents=True, exist_ok=False)
     random.Random(args.seed).shuffle(arms)
     (args.out / "order.json").write_text(json.dumps(arms) + "\n")
     runs = {name: run(args, name, flags, env, cases) for name, flags, env in arms}
@@ -175,6 +193,12 @@ def main():
                             accepted_per_ms=accepted / ms,
                             step_ms=ms / steps, net_tps=1000 * len(rows) * (args.tokens - 1) / ms)
     (args.out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    winners = {key: max(report, key=lambda name: report[name][key])
+               for key in ("accepted_per_ms", "net_tps")}
+    if not any(row["accepted"] for row in report.values()):
+        winners["accepted_per_ms"] = None
+    (args.out / "selection.json").write_text(json.dumps(dict(seed=args.seed, warmup=args.warmup,
+                                                            winners=winners), indent=2) + "\n")
     print(json.dumps(report, indent=2))
 
 
