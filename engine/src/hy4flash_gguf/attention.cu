@@ -1553,6 +1553,31 @@ void mla_per_query_meta(const int32_t* d_len, int32_t* n_kv, int32_t* head_of, i
                                                                                     n_head * n_tok);
 }
 
+void mla_unpack_queries(const float* head_rows, float* queries, int kv_lora,
+                        int n_head, int n_tok, void* stream) {
+    launch_pdl(scatter_heads_k, grid_for((long long) kv_lora * n_tok * n_head), kBlock, 0,
+               static_cast<cudaStream_t>(stream), head_rows, queries, kv_lora, n_head, n_tok);
+}
+
+void mla_project_values(const float* rows, float* workspace, const void* wv_b, int wv_b_type,
+                        int kv_lora, int v_head, int n_head, int n_tok, const int32_t* head_of,
+                        float* out, void* scratch, void* stream) {
+    // The row-local latent stores never alias the next query. Reorder once for the
+    // shared matrix product. The single-query attention scratch is now reusable.
+    auto s = static_cast<cudaStream_t>(stream);
+    const int columns = n_head * n_tok;
+    launch_pdl(gather_heads_k, grid_for((long long) kv_lora * columns), kBlock, 0,
+               s, rows, workspace, kv_lora, 0, kv_lora, n_head, n_tok);
+    float* heads = static_cast<float*>(scratch);
+    void* q8 = heads + size_t(v_head) * columns;
+    quantize_cols(workspace, q8, kv_lora, columns, stream);
+    per_query_heads_product(wv_b_type, wv_b, own::mmvq_weight_bytes(wv_b_type, kv_lora, v_head),
+                            q8, own::act_size(kv_lora, 1), heads, kv_lora, v_head, n_head, n_tok,
+                            head_of, stream);
+    launch_pdl(scatter_heads_k, grid_for((long long) v_head * columns), kBlock, 0,
+               s, heads, out, v_head, n_head, n_tok);
+}
+
 /// The body, once per cache element type. `mla_attention` below picks which.
 template <class KvT>
 void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_cmpr, const kv_pe_t<KvT>* k_pe,
@@ -1560,7 +1585,8 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
                    int n_head, int n_tok, int n_kv, const int32_t* q_pos, const int32_t* kv_pos,
                    int causal_window, float kq_scale, float* out, void* scratch, void* stream,
                    int kv_stride, const int32_t* d_n_kv, const int32_t* sel, int n_sel, int max_sel,
-                   const MlaPerQuery* pq, int ring_mask, bool kv_pos_linear, bool sel_is_slots) {
+                   const MlaPerQuery* pq, int ring_mask, bool kv_pos_linear, bool sel_is_slots,
+                   float* deferred_latent) {
     if (q_absorbed == nullptr || q_pe == nullptr || kv_cmpr == nullptr || k_pe == nullptr || wv_b == nullptr ||
         q_pos == nullptr || (!sel_is_slots && !(kv_pos_linear && causal_window > 0) && kv_pos == nullptr) ||
         out == nullptr || scratch == nullptr || stream == nullptr)
@@ -1630,6 +1656,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
                       ? take((std::size_t) n_head * n_tok * kv_stride * f)
                       : nullptr;
     float* latent = take((std::size_t) kv_lora * n_tok * n_head * f);
+    if (deferred_latent) latent = deferred_latent;
     float* head_out = take((std::size_t) v_head * n_tok * n_head * f);
     // Allocate from the reserved KV stride so graph replay keeps stable addresses.
     const int mask_words = sel_mask_words(kv_stride);
@@ -1836,6 +1863,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
                                                                 n_kv, kv_stride, d_n_kv, latent);
     }
 
+    if (deferred_latent) return;
     // Apply the head-specific value projection to the compressed latent.
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
     if (!teacher_fp32 && !pq && flash86::product(wv_b, wv_b_type, latent, head_out, kv_lora, v_head,
@@ -1899,26 +1927,27 @@ void mla_attention(const float* q_absorbed, const float* q_pe, const void* kv_cm
                    int v_head, int n_head, int n_tok, int n_kv, const int32_t* q_pos, const int32_t* kv_pos,
                    int causal_window, float kq_scale, float* out, void* scratch, void* stream,
                    int kv_stride, const int32_t* d_n_kv, const int32_t* sel, int n_sel, int max_sel,
-                   const MlaPerQuery* per_query, int ring_mask, bool kv_pos_linear, bool sel_is_slots) {
+                   const MlaPerQuery* per_query, int ring_mask, bool kv_pos_linear, bool sel_is_slots,
+                   float* deferred_latent) {
     if (kv_format == kKvQ8) {
         if (kv_lora % 32 != 0) throw std::invalid_argument("mla_attention: a Q8_0 latent needs kv_lora % 32 == 0");
         mla_attention_t<KvQ8>(q_absorbed, q_pe, static_cast<const KvQ8*>(kv_cmpr),
                               static_cast<const __half*>(k_pe), sinks, wv_b, wv_b_type, kv_lora, n_rot,
                               v_head, n_head, n_tok, n_kv, q_pos, kv_pos, causal_window, kq_scale, out,
                               scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query,
-                              ring_mask, kv_pos_linear, sel_is_slots);
+                              ring_mask, kv_pos_linear, sel_is_slots, deferred_latent);
     } else if (kv_format == kKvF16) {
         mla_attention_t<__half>(q_absorbed, q_pe, static_cast<const __half*>(kv_cmpr),
                                 static_cast<const __half*>(k_pe), sinks, wv_b, wv_b_type, kv_lora, n_rot,
                                 v_head, n_head, n_tok, n_kv, q_pos, kv_pos, causal_window, kq_scale, out,
                                 scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query,
-                                ring_mask, kv_pos_linear, sel_is_slots);
+                                ring_mask, kv_pos_linear, sel_is_slots, deferred_latent);
     } else {
         mla_attention_t<float>(q_absorbed, q_pe, static_cast<const float*>(kv_cmpr),
                                static_cast<const float*>(k_pe), sinks, wv_b, wv_b_type, kv_lora, n_rot,
                                v_head, n_head, n_tok, n_kv, q_pos, kv_pos, causal_window, kq_scale, out,
                                scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query,
-                               ring_mask, kv_pos_linear, sel_is_slots);
+                               ring_mask, kv_pos_linear, sel_is_slots, deferred_latent);
     }
 }
 

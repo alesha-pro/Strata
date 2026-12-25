@@ -80,12 +80,13 @@ void run(const char* name, int nope, int kr, int rot, int vh, int heads, int kt,
     }
     pe_d.put(pe.data(), pe.size() * 2);
     kp_d.put(kp.data(), kp.size() * 4); sink_d.put(sinks.data(), heads * 4);
-    for (int width = 1; width <= 6; ++width) {
+    for (int width = 1; width <= 8; ++width) {
         const std::size_t na = std::size_t(kr) * heads * width, no = std::size_t(vh) * heads * width;
         std::vector<float> q(std::size_t(qh) * heads * width), qp(std::size_t(rot) * heads * width);
         for (auto& v : q) v = dist(rng); for (auto& v : qp) v = dist(rng);
         Device q_d(q.size()*4), qp_d(qp.size()*4), absorbed(na*4), ref_a(na*4), out(no*4), ref(no*4);
         q_d.put(q.data(), q.size()*4); qp_d.put(qp.data(), qp.size()*4);
+        Device by_row(na * 4), latent(na * 4);
         Device a_sc(mla_absorb_scratch_bytes(nope, width, heads));
         Device at_sc(mla_attention_scratch_bytes(kr, vh, heads, width, stride, nsel, true));
         Device pos_d(width*4), counts_d(width*4), heads_d(heads*width*4), sel_d(nsel*width*4);
@@ -114,6 +115,22 @@ void run(const char* name, int nope, int kr, int rot, int vh, int heads, int kt,
                     stream, stride, nullptr, sparse ? sel_d.as<int32_t>() : nullptr,
                     sparse ? nsel : 0, nsel, &pq);
             };
+            auto ragged = [&] {
+                mla_absorb(q_d.as<float>(), dk.p, kt, qh, nope, kr, heads, width,
+                           absorbed.as<float>(), a_sc.p, stream, &pq);
+                mla_unpack_queries(absorbed.as<float>(), by_row.as<float>(), kr, heads, width, stream);
+                for (int t = 0; t < width; ++t) {
+                    mla_attention(by_row.as<float>() + size_t(t) * kr * heads,
+                        qp_d.as<float>() + size_t(t) * rot * heads, keys_d.p, pe_d.p, format,
+                        sink_d.as<float>(), dv.p, vt, kr, rot, vh, heads, 1, counts[t],
+                        pos_d.as<int32_t>() + t, kp_d.as<int32_t>(), window, scale,
+                        out.as<float>() + size_t(t) * vh * heads, at_sc.p, stream, stride, nullptr,
+                        sparse ? sel_d.as<int32_t>() + t * nsel : nullptr, sparse ? nsel : 0, nsel,
+                        nullptr, 0, false, false, latent.as<float>() + size_t(t) * kr * heads);
+                }
+                mla_project_values(latent.as<float>(), by_row.as<float>(), dv.p, vt, kr, vh,
+                                   heads, width, pq.head_of, out.as<float>(), at_sc.p, stream);
+            };
             auto oracle = [&] {
                 for (int t = 0; t < width; ++t) {
                     mla_absorb(q_d.as<float>()+std::size_t(t)*qh*heads, dk.p, kt, qh, nope, kr, heads, 1,
@@ -138,6 +155,7 @@ void run(const char* name, int nope, int kr, int rot, int vh, int heads, int kt,
                 for (std::size_t j = 0; j < no; ++j) equal(c[j], d[j]);
             };
             upload(depth); merged(); oracle(); check();
+            ragged(); check();
             cudaGraph_t graph = nullptr; cudaGraphExec_t exec = nullptr;
             ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal)); merged();
             ck(cudaStreamEndCapture(stream, &graph)); ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));

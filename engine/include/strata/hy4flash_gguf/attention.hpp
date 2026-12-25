@@ -97,7 +97,17 @@ void mla_attention(const float* q_absorbed, const float* q_pe, const void* kv_cm
                    /// True when `kv_pos[j] == j` (enables O(W) direct SWA start without O(ctx) scan).
                    bool kv_pos_linear = false,
                    /// True when `sel` already contains direct cache slot indices (e.g. gathered tiered DSA staging).
-                   bool sel_is_slots = false);
+                   bool sel_is_slots = false,
+                   /// Write the latent here instead of projecting it. Used by independent decode rows.
+                   float* deferred_latent = nullptr);
+
+/// The two transforms around single-row attention, with one projection per shared head.
+/// workspace has kv_lora * n_head * n_tok floats. scratch uses mla_attention_scratch_bytes.
+void mla_unpack_queries(const float* head_rows, float* queries, int kv_lora,
+                        int n_head, int n_tok, void* stream);
+void mla_project_values(const float* rows, float* workspace, const void* wv_b, int wv_b_type,
+                        int kv_lora, int v_head, int n_head, int n_tok, const int32_t* head_of,
+                        float* out, void* scratch, void* stream);
 
 /// Apply the attention gate, output projection and post-attention normalization.
 std::size_t mla_output_scratch_bytes(int n_embd, int attn_width, int n_tok);

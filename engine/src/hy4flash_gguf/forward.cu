@@ -1,5 +1,6 @@
 #include "peer_prompt.hpp"
 #include "profile.hpp"
+#include "teacher_fp32.hpp"
 #include "pgemm/prompt_gemm.hpp"
 #include "expert_major.hpp"
 #include "compact.hpp"
@@ -6641,7 +6642,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         S p_sc = sc_pool.get(Scratch::kProjSc,
                              mla_project_scratch_bytes(n_embd, q_lora, kv_lora, qk_head, n_rot, n_head, nt));
         S a_sc = sc_pool.get(Scratch::kAbsorbSc, mla_absorb_scratch_bytes(nope, nt, n_head));
-        S absorbed = sc_pool.get(Scratch::kAbsorbed, (std::size_t) kv_lora * nt * n_head * 4);
+        const bool grouped_slots = opt.ragged && pq_meta.head_of && !teacher_fp32 &&
+            mla_per_query_supported(kv_lora, n_rot, n_head, opt.cache->fp16, kb.type, vb.type);
+        const size_t latent_count = size_t(kv_lora) * nt * n_head;
+        S absorbed = sc_pool.get(Scratch::kAbsorbed, latent_count * sizeof(float) * (grouped_slots ? 2 : 1));
+        float* deferred = grouped_slots ? absorbed.as<float>() + latent_count : nullptr;
         // Per-query verification uses each token's decode key count, window floor and
         // attention split to match the single-token reduction order.
         static const bool per_query_env = [] {
@@ -6754,7 +6759,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     opt.ragged ? nullptr : opt.cache, il, d_len.as<int32_t>());
         probe("mla_project");
         // Peer staging uses physical positions and cannot convey per-query ancestor masks.
-        const bool shard_heads = !tree_mask && wk.team && opt.cache && kv_format(*opt.cache) == kKvQ8 &&
+        const bool shard_heads = !opt.ragged && !tree_mask && wk.team && opt.cache && kv_format(*opt.cache) == kKvQ8 &&
             (peer::attention_mode() & (nt > kWindowTokens ? 1 : 2)) && !opt.picture &&
             (n_head == 32 || n_head == 64) && kv_lora == 512 && n_rot == 64 &&
             qk_head == 256 && nope == 192 && v_head == 256 &&
@@ -6763,6 +6768,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             !opt.on_attn && !opt.teacher_state && !opt.poison_scratch;
         if (shard_heads) {
             // Each rank absorbs only the heads it will score below.
+        } else if (grouped_slots) {
+            mla_absorb(pj.q, kb.p, kb.type, qk_head, nope, kv_lora, n_head, nt, deferred, a_sc.p,
+                       stream, &pq_meta);
+            mla_unpack_queries(deferred, absorbed.as<float>(), kv_lora, n_head, nt, stream);
         } else if (pq_merged) {
             // [kv_lora, nt, n_head], the batched layout, which is what the per-query attention reads.
             mla_absorb(pj.q, kb.p, kb.type, qk_head, nope, kv_lora, n_head, nt, absorbed.as<float>(), a_sc.p,
@@ -6829,14 +6838,23 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 if (profile::active) {
                     const int pairs = sliding ? std::min(at + 1, window) : (count ? count : at + 1);
                     profile::start(sliding ? "swa_attn" : "mla_attn", stream,
-                                   2. * n_head * (pairs * (2. * kv_lora + n_rot) + 1. * kv_lora * v_head));
+                                   2. * n_head * (pairs * (2. * kv_lora + n_rot) +
+                                                  (grouped_slots ? 0. : 1. * kv_lora * v_head)));
                 }
                 mla_attention(absorbed.as<float>() + j * kv_lora * n_head, pj.q_pe + j * n_rot * n_head,
                               v.kv_cmpr, v.k_pe, kv_format(cache), sinks.as<float>(), vb.p, vb.type,
                               kv_lora, n_rot, v_head, n_head, 1, v.n_kv, d_pos.as<int32_t>() + j,
                               v.gathered ? nullptr : d_kv_pos.as<int32_t>(), window, 1.f / std::sqrt(float(qk_head)),
                               kqv.as<float>() + j * v_head * n_head, at_sc.p, stream, v.kv_stride,
-                              nullptr, v.sel, count, max_sel, nullptr, v.ring_mask, v.kv_pos_linear, v.gathered);
+                              nullptr, v.sel, count, max_sel, nullptr, v.ring_mask, v.kv_pos_linear, v.gathered,
+                              deferred ? deferred + size_t(j) * kv_lora * n_head : nullptr);
+                if (profile::active) profile::stop(stream);
+            }
+            if (grouped_slots) {
+                if (profile::active)
+                    profile::start("wv_b", stream, 2. * n_head * kv_lora * v_head * nt);
+                mla_project_values(deferred, absorbed.as<float>(), vb.p, vb.type, kv_lora, v_head,
+                                   n_head, nt, pq_meta.head_of, kqv.as<float>(), at_sc.p, stream);
                 if (profile::active) profile::stop(stream);
             }
         } else {

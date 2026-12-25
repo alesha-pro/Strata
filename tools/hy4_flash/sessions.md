@@ -131,3 +131,9 @@ python3 tools/hy4_flash/session_probe.py --mode batch --ids corpus.ids --slots 1
 The commands inherit the placement and Engram shard from the environment.
 Add `--transition` before `--` and the DFly options to the worker command
 to test reactivation when one request finishes first.
+
+For ragged groups, `STRATA_HY4_FLASH_VERIFY_PQ_MERGED=1` can share the
+key and value head matrix products across rows. Each row still uses its
+own KV storage, selection and position. Test with
+`hy4_flash_attention_window_parity` to compare these products against
+independent rows for widths one through eight.
