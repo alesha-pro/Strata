@@ -671,6 +671,33 @@ void test_fused_glue_and_router_parity(cudaStream_t s, bool bench) {
             }
         }
 
+        // Reference the separate output normalization, with an independent
+        // shared expert for the MoE path. Each call overwrites the post gates.
+        DevBuf yref(dy.n);
+        for (bool with_shared : {false, true}) {
+            auto sum = rr;
+            if (with_shared)
+                for (size_t i = 0; i < sum.size(); ++i) sum[i] += hx[i];
+            yref.put(sum);
+            own::rms_norm_weighted_wide(yref.as<float>(), dnw.as<float>(), M, D, rms_eps, s);
+            hc_post(yref.as<float>(), dx.as<float>(), dpost_ref.as<float>(), D, hc, M, dst_ref.as<float>(), s);
+            hc_pre_fused_norm_q8(dst_ref.as<float>(), fn.p, dsc.as<float>(), dbase.as<float>(),
+                                 dnw.as<float>(), D, hc, M, 2 * hc, rms_eps, hc_eps, mag,
+                                 scratch.p, dmix.as<float>(), dpre.as<float>(), dpost_fus.as<float>(),
+                                 dred_ref.as<float>(), dq_ref.p, s, nullptr, 0);
+            CK(cudaMemsetAsync(scratch.p, 0xff, scratch.n, s));
+            REQUIRE(own::hc_transition(dy.as<float>(), dx.as<float>(), dpost_ref.as<float>(), fn.as<float>(),
+                                       dsc.as<float>(), dbase.as<float>(), dnw.as<float>(), M, rms_eps, hc_eps,
+                                       mag, dst_fus.as<float>(), scratch.as<float>(), dmix.as<float>(),
+                                       dred_fus.as<float>(), dq_fus.p, s, dnw.as<float>(),
+                                       with_shared ? dx.as<float>() : nullptr), "output transition unavailable");
+            CK(cudaStreamSynchronize(s));
+            REQUIRE(dst_fus.get<float>(M * hc_w) == dst_ref.get<float>(M * hc_w), "output state M=%d", M);
+            REQUIRE(dpost_ref.get<float>(4 * M) == dpost_fus.get<float>(4 * M), "output post M=%d", M);
+            REQUIRE(dred_ref.get<float>(M * D) == dred_fus.get<float>(M * D), "output RMS M=%d", M);
+            REQUIRE(dq_ref.get<uint8_t>(dq_ref.n) == dq_fus.get<uint8_t>(dq_fus.n), "output Q8 M=%d", M);
+        }
+
         // sigmoid_gate_quantize_act
         const int aw = 2048;
         std::vector<float> hkqv((size_t) M * aw), hgate((size_t) M * aw);

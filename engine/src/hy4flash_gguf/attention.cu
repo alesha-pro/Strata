@@ -1962,7 +1962,7 @@ void mla_gate(const void* w_gate, int w_gate_type, const MatIn& cur_in, int n_em
 void mla_output(float* attn_kqv, const float* cur, const void* w_gate, int w_gate_type, const void* wo,
                 int wo_type, const float* post_norm, int n_embd, int attn_width, int n_tok, float rms_eps,
                 float* out, void* scratch, void* stream, const MatIn& cur_in, void* gate_join,
-                peer::Team* team, int block) {
+                peer::Team* team, int block, bool defer_output_norm) {
     if (attn_kqv == nullptr || cur == nullptr || w_gate == nullptr || wo == nullptr || post_norm == nullptr ||
         out == nullptr || scratch == nullptr || stream == nullptr)
         throw std::invalid_argument("mla_output: a stream and non-null buffers");
@@ -2003,7 +2003,7 @@ void mla_output(float* attn_kqv, const float* cur, const void* w_gate, int w_gat
             team->project(block, false, wo_type, wo, kqv.q8, out, attn_width, n_embd, n_tok, stream));
     if (!projected)
         mat_apply(kqv, wo_type, wo, out, attn_width, n_embd, n_tok, stream, kSiteWO);
-    own::rms_norm_weighted_wide(out, post_norm, n_tok, n_embd, rms_eps, stream);
+    if (!defer_output_norm) own::rms_norm_weighted_wide(out, post_norm, n_tok, n_embd, rms_eps, stream);
 
     const auto e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("mla_output: ") + cudaGetErrorString(e));
@@ -2737,9 +2737,18 @@ void latent_moe_finish(const LatentMoeWeights& w, const float* latent, const flo
     own::rms_norm_weighted_wide(out, w.post_norm, n_tok, n_embd, rms_eps, stream);
 }
 
+void finish_output(float* out, const float* shared, const float* weight,
+                   int width, int tokens, float eps, void* stream) {
+    if (shared)
+        launch_pdl(add_inplace_k, grid_for((long long) width * tokens), kBlock, 0,
+                   static_cast<cudaStream_t>(stream), out, shared, (long long) width * tokens);
+    own::rms_norm_weighted_wide(out, weight, tokens, width, eps, stream);
+}
+
 void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int expert_dim, int expert_ff,
                 int n_expert, int k, int n_tok, float routed_scale, float swiglu_clamp, float rms_eps,
-                float* out, void* scratch, void* stream, LatentMoeTrace* trace, const MatIn& cur_in) {
+                float* out, void* scratch, void* stream, LatentMoeTrace* trace, const MatIn& cur_in,
+                const float** deferred_shared) {
     const int ctx_n_tok = w.context_n_tok > 0 ? w.context_n_tok : n_tok;
     const bool resident = w.resident != nullptr && w.resident_slot_of != nullptr;
     const bool asynchronous = !resident && w.async_group != nullptr;
@@ -3612,9 +3621,8 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     if (fork_shared && cudaStreamWaitEvent(static_cast<cudaStream_t>(stream),
             static_cast<cudaEvent_t>(w.async_group->shared_join_event), 0) != cudaSuccess)
         throw std::runtime_error("latent_moe: async shared branch join");
-    launch_pdl(add_inplace_k, grid_for((long long) n_embd * n_tok), kBlock, 0,
-               static_cast<cudaStream_t>(stream), out, shexp, (long long) n_embd * n_tok);
-    own::rms_norm_weighted_wide(out, w.post_norm, n_tok, n_embd, rms_eps, stream);
+    if (deferred_shared) *deferred_shared = shexp;
+    else finish_output(out, shexp, w.post_norm, n_embd, n_tok, rms_eps, stream);
 
     if(windowed)window_done_k<<<1,32,0,static_cast<cudaStream_t>(stream)>>>(w.window->mailbox);
     if (asynchronous) {

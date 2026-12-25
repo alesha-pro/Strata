@@ -105,7 +105,8 @@ std::size_t mla_output_scratch_bytes(int n_embd, int attn_width, int n_tok);
 void mla_output(float* attn_kqv, const float* cur, const void* w_gate, int w_gate_type, const void* wo,
                 int wo_type, const float* post_norm, int n_embd, int attn_width, int n_tok, float rms_eps,
                 float* out, void* scratch, void* stream, const MatIn& cur_in = {},
-                void* gate_join = nullptr, peer::Team* team = nullptr, int block = 0);
+                void* gate_join = nullptr, peer::Team* team = nullptr, int block = 0,
+                bool defer_output_norm = false);
 
 /// Write the attention gate into the gate region of mla_output scratch.
 void mla_gate(const void* w_gate, int w_gate_type, const MatIn& cur_in, int n_embd, int attn_width,
@@ -274,7 +275,7 @@ struct LatentMoeTrace {
 void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int expert_dim, int expert_ff,
                 int n_expert, int k, int n_tok, float routed_scale, float swiglu_clamp, float rms_eps,
                 float* out, void* scratch, void* stream, LatentMoeTrace* trace = nullptr,
-                const MatIn& cur_in = {});
+                const MatIn& cur_in = {}, const float** deferred_shared = nullptr);
 
 /// Look up each token embedding and initialize the hyper-connection residual streams.
 std::size_t embed_tokens_scratch_bytes(int n_embd, int n_tok);

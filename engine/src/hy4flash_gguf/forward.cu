@@ -2,6 +2,7 @@
 #include "profile.hpp"
 #include "pgemm/prompt_gemm.hpp"
 #include "expert_major.hpp"
+#include "compact.hpp"
 #include "prefill_profile.hpp"
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -6343,15 +6344,22 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                             (transition_mode == 2 || (transition_mode == 1 && nt <= gemm_t()));
     // After the host swaps buffers, next is the old residual. Never defer
     // across Engram, a layer graph boundary or an observer of the state.
-    const float* pending_y = nullptr;
+    float* pending_y = nullptr;
+    const float* pending_norm = nullptr;
+    const float* pending_shared = nullptr;
     auto consume_transition = [&](const W& fn, const W& scale, const W& base, const W& weight, void* q8) {
         if (!pending_y) return false;
-        const float* y = pending_y;
+        float* y = pending_y;
+        const float* output_norm = pending_norm;
+        const float* shared = pending_shared;
         pending_y = nullptr;
+        pending_norm = pending_shared = nullptr;
         if (fn.type == 0 && own::hc_transition(y, next.as<float>(), post.as<float>(), fn.as<float>(),
                 scale.as<float>(), base.as<float>(), weight.as<float>(), nt, rms_eps, hc_eps, magnitude,
-                state.as<float>(), scratch_hc.as<float>(), mixes.as<float>(), reduced.as<float>(), q8, stream))
+                state.as<float>(), scratch_hc.as<float>(), mixes.as<float>(), reduced.as<float>(), q8, stream,
+                output_norm, shared))
             return true;
+        if (output_norm) finish_output(y, shared, output_norm, n_embd, nt, rms_eps, stream);
         hc_post(y, next.as<float>(), post.as<float>(), n_embd, hc, nt, state.as<float>(), stream);
         return false;
     };
@@ -7078,8 +7086,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         if (profile) profile->out.mark(stream);
         if (profile::active) profile::start("wv_b_wo", stream, 4. * n_embd * n_head * v_head * nt);
+        const bool defer_attn_norm = transition && !partial_attn_graph;
         mla_output(kqv.as<float>(), reduced.as<float>(), agate.p, agate.type, wo.p, wo.type, pan.as<float>(), n_embd,
-                   v_head * n_head, nt, rms_eps, attn_out.as<float>(), o_sc.p, stream, cur_in, gate_join, wk.team.get(), il);
+                   v_head * n_head, nt, rms_eps, attn_out.as<float>(), o_sc.p, stream, cur_in, gate_join,
+                   wk.team.get(), il, defer_attn_norm);
         if (profile) profile->out.mark(stream);
         probe("mla_output");
         if (profile::active) {
@@ -7087,8 +7097,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             profile::start("ihc_post", stream, 0, 8ull * n_embd * nt * hc);
         }
         // The residual is the state the block RECEIVED - after Engram, where there is one.
-        if (transition && !partial_attn_graph) {
+        if (defer_attn_norm) {
             pending_y = attn_out.as<float>();
+            pending_norm = pan.as<float>();
             hc_pre_staged = false;
         } else if (own::fused_glue_enabled() && !partial_attn_graph && hc <= 16 && ((n_embd * hc) % 32) == 0) {
             float* hc_norm = static_cast<float*>(scratch_hc.p);
@@ -7203,6 +7214,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if (pt != nullptr) tick(pt->weights, t_fw);
 
         const auto t_ff = std::chrono::steady_clock::now();
+        const bool stage_next_blk = own::fused_glue_enabled() && !can_capture && !segment && !opt.on_block &&
+                                    !opt.teacher_state && (il + 1 < end_layer) &&
+                                    g.layers[(std::size_t) (il + 1)].engram_table < 0 &&
+                                    hc <= 16 && ((n_embd * hc) % 32) == 0;
         bool pending_experts = false;
         if (spec.expert_ordinal < 0) {
             W fg = take(gg, rs, budget, blk(il) + "ffn_gate.weight");
@@ -7542,6 +7557,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             mw.down_shexp = ds.p;   mw.down_shexp_type = ds.type;
             mw.post_norm = pfn.as<float>();
             mw.router_fused_scratch = wk.router_fused_sc.p;
+            // kFfnSc lives through the next attention entry. The norm must
+            // also persist when this layer releases its temporary weights.
+            const bool defer_moe = transition && stage_next_blk && !mw.collect && !pfn.own.p &&
+                                   !mw.async_group && (!mw.window || mw.window->smart);
             LatentMoeTrace tr{};
             latent_moe(reduced.as<float>(), mw, n_embd, expert_dim, expert_ff, n_expert, g.top_k, nt,
                        g.routed_scale, g.swiglu_clamp, rms_eps, ffn_out.as<float>(), m_sc.p, stream,
@@ -7549,7 +7568,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                        // path.
                        (opt.on_routing != nullptr || trace_dumper != nullptr) ? &tr : nullptr,
                        // AND THE MatIn, NOT THE RAW Q8 (ours): the projections dispatch on it.
-                       f_cur_in);
+                       f_cur_in, defer_moe ? &pending_shared : nullptr);
+            if (pending_shared) pending_norm = pfn.as<float>();
             if (mw.collect) {
                 auto& lm = *g_layer_major;
                 auto& block = lm.super;
@@ -7643,10 +7663,6 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             tick(spec.expert_ordinal < 0 ? pt->dense_ffn : pt->moe, t_ff);
         }
         probe("the MoE half (latent_moe)");
-        const bool stage_next_blk = own::fused_glue_enabled() && !can_capture && !segment && !opt.on_block &&
-                                    !opt.teacher_state && (il + 1 < end_layer) &&
-                                    g.layers[(std::size_t) (il + 1)].engram_table < 0 &&
-                                    hc <= 16 && ((n_embd * hc) % 32) == 0;
         if (profile::active && !pending_experts) profile::start("ihc_post", stream, 0, 8ull * n_embd * hc * nt);
         if (pending_experts) { std::swap(state, next); hc_pre_staged = false; }
         else if (stage_next_blk && transition) {

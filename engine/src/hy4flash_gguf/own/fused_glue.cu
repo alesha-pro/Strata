@@ -228,7 +228,8 @@ __global__ __launch_bounds__(512) void hc_transition_k(
         const float* y, const float* residual, float* post, const float* fn,
         const float* scale, const float* base, const float* weight,
         float eps, float gate_eps, float magnitude, float* state, float* norm,
-        float* mixes, float* reduced, char* q8, size_t pitch) {
+        float* mixes, float* reduced, char* q8, size_t pitch,
+        const float* output_norm, const float* shared_expert) {
     constexpr int D = 3072, N = 4 * D;
     extern __shared__ float buf[];
     __shared__ float sums[16], part[8][8], gate[8];
@@ -236,6 +237,24 @@ __global__ __launch_bounds__(512) void hc_transition_k(
     const int row = t * N;
     if (i < 4) gate[i] = post[4 * t + i];
     __syncthreads();
+    // Match the 512-lane output RMS tree before the residual update.
+    float update[6];
+    float energy = 0.f;
+#pragma unroll
+    for (int j = 0; j < 6; ++j) {
+        int at = t * D + i + 512 * j;
+        float u = y[at];
+        if (shared_expert) u = __fadd_rn(u, shared_expert[at]);
+        update[j] = u;
+        if (output_norm) energy = __fmaf_rn(u, u, energy);
+    }
+    if (output_norm) {
+        const float gain = rms_reduce_inv(energy, D, eps, sums);
+#pragma unroll
+        for (int j = 0; j < 6; ++j)
+            update[j] = __fmul_rn(__fmul_rn(update[j], gain), output_norm[i + j * 512]);
+        __syncthreads(); // all warps have consumed sums before its next use
+    }
     float raw[4][6];
     float acc = 0.f;
 #pragma unroll
@@ -243,7 +262,7 @@ __global__ __launch_bounds__(512) void hc_transition_k(
 #pragma unroll
         for (int j = 0; j < 6; ++j) {
             const int d = i + 512 * j, c = row + h * D + d;
-            const float v = residual[c] + y[t * D + d] * gate[h];
+            const float v = residual[c] + update[j] * gate[h];
             state[c] = raw[h][j] = v;
             acc = __fmaf_rn(v, v, acc);
         }
@@ -323,12 +342,13 @@ void check_launch(const char* what) {
 bool hc_transition(const float* y, const float* residual, float* post, const float* fn,
                    const float* scale, const float* base, const float* weight, int tokens,
                    float eps, float gate_eps, float magnitude, float* state, float* norm,
-                   float* mixes, float* reduced, void* q8, void* stream) {
+                   float* mixes, float* reduced, void* q8, void* stream,
+                   const float* output_norm, const float* shared_expert) {
     constexpr size_t bytes = 4 * 3072 * sizeof(float);
     if (!ensure_dynamic_smem(hc_transition_k, bytes)) return false;
     hc_transition_k<<<tokens, 512, bytes, static_cast<cudaStream_t>(stream)>>>(
         y, residual, post, fn, scale, base, weight, eps, gate_eps, magnitude, state,
-        norm, mixes, reduced, static_cast<char*>(q8), act_size(3072, 1));
+        norm, mixes, reduced, static_cast<char*>(q8), act_size(3072, 1), output_norm, shared_expert);
     check_launch("hc_transition");
     return true;
 }

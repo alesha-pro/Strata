@@ -4,6 +4,10 @@
 namespace strata::hy4_flash {
 bool compact_projections();
 
+/// Finish an output whose next mix could not take the fused path.
+void finish_output(float* out, const float* shared, const float* weight,
+                   int width, int tokens, float eps, void* stream);
+
 /// Two row ranges of one logical matrix, with independent output strides.
 bool concat_decode(int type, const void* a, int na, float* ya, const void* b, int nb, float* yb,
                    const MatIn& input, int width, int tokens, void* stream);
