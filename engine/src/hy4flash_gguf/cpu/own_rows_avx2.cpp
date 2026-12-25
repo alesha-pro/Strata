@@ -77,6 +77,11 @@ inline void dot_chunk(const uint8_t* w, size_t stride, int64_t k, const void* co
         for (int b=0; b<k/256; ++b) {
             const auto* p = w + stride*r + b*lowbit::bytes(T);
             const float d = h2f(lowbit::d<T>(p)) * lowbit::unit<T>();
+            // The shift counts, half-scale fields and four accumulator
+            // indices are all constant for a given superblock group.
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 8
+#pragma GCC unroll 8
+#endif
             for (int g=0; g<8; ++g) {
                 const __m256i q = unpack<T>(p,g);
                 const auto scale = _mm256_set_m128i(_mm_set1_epi16(short(lowbit::scale<T>(p,g,1))),
