@@ -22,6 +22,7 @@ struct DflyStats {
     // Rounds with kv > 0 drafts verified whose verify and rewind completed (the acceptance rate's definition).
     long rounds = 0, offered = 0, accepted = 0, round_outputs = 0;
     long copied_rounds = 0, copied_offered = 0, copied_accepted = 0;
+    long packets = 0, forks = 0, side_wins = 0, suffix_branches = 0;
     long drafted = 0;      ///< drafts proposed; more than `offered` when the confidence gate cut a verify
     long gated = 0;        ///< rounds whose verify the confidence gate cut below the drafts (kv < k)
     long ar_steps = 0;     ///< one-row verifies: k = 0 by budget, by the engaged boundary or after a

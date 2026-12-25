@@ -70,6 +70,8 @@ struct DflyCapture {
 
 /// Run a chunk of target tokens through the trunk and output head.
 struct ForwardOptions {
+    const struct DflyTree* tree = nullptr;      ///< host branch history for Engram
+    DflyTree* tree_device = nullptr;            ///< fixed device storage, updated before replay
     VisionPrompt* picture = nullptr;
     /// Called when the trunk expert tier is allocated or resized (slots and usable expert bytes).
     void (*on_expert_tier)(int slots, std::size_t bytes) = nullptr;

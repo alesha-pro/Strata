@@ -115,10 +115,10 @@ bool parse_gen(const std::string& line, int& max_new, SamplerConfig& sc, bool& k
         else if (k == "cache_prompt") reuse_prompt = v != "0";
         else if (k == "ignore_eos") ignore_eos = v == "1";
         else if (k == "dfly_max") {
-            if (v.size()!=1 || v[0]<'1' || v[0]>'7') { err="dfly_max must be 1..7"; return false; }
+            if (v.size()!=1 || v[0]<'0' || v[0]>'7') { err="dfly_max must be 0..7"; return false; }
             draft_max = v[0]-'0';
         } else if (k == "dfly_window") {
-            if (!dfly_window_parse(v,draft_window)) { err="dfly_window must be fixed or confidence"; return false; }
+            if (!dfly_window_parse(v,draft_window)) { err="dfly_window must be fixed, confidence or tree"; return false; }
         }
         else if (k == "ckpt") keep_turn = std::atoi(v.c_str()) != 0;
         else if (k == "seed") sc.seed = std::strtoull(v.c_str(), nullptr, 10);
@@ -152,7 +152,7 @@ int serve_loop(const ServeState& s) {
         std::printf("ERR serve: external drafter requires 1..7 tokens and exclusive verification\n");
         return 2;
     }
-    const bool gpu_sampling=[] {const char* e=std::getenv("STRATA_HY4_FLASH_GPU_SAMPLE");return e&&std::atoi(e)!=0;}();
+    const bool gpu_sampling = (s.dfly && s.dfly_window == DflyWindow::tree) || [] {const char* e=std::getenv("STRATA_HY4_FLASH_GPU_SAMPLE");return e&&std::atoi(e)!=0;}();
     const bool device_accept=[] {const char* e=std::getenv("STRATA_HY4_FLASH_DEVICE_ACCEPT");return e&&std::atoi(e)!=0;}();
     const bool device_continue=[] {const char* e=std::getenv("STRATA_HY4_FLASH_DEVICE_CONTINUE");return e&&std::atoi(e)!=0;}();
     const bool device_loop=[] {const char* e=std::getenv("STRATA_HY4_FLASH_DEVICE_LOOP");return e&&std::atoi(e)!=0;}();
@@ -397,7 +397,10 @@ int serve_loop(const ServeState& s) {
             catchup_ms += ms_since(start);
         };
         ForwardOptions prompt_options = *s.fo;
-        const int chunk = (request_mtp || s.dfly || picture) ? prefill_chunk_max() :
+        // A zero draft budget routes this request through ordinary target decode.
+        // Keeping the same resident model permits paired runs with identical placement.
+        const bool request_dfly = s.dfly && draft_max > 0 && !picture;
+        const int chunk = (request_mtp || request_dfly || picture) ? prefill_chunk_max() :
             prefill_prompt_chunk(*s.g, prompt_options, ids.size() - reuse);
         auto run_target = [&](const std::vector<int32_t>& input, std::vector<float>& logits, bool want, bool last) {
             const int base = s.cache->len;
@@ -428,7 +431,7 @@ int serve_loop(const ServeState& s) {
         long dfly_drafted = 0, dfly_gated = 0;
         double dfly_propose_ms = 0, dfly_verify_ms = 0;
         std::string dfly_k_hist;
-        if (s.dfly != nullptr && !picture) {
+        if (request_dfly) {
             // Run the shared DFly loop for requests with an external drafter.
             s.dfly->trusted = true;
             DflyRequest req;
@@ -495,6 +498,9 @@ int serve_loop(const ServeState& s) {
                 std::fprintf(stderr, "HY4_FLASH_SUFFIX rounds=%ld accepted=%ld offered=%ld\n",
                              st.copied_rounds, st.copied_accepted, st.copied_offered);
             dfly_rounds = st.rounds;
+            if (st.packets)
+                std::fprintf(stderr, "HY4_FLASH_TREE packets=%ld forks=%ld side_wins=%ld suffix=%ld\n",
+                             st.packets, st.forks, st.side_wins, st.suffix_branches);
             dfly_one_row = st.ar_steps;
             dfly_fallbacks = st.fallbacks;
             dfly_propose_ms = st.propose_ms;
@@ -703,7 +709,7 @@ int serve_loop(const ServeState& s) {
                                         windows, drafts_accepted, drafts_offered);
         if(request_mtp)std::fprintf(stderr,"HY4_FLASH_MTP_STATS windows=%ld accepted=%ld offered=%ld draft_ms=%.3f verify_ms=%.3f catchup_ms=%.3f\n",
             windows,drafts_accepted,drafts_offered,draft_ms,verify_ms,catchup_ms);
-        if (s.dfly != nullptr && !picture)
+        if (request_dfly)
             std::fprintf(stderr, "HY4_FLASH_DFLY_STATS rounds=%ld accepted=%ld offered=%ld one_row=%ld fallbacks=%ld "
                          "propose_ms=%.3f verify_ms=%.3f kv_rounds=%s drafted=%ld gated=%ld kv0_chosen=%ld\n",
                          dfly_rounds, drafts_accepted, drafts_offered, dfly_one_row, dfly_fallbacks, dfly_propose_ms,

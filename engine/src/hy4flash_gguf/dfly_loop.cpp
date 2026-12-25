@@ -137,6 +137,12 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         err = "dfly: k_max must be 1.." + std::to_string(DflyDrafter::kMaxK);
         return DflyFinish::error;
     }
+    const bool tree = req.window == DflyWindow::tree;
+    if (tree && (!req.device_logits || !req.sampler.greedy() || req.sampler.repeat_penalty != 1.f ||
+                 fo.host_reference || (req.stop_tokens && req.stop_tokens->size() > 32))) {
+        err = "dfly tree needs GPU greedy serving, no repetition penalty and at most 32 stops";
+        return DflyFinish::error;
+    }
     const KSeq& kseq = forced_k_seq();
     const KSeq& kvseq = forced_kv_seq();
     if (!kseq.ok || !kvseq.ok) {
@@ -194,7 +200,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     // same: whole chunks while more than a chunk is left, then the rest with logits and the tail capture.
     const auto t_pf = std::chrono::steady_clock::now();
     const char* suffix_option = std::getenv("STRATA_HY4_FLASH_SUFFIX");
-    DflySuffix suffix(suffix_option && std::atoi(suffix_option) != 0 && kseq.ks.empty() && kvseq.ks.empty());
+    DflySuffix suffix((suffix_option ? std::atoi(suffix_option) != 0 : tree) && kseq.ks.empty() && kvseq.ks.empty());
     suffix.index(prompt, N + req.max_new);
     const int chunk = prefill_chunk_max();
     int done = reuse;
@@ -245,6 +251,10 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     }
     if (!rt.drafter.loaded() && !rt.drafter.load(req.draft_path, g, err)) return DflyFinish::error;
 
+    if (!rt.drafter.enable_tree(tree)) {
+        err = "dfly tree requires DFly2.1";
+        return DflyFinish::error;
+    }
     if (req.k_max > rt.drafter.max_drafts()) {
         err = "dfly: --draft-max exceeds the GGUF block size minus the anchor";
         return DflyFinish::error;
@@ -282,7 +292,9 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
                               indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, a, cap + 1).engaged)
             --cap;
         // The neural draft limit does not restrict a verified prompt copy.
-        const int copied = suffix.next(history, cap, remaining - 1, draft);
+        int32_t copy[DflyDrafter::kMaxK];
+        const int suffix_len = suffix.next(history, cap, remaining - 1, tree ? copy : draft);
+        const int copied = tree ? 0 : suffix_len;
         if (!copied) cap = std::min(cap, req.k_max);
         int k = copied ? copied : cap;
         if (!kseq.ks.empty()) k = std::min(cap, kseq.at(round_index));
@@ -308,8 +320,18 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         else if (!copied && k > 0 && req.window == DflyWindow::confidence) kv = gate.choose(conf, k, propose_ms);
         ++round_index;
         const int w = kv + 1;
+        DflyTree topology;
         std::vector<int32_t> inputs{xa};
-        for (int j = 0; j < kv; ++j) inputs.push_back(draft[j]);
+        if (tree) {
+            topology = make_dfly_tree(xa, a, kv, draft, rt.drafter.alternatives(), copy, suffix_len);
+            if (topology.size != w) return fail("dfly: incomplete tree");
+            inputs.assign(topology.token, topology.token + w);
+            if (suffix_len >= 2 && kv >= 3) ++st.suffix_branches;
+            for (int i = 1; i < w; ++i)
+                if (topology.depth(i) != i) { ++st.forks; break; }
+        } else {
+            for (int j = 0; j < kv; ++j) inputs.push_back(draft[j]);
+        }
         // The verify consumes the proposal: the same anchor and context, a prefix of the rows it wrote.
         if (!copied && k > 0 && !rt.drafter.consume_pending(a, w, ctx.generation, err))
             return fail("dfly: the verify does not match the pending proposal: " + err);
@@ -322,6 +344,10 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         co.logits_last_only = false;
         co.device_logits_out = req.device_logits ? &dlg : nullptr;
         co.dfly = &rt.win;
+        if (tree) {
+            co.tree = &topology;
+            co.tree_device = rt.drafter.device_tree();
+        }
         // With offloaded experts use the target's ordinary speculative verification window.
         // The capture still records all candidate rows for Dfly's next proposal and rewind.
         co.speculative = offload_verify;
@@ -352,7 +378,31 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         int m = 0, r = 0;
         DflyFinish fin = DflyFinish::error;
         bool finished = false;
-        for (int j = 0; j < w; ++j) {
+        int output_row[8]{};
+        if (tree) {
+            TreeCommit v{};
+            auto* index = forward_indexer(dense);
+            if (!index || !rt.drafter.commit_tree(dlg, req.sampler.excluded_token, req.stop_tokens,
+                                                    cache, *index, rt.win, v, err))
+                return fail("dfly: tree commit: " + err);
+            ++st.packets;
+            bool side = false;
+            for (int i = 1; i < w; ++i) {
+                if (!(v.path & (1 << i))) continue;
+                side |= draft[r] != topology.token[i];
+                output_row[++r] = i;
+                out.push_back(topology.token[i]);
+            }
+            if (r != v.accepted) return fail("dfly: invalid commit path");
+            st.side_wins += side;
+            out.push_back(v.bonus);
+            history.insert(history.end(), out.begin(), out.end());
+            m = r + 1;
+            if (v.stop || m == remaining) {
+                finished = true;
+                fin = v.stop ? DflyFinish::stop : DflyFinish::length;
+            }
+        } else for (int j = 0; j < w; ++j) {
             const int64_t y = pick(row_of((std::size_t) j), history);
             if (y < 0) { fin = DflyFinish::nonfinite; finished = true; break; }
             const bool match = j < kv && y == draft[j];
@@ -365,7 +415,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             if (!match) break;   // the correction, or the bonus when j == kv
         }
         const int new_len = a + m;
-        if (!dfly_rewind(dense, cache, rt.win, new_len, err))
+        if (!tree && !dfly_rewind(dense, cache, rt.win, new_len, err))
             return fail("dfly: rewind from " + std::to_string(a + w) + " to " + std::to_string(new_len) + ": " + err);
         const double round_ms = ms_since(t_round);
         // Only a round that ran what the window chose teaches it; a fallback paid for a proposal it did not use,
@@ -421,7 +471,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         }
         for (int j = 0; j < m; ++j) {
             produced.push_back(out[(std::size_t) j]);
-            if (req.emit && !req.emit(out[(std::size_t) j], row_of((std::size_t) j))) {
+            if (req.emit && !req.emit(out[(std::size_t) j], row_of(tree ? output_row[j] : j))) {
                 st.decode_ms = ms_since(t_dec);
                 return DflyFinish::cancel;
             }

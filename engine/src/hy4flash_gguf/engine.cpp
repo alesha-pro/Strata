@@ -1906,11 +1906,11 @@ int run_impl(int argc, char** argv) {
         }
         if (const char* v = flag_value(argc, argv, "--draft-window")) {
             if (!dfly_window_parse(v, draft_window)) {
-                std::fprintf(stderr, "\nhy4_flash: --draft-window %s: fixed or confidence\n", v);
+                std::fprintf(stderr, "\nhy4_flash: --draft-window %s: fixed, confidence or tree\n", v);
                 return 2;
             }
         } else if (has_flag(argc, argv, "--draft-window")) {
-            std::fprintf(stderr, "\nhy4_flash: --draft-window needs fixed or confidence\n");
+            std::fprintf(stderr, "\nhy4_flash: --draft-window needs fixed, confidence or tree\n");
             return 2;
         }
     } else if (flag_value(argc, argv, "--draft-model") != nullptr || flag_value(argc, argv, "--draft-max") != nullptr ||

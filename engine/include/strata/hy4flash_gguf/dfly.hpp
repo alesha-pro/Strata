@@ -1,6 +1,7 @@
 #pragma once
 // The DFly drafter reads hidden states and sparse selections from five target layers.
 
+#include "strata/hy4flash_gguf/dfly_tree.hpp"
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -11,6 +12,7 @@ namespace strata::hy4_flash {
 
 struct Geometry;
 struct KvCache;
+struct IndexerCache;
 struct DenseResidency;
 struct DflyCapture;
 
@@ -83,6 +85,11 @@ public:
     /// Verify a prefix of the pending proposal from the same anchor and cache state.
     bool consume_pending(int a, int verify_w, uint64_t generation, std::string& err);
 
+    bool enable_tree(bool enabled);
+    const DflyAlternative* alternatives() const;
+    DflyTree* device_tree() const;
+    bool commit_tree(const float* logits, int excluded, const std::vector<int32_t>* stop,
+                     KvCache&, IndexerCache&, DflyCapture&, TreeCommit&, std::string& err);
     bool loaded() const;
     bool bound() const;
     const std::array<int, 5>& target_layers() const;   ///< as bound (reversed under the negative control)

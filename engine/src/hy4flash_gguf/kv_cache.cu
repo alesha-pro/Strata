@@ -1,5 +1,6 @@
 // src/hy4flash_gguf/kv_cache.cu - latent KV cache with SWA circular ring buffers and tiered paged DSA KV.
 #include "strata/hy4flash_gguf/kv_cache.hpp"
+#include "strata/kernels/tree_rows.cuh"
 #include "strata/hy4flash_gguf/geometry.hpp"
 
 #include "strata/kernels/pdl.hpp"
@@ -538,7 +539,7 @@ __global__ void dsa_gather_selected_k(const unsigned char* __restrict__ vram_rec
                                       int h_n_kv, const int32_t* __restrict__ d_n_kv,
                                       unsigned char* __restrict__ dst_lat,
                                       unsigned char* __restrict__ dst_pe,
-                                      int32_t* __restrict__ sel_out) {
+                                      int32_t* __restrict__ sel_out, const uint8_t* tree_mask, const int32_t* tree_pos) {
     const int n_kv = d_n_kv != nullptr ? *d_n_kv : h_n_kv;
     // Leave a 64-token guard band at the tail of the circular recent ring so speculative
     // verify appends (w <= 16) followed by rollback never expose overwritten ring slots;
@@ -554,7 +555,7 @@ __global__ void dsa_gather_selected_k(const unsigned char* __restrict__ vram_rec
     const int pe_u4 = (int) (pe_row_bytes >> 4);
 
     for (int idx = warp_id; idx < total_rows; idx += num_warps) {
-        const int32_t pos = sel_in[idx];
+        const int32_t pos = kernels::tree_slot(tree_mask, tree_pos, idx / n_sel, sel_in[idx]);
         if (pos < 0 || pos >= n_kv) {
             if (lane == 0) sel_out[idx] = -1;
             continue;
@@ -678,7 +679,8 @@ bool kv_cache_append(KvCache& c, int block, int at, const float* kv_cmpr, const 
 }
 
 bool kv_cache_prepare_attn(const KvCache& c, int block, int n_tok, int n_kv, const int32_t* d_n_kv,
-                           const int32_t* sel, int n_sel, KvAttnView& view, std::string& err, void* stream) {
+                           const int32_t* sel, int n_sel, KvAttnView& view, std::string& err, void* stream,
+                           const uint8_t* tree_mask, const int32_t* tree_pos) {
     if (block < 0 || block >= c.n_blocks) {
         err = "kv_cache_prepare_attn: block out of range";
         return false;
@@ -744,7 +746,7 @@ bool kv_cache_prepare_attn(const KvCache& c, int block, int n_tok, int n_kv, con
             lat_row, pe_row, sel, n_sel, n_tok, n_kv, d_n_kv,
             static_cast<unsigned char*>(c.dsa_gather_cmpr),
             static_cast<unsigned char*>(c.dsa_gather_pe),
-            c.dsa_gather_sel);
+            c.dsa_gather_sel, tree_mask, tree_pos);
         if (cudaGetLastError() != cudaSuccess) {
             err = "kv_cache_prepare_attn: tiered DSA gather failed";
             return false;

@@ -140,7 +140,8 @@ struct KvAttnView {
 };
 
 bool kv_cache_prepare_attn(const KvCache& c, int block, int n_tok, int n_kv, const int32_t* d_n_kv,
-                           const int32_t* sel, int n_sel, KvAttnView& view, std::string& err, void* stream);
+                           const int32_t* sel, int n_sel, KvAttnView& view, std::string& err, void* stream,
+                           const uint8_t* tree_mask = nullptr, const int32_t* tree_pos = nullptr);
 
 /// Bytes a linear cache of this shape occupies, for a budget line.
 std::size_t kv_cache_bytes(int n_blocks, int kv_lora, int n_rot, int max_tokens, int format);

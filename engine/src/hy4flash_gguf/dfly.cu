@@ -3,6 +3,8 @@
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/hy4flash_gguf/attention.hpp"
+#include "strata/hy4flash_gguf/indexer.hpp"
+#include "strata/kernels/tree_rows.cuh"
 #include "strata/hy4flash_gguf/forward.hpp"
 #include "strata/hy4flash_gguf/geometry.hpp"
 #include "strata/hy4flash_gguf/head_screen.hpp"
@@ -31,6 +33,7 @@
 namespace strata::hy4_flash {
 
 namespace {
+#include "dfly_tree.cuh"
 
 constexpr int kF32 = 0, kQ8_0 = 8;
 constexpr int kThreads = 256;
@@ -203,6 +206,9 @@ struct DflyDrafter::Impl {
     std::array<int, 5> layers{};
     std::array<void*, 5> kv_ptr{}, pe_ptr{};
     int max_tokens = 0, max_sel = 0, max_drafts = 0;
+    bool tree_on = false;
+    TreeScratch* tree_scratch = nullptr;
+    std::array<DflyAlternative, DflyDrafter::kMaxK> host_alt{};
     cudaStream_t stream = nullptr;
     void* scratch = nullptr;
     std::size_t scratch_bytes = 0;
@@ -613,6 +619,7 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
     std::vector<std::pair<void**, std::size_t>> plan;
     const auto f4 = [](long long c) { return (std::size_t) c * 4; };
     plan = {
+        {(void**) &m.tree_scratch, sizeof(TreeScratch)},
         {(void**) &m.d_pos, f4(W)},
         {(void**) &m.source_hidden, f4(n)},
         {(void**) &m.source_sel, f4(5LL * m.max_sel)},
@@ -708,6 +715,85 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
     m.tw = tw;
     m.host_pq.assign((std::size_t) W + (std::size_t) W * m.n_head, 0);
     m.is_bound = true;
+    return true;
+}
+
+bool DflyDrafter::enable_tree(bool enabled) {
+    p_->tree_on = enabled && p_->v21;
+    return !enabled || p_->tree_on;
+}
+
+const DflyAlternative* DflyDrafter::alternatives() const { return p_->host_alt.data(); }
+DflyTree* DflyDrafter::device_tree() const { return &p_->tree_scratch->tree; }
+
+bool DflyDrafter::commit_tree(const float* logits, int excluded, const std::vector<int32_t>* stop,
+                              KvCache& cache, IndexerCache& idx, DflyCapture& cap, TreeCommit& verdict,
+                              std::string& err) {
+    const int n = cap.n_rows, base = cap.pos_begin;
+    const int n_stop = stop ? (int)stop->size() : 0;
+    if (!p_->tree_on || !p_->is_bound || !cap.valid || !cap.has_window || !logits ||
+        cache.len != base + n || idx.valid_pos != cache.len || n < 1 || n > 8 || n_stop > 32 ||
+        idx.kpool <= 0 || !idx.counters || cap.win_rows != base % idx.kpool + n ||
+        idx.n_layers > 64 || int(cap.vg.size()) != idx.n_layers || cache.n_blocks > 64 || cap.sel.size() > 64) {
+        err = "dfly tree: inconsistent verify state";
+        return false;
+    }
+    TreeScratch* s = p_->tree_scratch;
+    cudaStream_t stream = p_->stream;
+    TreeKvPlan kv{};
+    kv.lat_words = kv_cache_lat_row_bytes(cache.kv_lora, kv_format(cache)) / 4;
+    kv.pe_words = kv_cache_pe_row_bytes(cache.n_rot, kv_format(cache)) / 4;
+    kv.prefix = cache.dsa_prefix_slots;
+    for (int i = 0; i < cache.n_blocks; ++i) {
+        auto& b = kv.b[i];
+        b.lat = (uint32_t*)cache.kv_cmpr[i];
+        b.pe = (uint32_t*)cache.k_pe[i];
+        b.mask = cache.ring_mask_of(i);
+        if (cache.is_dsa_tiered(i)) {
+            b.mask = cache.dsa_recent_slots - 1;
+            b.host_lat = (uint32_t*)cache.dev_host_kv_cmpr[i];
+            b.host_pe = (uint32_t*)cache.dev_host_k_pe[i];
+            b.prefix_lat = (uint32_t*)cache.dsa_prefix_cmpr[i];
+            b.prefix_pe = (uint32_t*)cache.dsa_prefix_pe[i];
+        }
+    }
+    TreeIndexPlan ip{};
+    ip.counters = (int32_t*)idx.counters;
+    ip.kp = idx.kpool;
+    ip.words = indexer_pool_row_bytes(idx.key_dim, idx.format) / 4;
+    ip.vg_width = 2 * idx.key_dim;
+    ip.layers = idx.n_layers;
+    ip.hidden = (float*)cap.hidden;
+    ip.hidden_width = cap.n_embd;
+    ip.n_sel = cap.n_sel;
+    for (int i = 0; i < idx.n_layers; ++i)
+        ip.layer[i] = {(uint32_t*)idx.pooled[i], (float*)cap.vg[i], (float*)idx.vg[i],
+                       idx.verify_capacity >= n ? (float*)idx.verify_vg[i] : nullptr};
+    const int selected = cap.engaged ? int(cap.sel.size()) : 0;
+    for (int i = 0; i < selected; ++i) ip.sel[i] = (int32_t*)cap.sel[i];
+
+    if (n_stop && cudaMemcpyAsync(s->stop, stop->data(), n_stop * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        err = "dfly tree: stop upload failed";
+        return false;
+    }
+    for (int i = 0; i < n; ++i)
+        device_pick(logits + i * p_->vocab, p_->vocab, s->parts, nullptr, s->pred + i, stream, excluded);
+    tree_walk_k<<<1, 1, 0, stream>>>(s, n_stop);
+    tree_kv_k<<<cache.n_blocks, 256, 0, stream>>>(s, kv);
+    tree_index_k<<<idx.n_layers + 1 + selected, 256, 0, stream>>>(s, ip);
+    const cudaError_t copy = cudaMemcpyAsync(&verdict, &s->verdict, sizeof(verdict), cudaMemcpyDeviceToHost, stream);
+    if (cudaStreamSynchronize(stream) != cudaSuccess || copy != cudaSuccess || cudaGetLastError() != cudaSuccess ||
+        verdict.stop < 0 || verdict.accepted < 0 || verdict.accepted >= n || !(verdict.path & 1)) {
+        err = "dfly tree: device commit failed or nonfinite target row";
+        return false;
+    }
+    cap.n_rows = verdict.accepted + 1;
+    cap.win_rows = base % idx.kpool + cap.n_rows;
+    cache.len = idx.valid_pos = base + cap.n_rows;
+    idx.carry = cache.len % idx.kpool;
+    idx.n_pool = cache.len / idx.kpool;
+    if (idx.verify_base == base) idx.verify_tokens = cap.n_rows;
     return true;
 }
 
@@ -1054,6 +1140,11 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
     if (head.shadow)
         check(cudaMemcpyAsync(exact_ids.data(), head.reference, k * sizeof(int), cudaMemcpyDeviceToHost, s), "audit copy");
 #endif
+    if (tree_on) {
+        alternatives_k<<<k, 256, 0, s>>>(logits, d_ids, vocab, tree_scratch->alt);
+        check(cudaMemcpyAsync(host_alt.data(), tree_scratch->alt, k * sizeof(DflyAlternative),
+                              cudaMemcpyDeviceToHost, s), "alternative copy");
+    }
     check(cudaMemcpyAsync(host_ids.data(), d_ids, (std::size_t) k * 4, cudaMemcpyDeviceToHost, s), "draft copy");
     check(cudaMemcpyAsync(host_flags.data(), d_flags, (std::size_t) k * kernels::kNonfiniteBlocks * 4,
                           cudaMemcpyDeviceToHost, s), "flag copy");

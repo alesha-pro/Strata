@@ -26,6 +26,7 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char* n){nvtxRangePu
 namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #endif
 #include "strata/hy4flash_gguf/forward.hpp"
+#include "strata/hy4flash_gguf/dfly_tree.hpp"
 #include "strata/hy4flash_gguf/dfly.hpp"
 
 #include "strata/hy4flash_gguf/engram_io.hpp"
@@ -3294,7 +3295,7 @@ std::array<std::size_t,Scratch::kCount> prefill_workspace_plan(Gguf& gg, const G
         take(Scratch::kKqv,4ull*vh*h*nt);take(Scratch::kOutSc,mla_output_scratch_bytes(d,vh*h,nt));
         if(sel>0 && g.idx_kpool>0){
             const int max_nsel=g.idx_top_k+g.idx_kpool;
-            const int mp=(kv_stride+g.idx_kpool-1)/g.idx_kpool+1;
+            const int mp=(kv_stride+g.idx_kpool-1)/g.idx_kpool+8;
             take(Scratch::kIndexerSc,indexer_scratch_bytes(g.idx_heads,g.idx_key_dim,g.idx_kpool,nt,mp,max_nsel));
             take(Scratch::kIndexerSel,4ull*std::max(max_nsel,1)*nt);
         }
@@ -4747,6 +4748,19 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         wk.meta_stage_cap = meta_ints * sizeof(int32_t);
     }
+    // Physical append slots remain base+i. Every logical consumer sees base+depth.
+    const uint8_t* tree_mask = nullptr;
+    if (opt.tree) {
+        if (!opt.tree_device || !opt.exact_columns || !opt.dfly || nt > 8 ||
+            opt.tree->size != nt || opt.tree->pos[0] != base_pos || opt.picture) {
+            err = "dfly: invalid tree metadata"; return false;
+        }
+        if (cudaMemcpyAsync(opt.tree_device, opt.tree, sizeof(DflyTree), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            err = "dfly: tree upload failed"; return false;
+        }
+        tree_mask = opt.tree_device->mask;
+    }
+    const int32_t* query_pos = tree_mask ? opt.tree_device->pos : d_pos.as<int32_t>();
     int32_t* const meta_stage = static_cast<int32_t*>(wk.meta_stage);
     std::memcpy(meta_stage, pos.data(), pos.size() * 4);
     if (cudaMemcpyAsync(d_pos.p, meta_stage, pos.size() * 4, cudaMemcpyHostToDevice, stream) !=
@@ -5264,11 +5278,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         for (int i = 0; i < nt; ++i)
             for (int64_t sp2 = 0; sp2 < n_prev; ++sp2) {
                 const int64_t back = n_prev - sp2;                   // how far behind this token
-                const int64_t abs = (int64_t) base_pos + i - back;   // its absolute position
+                const int64_t abs = (opt.tree ? opt.tree->pos[i] : (int64_t)base_pos + i) - back;   // its absolute position
                 int32_t id = 0;
                 if (abs >= 0) {
                     if (abs >= base_pos)
-                        id = tokens[(std::size_t) (abs - base_pos)];
+                        id = tokens[opt.tree ? opt.tree->ancestor(i, int(abs - base_pos)) : int(abs - base_pos)];
                     else if (opt.history != nullptr && abs < (int64_t) opt.history->size())
                         id = (*opt.history)[(std::size_t) abs];
                 }
@@ -5277,7 +5291,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         const uint8_t* mask = nullptr;
         if (opt.picture && base_pos + nt <= static_cast<int>(opt.picture->image_mask.size()))
             mask = opt.picture->image_mask.data() + base_pos;
-        return engram_row_ids(hp, tokens.data(), pos.data(), prev.data(), mask, nt, ids, valid, e);
+        return engram_row_ids(hp, tokens.data(), opt.tree ? opt.tree->pos : pos.data(), prev.data(), mask, nt, ids, valid, e);
     };
     // Read the four blocks' rows concurrently before they are consumed.
     std::vector<std::vector<float>> engram_rows((std::size_t) n_blocks);
@@ -5625,6 +5639,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             return false;
         }
         pq_dev = d_meta.as<int32_t>();
+        pq_meta.tree_mask = tree_mask;
         pq_meta.n_kv = pq_dev;
         pq_meta.head_of = pq_dev + nt;
     }
@@ -5848,6 +5863,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                opt.dfly ? opt.dfly->capacity_rows : 0,
                                opt.dfly ? opt.dfly->sel_cap : 0};
         if (opt.dfly != nullptr) shape.insert(shape.end(), opt.dfly->sel_blocks.begin(), opt.dfly->sel_blocks.end());
+        addresses.push_back(tree_mask);
         if (addresses != wk.persistent_addresses || shape != wk.persistent_shape ||
             wk.persistent_scratch_generation != sc_pool.generation) {
             wk.invalidate_persistent_graphs();
@@ -5911,6 +5927,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             addresses.insert(addresses.end(), v.begin(), v.end());
         for (const auto& b : wk.async_engram_rows) addresses.push_back(b.p);
         for (const auto& b : wk.async_engram_valid) addresses.push_back(b.p);
+        addresses.push_back(tree_mask);
         std::vector<int> shape{kv_stride, kv_format(*opt.cache), opt.dfly->capacity_rows, head_screen_topk,
                               opt.dfly->sel_cap, opt.dfly->n_embd, opt.dfly->key_dim, opt.dfly->kpool};
         shape.insert(shape.end(), opt.dfly->sel_blocks.begin(), opt.dfly->sel_blocks.end());
@@ -6255,6 +6272,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }();
         const bool pq_merged = pq_meta.n_kv != nullptr && !pq_loop_env &&
                                mla_per_query_supported(kv_lora, n_rot, n_head, opt.cache->fp16, kb.type, vb.type);
+        if (tree_mask && nt > 1 && !pq_merged) {
+            err = "dfly: tree verification requires merged tensor-core MLA"; return false;
+        }
         const bool per_query = pq_merged || ((per_query_env || opt.exact_columns) && opt.cache != nullptr &&
                                              nt >= 2 && nt <= kGemmT);
         // Sized by the RESERVED context, not by how long the sequence is now: a buffer that grows every
@@ -6347,10 +6367,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if (profile) profile->project.mark(stream);
         mla_project(reduced.as<float>(), qa.p, qa.type, qan.as<float>(), qb.p, qb.type, kvm.p, kvm.type,
                     kvn.as<float>(), n_embd, q_lora, kv_lora, qk_head, n_rot, n_head, nt,
-                    d_pos.as<int32_t>(), rms_eps, rope_base, p_sc.p, pj, cur_in, stream, opt.picture ? opt.picture->rope : ImageRope{},
+                    query_pos, rms_eps, rope_base, p_sc.p, pj, cur_in, stream, opt.picture ? opt.picture->rope : ImageRope{},
                     opt.cache, il, d_len.as<int32_t>());
         probe("mla_project");
-        const bool shard_heads = wk.team && opt.cache && kv_format(*opt.cache) == kKvQ8 &&
+        // Peer staging uses physical positions and cannot convey per-query ancestor masks.
+        const bool shard_heads = !tree_mask && wk.team && opt.cache && kv_format(*opt.cache) == kKvQ8 &&
             (peer::attention_mode() & (nt > kWindowTokens ? 1 : 2)) && !opt.picture &&
             (n_head == 32 || n_head == 64) && kv_lora == 512 && n_rot == 64 &&
             qk_head == 256 && nope == 192 && v_head == 256 &&
@@ -6418,10 +6439,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 if (profile::active) profile::start("dsa_indexer", stream);
                 indexer_select(*wk.idx, ilayer, iw, plan, cur_in.q8, reduced.as<float>(), pj.q_resid_q8,
                                pj.q_resid, mc, n_embd, q_lora, g.idx_heads, n_rot, nt, base_pos,
-                               d_pos.as<int32_t>(), rope_base, rms_eps, ix_sel.as<int32_t>(), ix_sc.p,
+                               query_pos, rope_base, rms_eps, ix_sel.as<int32_t>(), ix_sc.p,
                                stream, opt.picture ? opt.picture->rope : ImageRope{},
                                opt.dfly != nullptr && opt.dfly->mode == DflyCapture::Mode::verify_window
-                                   ? (float*) opt.dfly->vg[(std::size_t) ilayer] : nullptr);
+                                   ? (float*) opt.dfly->vg[(std::size_t) ilayer] : nullptr, tree_mask);
                 if (profile::active) profile::stop(stream);
                 if (opt.dfly != nullptr && plan.engaged) {
                     // The selection buffer is shared by every sparse block and the next one overwrites it,
@@ -6471,7 +6492,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             KvAttnView kv_view{};
             if (!kv_cache_prepare_attn(*opt.cache, il, nt, pq_merged ? (base_pos + nt) : n_kv,
                                        attn_d_n_kv,
-                                       sel, n_sel, kv_view, err, stream))
+                                       sel, n_sel, kv_view, err, stream, tree_mask, query_pos))
                 return false;
             // A large sparse tile would otherwise reread the mapped host
             // backing for every query and every group of heads. The recent
@@ -6589,7 +6610,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             // Every query's own count comes from pq_meta; n_kv is the largest of them.
             mla_attention(absorbed.as<float>(), pj.q_pe, keys, keys_pe, keys_format, sinks.as<float>(), vb.p,
                           vb.type, kv_lora, n_rot, v_head, n_head, nt, attn_sel_is_slots ? attn_n_kv : (base_pos + nt),
-                          d_pos.as<int32_t>(), attn_kv_pos, window, 1.0f / std::sqrt((float) qk_head),
+                          query_pos, attn_kv_pos, window, 1.0f / std::sqrt((float) qk_head),
                           kqv.as<float>(), at_sc.p, stream, attn_kv_stride, nullptr, attn_sel, n_sel, max_sel,
                           &pq_meta, attn_ring_mask, attn_kv_pos_linear, attn_sel_is_slots);
         } else if (per_query) {

@@ -147,6 +147,15 @@ def run(args, label, flags, extra, cases):
         for turn in (0, 1):
             if not any(r["offered"] > r["accepted"] for r in results[turn::2]):
                 raise RuntimeError(f"{label} missing rejection coverage on turn {turn + 1}")
+    if label.startswith("tree"):
+        packets = re.findall(r"HY4_FLASH_TREE packets=(\d+) forks=(\d+) side_wins=(\d+) suffix=(\d+)", stderr)
+        if warmup > 1:
+            packets = packets[1:]
+        if len(packets) != len(results) or any(int(p[0]) != r["steps"] for p, r in zip(packets, results)):
+            raise RuntimeError(f"{label} missing device commit packets")
+        for row, counts in zip(results, packets):
+            row.update(zip(("packets", "forks", "side_wins", "suffix"), map(int, counts)))
+    (args.out / f"{label}.json").write_text(json.dumps(results) + "\n")
     return results
 
 
@@ -192,6 +201,9 @@ def main():
         arms.append(("mtp_hybrid", mtp + ["2"], {**mg, **lookup}))
     graph = {"STRATA_HY4_FLASH_DFLY_PROPOSAL_GRAPH": "1"}
     draft = ["--draft", "dfly", "--draft-model", str(args.draft.resolve()), "--draft-max"]
+    if args.arm:
+        for k in (1, 3, 7):
+            arms.append((f"tree{k}", draft + [str(k), "--draft-window", "tree"], {**graph, **lookup}))
     for k in range(2, 8):
         arms.append((f"k{k}", draft + [str(k)], graph))
     for k in (3, 4, 7):
@@ -222,7 +234,8 @@ def main():
         accepted = sum(row["accepted"] for row in rows)
         report[name] = dict(accepted=accepted, offered=offered, acceptance=accepted / offered if offered else None,
                             accepted_per_ms=accepted / ms,
-                            step_ms=ms / steps, net_tps=1000 * len(rows) * (args.tokens - 1) / ms)
+                            tau=(steps + accepted) / steps, step_ms=ms / steps,
+                            net_tps=1000 * len(rows) * (args.tokens - 1) / ms)
     (args.out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     winners = {key: max(report, key=lambda name: report[name][key])
                for key in ("accepted_per_ms", "net_tps")}

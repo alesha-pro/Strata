@@ -113,7 +113,7 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
                     const int32_t* q_pos, float freq_base, float rms_eps, int32_t* sel_cells, void* scratch,
                     void* stream, ImageRope image = {},
                     /// Save the incomplete group for rollback before verification overwrites it.
-                    float* window_save = nullptr);
+                    float* window_save = nullptr, const uint8_t* tree_mask = nullptr);
 
 /// Restore the incomplete pooling group for the accepted prefix.
 bool indexer_restore_window(IndexerCache& c, const std::vector<void*>& windows, int win_start, int end_pos,

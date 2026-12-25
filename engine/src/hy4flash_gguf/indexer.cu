@@ -1,4 +1,5 @@
 #include "strata/hy4flash_gguf/indexer.hpp"
+#include "strata/kernels/tree_rows.cuh"
 #include "strata/hy4flash_gguf/round_state.hpp"
 
 #include "strata/hy4flash_gguf/attention.hpp"
@@ -50,7 +51,9 @@ inline int idx_sm_count() {
 __device__ inline int idx_carry(const int32_t* cnt) { return cnt[0]; }
 __device__ inline int idx_npool(const int32_t* cnt) { return cnt[1]; }
 __device__ inline int idx_nnew(const int32_t* cnt, int n_tok, int kpool) {
-    return (idx_carry(cnt) + n_tok) / kpool;
+    // A tree stages one possible pool per physical row. A stride of
+    // one bypasses the logical carry for staging and scoring only.
+    return kpool == 1 ? n_tok : (idx_carry(cnt) + n_tok) / kpool;
 }
 
 /// The unfinished group's rows, from the layer's own store into the front of `vgs`.
@@ -86,28 +89,36 @@ __global__ void pack_vg(const float* __restrict__ v, const float* __restrict__ g
 
 /// Launch to reserved capacity and check the live group count on device.
 __global__ void pool_k(const float* __restrict__ vgs, const float* __restrict__ ape, float* __restrict__ out,
-                       int key_dim, int kpool, int n_tok, const int32_t* __restrict__ cnt) {
+                       int key_dim, int kpool, int n_tok, const int32_t* __restrict__ cnt,
+                       const uint8_t* mask, const int32_t* pos) {
     const int g = (int) blockIdx.x;
     const int d = (int) threadIdx.x;
     if (d >= key_dim) return;
-    if (g >= idx_nnew(cnt, n_tok, kpool)) {
+    if (mask ? (pos[g] + 1) % kpool != 0 : g >= idx_nnew(cnt, n_tok, kpool)) {
         out[(std::size_t) g * key_dim + d] = 0.f;
         return;
     }
     const int row = 2 * key_dim;
 
+    // Only rows that close a logical pool reach here. Incoming carry
+    // rows precede the root. New members are ancestors of this row.
+    auto member = [=](int k) {
+        if (!mask) return kpool * g + k;
+        const int depth = pos[g] - pos[0] + 1 - kpool + k;
+        return idx_carry(cnt) + (depth < 0 ? depth : kernels::tree_row(mask[g], depth));
+    };
     // softmax over the kpool members, independently per dimension
     float mx = -INFINITY;
     for (int k = 0; k < kpool; ++k) {
-        const float l = vgs[(std::size_t) (kpool * g + k) * row + key_dim + d] + ape[(std::size_t) k * key_dim + d];
+        const float l = vgs[(std::size_t) member(k) * row + key_dim + d] + ape[(std::size_t) k * key_dim + d];
         mx = l > mx ? l : mx;
     }
     float sum = 0.f, acc = 0.f;
     for (int k = 0; k < kpool; ++k) {
-        const float l = vgs[(std::size_t) (kpool * g + k) * row + key_dim + d] + ape[(std::size_t) k * key_dim + d];
+        const float l = vgs[(std::size_t) member(k) * row + key_dim + d] + ape[(std::size_t) k * key_dim + d];
         const float e = __expf(l - mx);
         sum += e;
-        acc = __fmaf_rn(e, vgs[(std::size_t) (kpool * g + k) * row + d], acc);
+        acc = __fmaf_rn(e, vgs[(std::size_t) member(k) * row + d], acc);
     }
     out[(std::size_t) g * key_dim + d] = acc / sum;
 }
@@ -142,10 +153,24 @@ __global__ void reference_pool_four(const float* input, const float* ape, float*
 /// The first member's position for each group formed in this call: `kpool * (n_pool + g)`. A dead slot gets
 /// 0, which is a position the rope accepts and nothing reads.
 __global__ void pool_pos(int32_t* __restrict__ pos, int kpool, int max_new, int n_tok,
-                         const int32_t* __restrict__ cnt) {
+                         const int32_t* __restrict__ cnt, const int32_t* tree_pos) {
     const int g = (int) blockIdx.x * kBlock + (int) threadIdx.x;
     if (g >= max_new) return;
+    if (tree_pos) { pos[g] = tree_pos[g] / kpool * kpool; return; }
     pos[g] = g < idx_nnew(cnt, n_tok, kpool) ? (int32_t) (kpool * (idx_npool(cnt) + g)) : 0;
+}
+
+// The scorer computes one value per physical candidate. Restore logical
+// pool order before radix selection, including its original tie breaker.
+// The kth closing ancestor always has row >= k, so forward copies are safe.
+__global__ void tree_scores(float* scores, int stride, int kp, const int32_t* cnt,
+                            const uint8_t* mask, const int32_t* pos, int nt) {
+    const int t = threadIdx.x;
+    if (t >= nt) return;
+    float* row = scores + (size_t)t * stride + idx_npool(cnt);
+    const int count = (pos[t] + 1) / kp - idx_npool(cnt);
+    for (int g = 0; g < count; ++g)
+        row[g] = row[kernels::tree_row(mask[t], (g + 1) * kp - 1 - idx_carry(cnt))];
 }
 
 /// Append completed keys after the previously pooled keys in F32, F16, BF16, or Q8_0 (per-32 scale).
@@ -885,7 +910,7 @@ IndexerCache::~IndexerCache() {
 }
 
 std::size_t indexer_cache_bytes(int n_layers, int key_dim, int kpool, int max_tokens, int format) {
-    const std::size_t max_pool = (std::size_t) ((max_tokens + kpool - 1) / kpool) + 1;
+    const std::size_t max_pool = (std::size_t) ((max_tokens + kpool - 1) / kpool) + 8;
     return (std::size_t) n_layers *
            (max_pool * indexer_pool_row_bytes(key_dim, format) +
             (std::size_t) 2 * key_dim * kpool * sizeof(float));
@@ -914,7 +939,7 @@ bool indexer_cache_init(IndexerCache& c, const std::vector<int32_t>& block_has_i
     c.key_dim = key_dim;
     c.kpool = kpool;
     c.format = format;
-    c.max_pool = (max_tokens + kpool - 1) / kpool + 1;
+    c.max_pool = (max_tokens + kpool - 1) / kpool + 8;
     c.n_pool = 0;
     c.carry = 0;
     c.pooled.assign((std::size_t) n, nullptr);
@@ -1073,13 +1098,13 @@ std::size_t indexer_scratch_bytes(int heads, int key_dim, int kpool, int n_tok, 
     add((std::size_t) key_dim * n_tok);                       // iv
     add((std::size_t) key_dim * n_tok);                       // ig
     add((std::size_t) 2 * key_dim * (n_tok + kpool));         // vgs
-    add((std::size_t) key_dim * ((n_tok / kpool) + 2));       // pooled_raw
-    add((std::size_t) key_dim * ((n_tok / kpool) + 2));       // the rope's fixed staging, see commit_pooled_k
+    add((std::size_t) key_dim * std::max(n_tok / kpool + 2, std::min(n_tok, 8)));       // pooled_raw
+    add((std::size_t) key_dim * std::max(n_tok / kpool + 2, std::min(n_tok, 8)));       // the rope's fixed staging, see commit_pooled_k
     add((std::size_t) heads * key_dim * n_tok);               // iq
     add((std::size_t) heads * key_dim * n_tok);               // iq roped
     add((std::size_t) heads * n_tok);                         // wgt
     add((std::size_t) max_pool * n_tok);                      // score
-    b += (((std::size_t) ((n_tok / kpool) + 2) * sizeof(int32_t)) + 15) & ~(std::size_t) 15;  // pool pos
+    b += (((std::size_t) std::max(n_tok / kpool + 2, std::min(n_tok, 8)) * sizeof(int32_t)) + 15) & ~(std::size_t) 15;  // pool pos
     b += 4096;  // the Q8_1 images below, rounded up with room for the block padding
     b += (std::size_t) own::act_size(key_dim, n_tok);
     (void) n_sel;
@@ -1096,7 +1121,7 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
                     const void* cur_q8, const float* cur_f16, const void* q_resid_q8, const float* q_resid_f16,
                     MatCtx* mc, int n_embd, int q_lora, int heads, int n_rot, int n_tok, int base_pos,
                     const int32_t* q_pos, float freq_base, float rms_eps, int32_t* sel_cells, void* scratch,
-                    void* stream, ImageRope image, float* window_save) {
+                    void* stream, ImageRope image, float* window_save, const uint8_t* tree_mask) {
     if (layer < 0 || layer >= c.n_layers) throw std::invalid_argument("indexer_select: layer out of range");
     if (cur_q8 == nullptr || q_resid_q8 == nullptr || scratch == nullptr || stream == nullptr)
         throw std::invalid_argument("indexer_select: a stream and non-null inputs");
@@ -1113,13 +1138,13 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     float* iv = (float*) take((std::size_t) kd * n_tok * sizeof(float));
     float* ig = (float*) take((std::size_t) kd * n_tok * sizeof(float));
     float* vgs = (float*) take((std::size_t) 2 * kd * (n_tok + kp) * sizeof(float));
-    float* praw = (float*) take((std::size_t) kd * ((n_tok / kp) + 2) * sizeof(float));
-    float* pstage = (float*) take((std::size_t) kd * ((n_tok / kp) + 2) * sizeof(float));
+    float* praw = (float*) take((std::size_t) kd * std::max(n_tok / kp + 2, std::min(n_tok, 8)) * sizeof(float));
+    float* pstage = (float*) take((std::size_t) kd * std::max(n_tok / kp + 2, std::min(n_tok, 8)) * sizeof(float));
     float* iq = (float*) take((std::size_t) heads * kd * n_tok * sizeof(float));
     float* iqr = (float*) take((std::size_t) heads * kd * n_tok * sizeof(float));
     float* wgt = (float*) take((std::size_t) heads * n_tok * sizeof(float));
     float* score = (float*) take((std::size_t) c.max_pool * n_tok * sizeof(float));
-    int32_t* ppos = (int32_t*) take((std::size_t) ((n_tok / kp) + 2) * sizeof(int32_t));
+    int32_t* ppos = (int32_t*) take((std::size_t) std::max(n_tok / kp + 2, std::min(n_tok, 8)) * sizeof(int32_t));
     void* ikq8 = take((std::size_t) own::act_size(kd, n_tok) + 2048);
 
     // Derive pooled values and gates from the normalized key projection.
@@ -1146,7 +1171,8 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
 
     // Complete pooled keys even when the current sequence is too short to use sparse selection.
     const int32_t* cnt = (const int32_t*) c.counters;
-    const int max_new = n_tok / kp + 1;        // the most groups a chunk of n_tok can complete
+    const int pool_stride = tree_mask ? 1 : kp;
+    const int max_new = tree_mask ? n_tok : n_tok / kp + 1;        // the most groups a chunk of n_tok can complete
     carry_load_k<<<grid_for((long long) 2 * kd * kp), kBlock, 0, s>>>((const float*) c.vg[(std::size_t) layer],
                                                                      vgs, kd, kp, cnt);
     pack_vg<<<grid_for((long long)kd * n_tok), kBlock, 0, s>>>(iv, ig, vgs, kd, n_tok, cnt, reference);
@@ -1171,27 +1197,27 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     if (reference)
         reference_pool_four<<<max_new, kd, 0, s>>>(vgs, w.ape, praw, kd, cnt, n_tok);
     else
-        pool_k<<<max_new, kd, 0, s>>>(vgs, w.ape, praw, kd, kp, n_tok, cnt);
+        pool_k<<<max_new, kd, 0, s>>>(vgs, w.ape, praw, kd, kp, n_tok, cnt, tree_mask, q_pos);
     own::rms_norm_weighted_wide(praw, w.compressor_norm, max_new, kd, rms_eps, stream);
-    pool_pos<<<grid_for(max_new), kBlock, 0, s>>>(ppos, kp, max_new, n_tok, cnt);
+    pool_pos<<<grid_for(max_new), kBlock, 0, s>>>(ppos, kp, max_new, n_tok, cnt, tree_mask ? q_pos : nullptr);
     // Rotate only the tail of the 128-channel head.
     rope_norm_head_tail(praw, pstage, kd, n_rot, 1, max_new, ppos, freq_base, stream, image);
     if (c.format == kIdxF16) {
         commit_pooled_f16_k<<<grid_for((long long) kd * max_new), kBlock, 0, s>>>(
-            pstage, static_cast<__half*>(c.pooled[(std::size_t) layer]), kd, max_new, n_tok, kp, cnt);
+            pstage, static_cast<__half*>(c.pooled[(std::size_t) layer]), kd, max_new, n_tok, pool_stride, cnt);
     } else if (c.format == kIdxBF16) {
         commit_pooled_bf16_k<<<grid_for((long long) kd * max_new), kBlock, 0, s>>>(
-            pstage, static_cast<__nv_bfloat16*>(c.pooled[(std::size_t) layer]), kd, max_new, n_tok, kp, cnt);
+            pstage, static_cast<__nv_bfloat16*>(c.pooled[(std::size_t) layer]), kd, max_new, n_tok, pool_stride, cnt);
     } else if (c.format == kIdxQ8) {
         const int total_sb = max_new * (kd >> 5);
         const int blocks = std::max(1, std::min(4096, (total_sb + 7) / 8));
         commit_pooled_q8_k<<<blocks, 256, 0, s>>>(
-            pstage, static_cast<unsigned char*>(c.pooled[(std::size_t) layer]), kd, max_new, n_tok, kp, cnt);
+            pstage, static_cast<unsigned char*>(c.pooled[(std::size_t) layer]), kd, max_new, n_tok, pool_stride, cnt);
     } else {
         commit_pooled_f32_k<<<grid_for((long long) kd * max_new), kBlock, 0, s>>>(
-            pstage, static_cast<float*>(c.pooled[(std::size_t) layer]), kd, max_new, n_tok, kp, cnt);
+            pstage, static_cast<float*>(c.pooled[(std::size_t) layer]), kd, max_new, n_tok, pool_stride, cnt);
     }
-    carry_store_k<<<grid_for((long long) 2 * kd * kp), kBlock, 0, s>>>(vgs, (float*) c.vg[(std::size_t) layer],
+    if (!tree_mask) carry_store_k<<<grid_for((long long) 2 * kd * kp), kBlock, 0, s>>>(vgs, (float*) c.vg[(std::size_t) layer],
                                                                       kd, kp, n_tok, cnt);
     // The caller advances both counters once for all layers; this one only writes its own rows.
 
@@ -1220,18 +1246,19 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
         dim3 g((unsigned) score_blocks, (unsigned) n_tok);
         if (c.format == kIdxF16) {
             score_tc_16x128_k<kIdxF16><<<g, 256, 0, s>>>(iqr, wgt, c.pooled[(std::size_t) layer], score,
-                                                         c.max_pool, n_tok, kp, cnt, 0);
+                                                         c.max_pool, n_tok, pool_stride, cnt, 0);
         } else if (c.format == kIdxBF16) {
             score_tc_16x128_k<kIdxBF16><<<g, 256, 0, s>>>(iqr, wgt, c.pooled[(std::size_t) layer], score,
-                                                          c.max_pool, n_tok, kp, cnt, 0);
+                                                          c.max_pool, n_tok, pool_stride, cnt, 0);
         } else if (c.format == kIdxQ8) {
             score_tc_16x128_k<kIdxQ8><<<g, 256, 0, s>>>(iqr, wgt, c.pooled[(std::size_t) layer], score,
-                                                        c.max_pool, n_tok, kp, cnt, 0);
+                                                        c.max_pool, n_tok, pool_stride, cnt, 0);
         } else {
             score_fast_f32_16x128_k<<<g, 256, 0, s>>>(
                 iqr, wgt, static_cast<const float*>(c.pooled[(std::size_t) layer]), score, c.max_pool,
-                n_tok, kp, cnt, 0);
+                n_tok, pool_stride, cnt, 0);
         }
+        if (tree_mask) tree_scores<<<1, 32, 0, s>>>(score, c.max_pool, kp, cnt, tree_mask, q_pos, n_tok);
         select_radix_k<<<n_tok, kSelectBlock, 0, s>>>(score, sel_cells, c.max_pool, plan.n_sel, kp, plan.n_top,
                                                       q_pos, plan.select_tail);
     } else {
@@ -1244,7 +1271,8 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
                                                          kp, q_pos, plan.n_top, plan.select_tail);
         else
             score_k<16, 128><<<g, 128, 0, s>>>(iqr, wgt, (const float*) c.pooled[(std::size_t) layer], score,
-                                               c.max_pool, n_tok, kp, cnt);
+                                               c.max_pool, n_tok, pool_stride, cnt);
+        if (tree_mask) tree_scores<<<1, 32, 0, s>>>(score, c.max_pool, kp, cnt, tree_mask, q_pos, n_tok);
         select_k<<<n_tok, kBlock, 0, s>>>(score, sel_cells, c.max_pool, plan.n_sel, kp, plan.n_top, q_pos,
                                           plan.select_tail, reference);
     }
