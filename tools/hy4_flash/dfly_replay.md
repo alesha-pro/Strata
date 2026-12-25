@@ -45,3 +45,26 @@ No alternative borrows descendants from the original correction chain.
 Replay is exact for the recorded greedy trajectory and these decisions.
 It does not establish that live multi-row verification reproduces that
 trajectory. Compare live IDs and round counts separately.
+
+## Tree allocation and temperature
+
+Run `python fit_dfly_tree.py "$run/dev.json" "$run/test.json" --header "$run/plan.hpp"`.
+The two prompt sets must be disjoint. For each of W=4 and W=8, the
+search covers every ordered partition of W-1 into groups of 1 to 3
+candidates. Each group expands only the trunk. Confidence gating removes
+the lowest-scoring sibling while the top-to-sibling logit gap times the
+slot scale exceeds the threshold. Spend leftover capacity on more trunk
+slots, including one candidate per slot beyond the end of the table.
+The gap grid includes 0.25, 0.5, 1, 1.5, 2, 3 and an effectively open gate.
+A positive scale per depth minimizes conditional top-two log loss on
+reachable dev prefixes. Scaling can only affect branching.
+
+The search separately scores policies with and without the stock suffix
+copy trigger. Suffix hits use a linear proposal instead of branching.
+The C++17 table minimizes total dev passes, breaking ties in favor of the
+first candidate in search order. The held-out report includes a linear
+baseline and the unscaled and scaled winners in each group. These are
+offline pass counts at fixed K=7. Limiting the verifier to W=4 does not
+recompute K=3 draft activations. Check live throughput and all target IDs
+before enabling any policy. Keep calibration experimental unless held-out
+tau improves by at least 0.35 and the live gate also passes.

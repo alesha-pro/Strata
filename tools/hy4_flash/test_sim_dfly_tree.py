@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: MIT
 import unittest
 
-from sim_dfly_tree import audit, replay
+if __package__:
+    from .sim_dfly_tree import audit, replay
+    from .fit_dfly_tree import Suffix, calibrate, header, plan, results
+else:
+    from sim_dfly_tree import audit, replay
+    from fit_dfly_tree import Suffix, calibrate, header, plan, results
 
 
 def answer(ids):
@@ -50,6 +55,38 @@ class Replay(unittest.TestCase):
     def test_tree_over_budget(self):
         with self.assertRaises(ValueError):
             replay(answer(list(range(9))), policy=lambda slots, pos: [(1, 2)]*4)
+
+
+class Grid(unittest.TestCase):
+    def test_gate_conserves_budget(self):
+        slots = answer(list(range(12)))["rows"][0]["fast"]
+        self.assertEqual(plan(slots, 0, layout=(2, 1), gap=1.), [(1, 11), (2,)])
+        self.assertEqual(plan(slots, 0, layout=(2, 1), gap=.5), [(1,), (2,), (3,)])
+        self.assertEqual(plan(slots, 0, layout=(2, 1), gap=.5, scale=[.5]*7),
+                         [(1, 11), (2,)])
+
+    def test_suffix_considers_only_committed_tokens(self):
+        case = dict(prompt=list(range(20))+[0,1,2,3], ids=list(range(4, 20))+[99]*10)
+        copy = Suffix(case)
+        self.assertEqual(copy.next(0, 3), [5,6,7])
+        self.assertEqual(copy.next(4, 3), [9,10,11])
+        case["ids"][4] = 102
+        copy = Suffix(case)
+        self.assertEqual(copy.next(0, 3), [5,6,7])
+        self.assertEqual(copy.next(4, 3), [])
+
+    def test_no_test_leakage(self):
+        dev = dict(answer(list(range(10))), prompt=[1], split="dev")
+        test = dict(answer(list(range(10))), prompt=[1], split="test")
+        with self.assertRaises(ValueError):
+            list(results([dev], [test]))
+        test["prompt"] = [2]
+        self.assertEqual(calibrate([dev]), [3.]*7)
+        report = list(results([dev], [test]))
+        self.assertEqual(len(report), 12)
+        policy = header(report)
+        test["ids"] = list(range(11,21))
+        self.assertEqual(header(list(results([dev], [test]))), policy)
 
 
 if __name__ == "__main__":
