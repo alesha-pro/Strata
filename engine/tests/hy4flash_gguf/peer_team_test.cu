@@ -28,6 +28,41 @@ template<class T> T* gpu(size_t n, const T* src = nullptr) {
     return p;
 }
 
+static void check_moe_layout(Team& team, const void* matrix, cudaStream_t s) {
+    // Exercise the caller too. A Team::moe test alone cannot detect a
+    // mismatch between the primary's scratch planner and latent_moe.
+    constexpr int m = 257, width = 3072;
+    const auto compact = latent_moe_scratch_bytes(width,dim,dim,experts,picks,m,8,8,8,0,0,false,true);
+    const auto full = latent_moe_scratch_bytes(width,dim,dim,experts,picks,m,8,8,8);
+    auto* arena = gpu<char>(full);
+    std::vector<float> input(m*width,0.125f), norm(width,1.f);
+    auto* x = gpu(input.size(),input.data());
+    auto* y = gpu<float>(input.size());
+    auto* post = gpu(norm.size(),norm.data());
+    auto* router = gpu<float>(experts*width);
+    check(cudaMemsetAsync(router,0,experts*width*sizeof(float),s),"router");
+    LatentMoeWeights w{};
+    w.block = 1;
+    w.team = &team;
+    w.gate_inp = router;
+    w.post_norm = post;
+    w.routed_down = w.routed_up = w.gate_shexp = w.up_shexp = w.down_shexp = matrix;
+    w.routed_down_type = w.routed_up_type = w.gate_shexp_type = w.up_shexp_type = w.down_shexp_type = 8;
+    w.gate_exps_type = w.up_exps_type = w.down_exps_type = 8;
+    LatentMoeTrace trace{};
+    latent_moe(x,w,width,dim,dim,experts,picks,m,1.f,7.f,1e-6f,y,arena,s,&trace);
+    check(cudaStreamSynchronize(s),"layer synchronization");
+    const auto within = [&](const float* p, size_t elems) {
+        return p && reinterpret_cast<const char*>(p) >= arena &&
+            reinterpret_cast<const char*>(p+elems) <= arena+compact;
+    };
+    if (trace.parts || !within(trace.latent,m*dim) || !within(trace.shexp,m*width) ||
+        !within(trace.first_up,dim))
+        throw std::runtime_error("peer MoE offsets exceed compact scratch");
+    std::printf("peer MoE T=%d within %zu bytes\n",m,compact);
+    for (void* ptr : std::vector<void*>{arena,x,y,post,router}) check(cudaFree(ptr),"free layer");
+}
+
 static void check_index(Team& team, int m, int live, int fmt, cudaStream_t s) {
     // Uneven rank boundaries, the four-position tail and a non-vector-aligned
     // pool count. At 256K the two-rank test crosses a local score stripe.
@@ -299,6 +334,7 @@ int main() try {
         if (std::memcmp(expected.data(), output.data(), cols*8*4)) throw std::runtime_error("TP mismatch");
     }
     std::puts("TP attention/shared output projections: bit exact");
+    if (!overlap && stats.slots == experts) check_moe_layout(*team,w,s);
     if (attention_mode() == 3) {
         check_heads(*team,32,0,s);
         check_heads(*team,64,128,s);

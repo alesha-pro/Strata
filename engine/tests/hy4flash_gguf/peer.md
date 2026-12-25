@@ -107,6 +107,15 @@ to zero to return to ordinary EP.
   is copied to GPU0 for all queries. Budget an extra 672 bytes per reserved
   token with Q8 latent and F16 rope. Layer-major execution reuses that copy
   across consecutive tiles of the layer.
+- STRATA_HY4_FLASH_EP_INDEXER=1 distributes sparse query rows across ranks
+  on contiguous text prompts of at least 256 rows with the fast indexer.
+  Each peer scores its queries against the compact pooled keys and sends
+  only the selected cell IDs back. The position of each query still limits
+  its visible keys. Scores use idle expert scratch in stripes, freeing the
+  primary's full prompt score matrix. At 4096 rows and 65601 pools that
+  matrix would occupy 1,074,806,784 bytes. Verification keeps the device
+  counters on the primary. Run the peer team test with this switch enabled
+  to compare every selected cell with the unsharded Q8 and F16 paths.
 - STRATA_HY4_FLASH_EP_ROOT=1 sends a contiguous input packet to each peer
   for prompts. Only GPU0 consumes the reduced latent. Each peer copies its
   FP32 output back once. For decode, each 64-bit posted store contains a
