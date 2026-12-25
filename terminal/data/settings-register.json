@@ -16776,6 +16776,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY41_COMPACT_MLA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/mat.cu",
+     "line": 494,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Join latent projections and write normalized Q8 keys directly.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "02dffe7259",
+   "first_date": "2026-12-25",
+   "last_commit": "02dffe7259",
+   "last_date": "2026-12-25",
+   "since": null
+  },
+  {
    "name": "STRATA_HY41_DFLY_FAST_HEAD",
    "backends": [
     "cuda-hip"
@@ -17179,6 +17212,39 @@
    "note": "Set the first tensor core prompt width between 16 and 256. Defaults to 256. Smaller cutovers change arithmetic from Q8_1 to FP16 input with FP32 accumulation.",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY41_PAIRED_SCREEN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/own/head_screen.cu",
+     "line": 1097,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Process two output screen rows together.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "02dffe7259",
+   "first_date": "2026-12-25",
+   "last_commit": "02dffe7259",
+   "last_date": "2026-12-25",
+   "since": null
   },
   {
    "name": "STRATA_HY41_PROFILE",
