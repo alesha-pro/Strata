@@ -19,7 +19,7 @@ struct TraceTile final : SmartExpertCache {
     int start = 0, size = 0;
     uint16_t* hidden = nullptr;
     int32_t* ids = nullptr;
-    cudaStream_t stream = nullptr;
+    cudaEvent_t copied = nullptr;
     bool active = false;
 
     explicit TraceTile(int n) : capacity(n), half(size_t(n) * dim * sizeof(uint16_t)) {
@@ -27,9 +27,15 @@ struct TraceTile final : SmartExpertCache {
         const size_t rows = size_t(n) * layers;
         trace_check(cudaMallocHost(reinterpret_cast<void**>(&hidden), rows * (dim * 2 + k * 4)));
         ids = reinterpret_cast<int32_t*>(hidden + rows * dim);
+        const auto rc = cudaEventCreateWithFlags(&copied, cudaEventDisableTiming);
+        if (rc != cudaSuccess) {
+            cudaFreeHost(hidden);
+            trace_check(rc);
+        }
     }
     ~TraceTile() override {
-        if (active) cudaStreamSynchronize(stream);
+        if (active) cudaDeviceSynchronize(); // error during transfer
+        cudaEventDestroy(copied);
         cudaFreeHost(hidden);
     }
     void begin(int pos, int n) {
@@ -43,8 +49,10 @@ struct TraceTile final : SmartExpertCache {
             tap.experts != 512 || !tap.hidden || !tap.ids || tap.tokens < 1 ||
             next[layer] != tap.position || tap.position + tap.tokens > start + size)
             throw std::runtime_error("unexpected Hy4.1 trace span or geometry");
-        if (active && stream != tap.stream) throw std::runtime_error("router trace stream changed within tile");
-        stream = static_cast<cudaStream_t>(tap.stream);
+        // Layer-major prefill can retire the stream between calls. Fence use
+        // of the reusable conversion buffer without keeping a stale handle.
+        const auto stream = static_cast<cudaStream_t>(tap.stream);
+        if (active) trace_check(cudaStreamWaitEvent(stream, copied, 0));
         active = true;
         const size_t row = size_t(layer) * capacity + (tap.position - start);
         const int count = tap.tokens * dim;
@@ -52,12 +60,13 @@ struct TraceTile final : SmartExpertCache {
         trace_check(cudaGetLastError());
         trace_check(cudaMemcpyAsync(hidden + row * dim, half.p, count * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
         trace_check(cudaMemcpyAsync(ids + row * k, tap.ids, tap.tokens * k * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        trace_check(cudaEventRecord(copied, stream));
         next[layer] += tap.tokens;
     }
     void flush(const std::vector<int32_t>& tokens, size_t decode_start, std::ostream& routes, std::ostream& states) {
         if (std::any_of(next.begin(), next.end(), [&](int pos) { return pos != start + size; }))
             throw std::runtime_error("missing Hy4.1 router tap");
-        trace_check(cudaStreamSynchronize(stream));
+        trace_check(cudaEventSynchronize(copied));
         active = false;
         // Transpose the layer-major staging area to [position, block-1, channel].
         std::vector<uint16_t> packed(layers * dim);
