@@ -68,3 +68,32 @@ offline pass counts at fixed K=7. Limiting the verifier to W=4 does not
 recompute K=3 draft activations. Check live throughput and all target IDs
 before enabling any policy. Keep calibration experimental unless held-out
 tau improves by at least 0.35 and the live gate also passes.
+
+## Recovery from archived answers
+
+When only prompt and generated IDs remain, the CPU reference can recover
+approximate target context. Its FP32 path and layer arithmetic differ from
+GPU decode. Treat these as teacher-forced results. Keep the original answer
+IDs as the acceptance trajectory and separately report CPU top-1 agreement.
+
+Use a JSON array of objects containing prompt, ids, domain and split, with
+dev before test. The script uses Maya weights with the Engram shard and
+sidecar. Each request has an independent position zero. Keep total context
+per request within 2040 tokens. Set CPU BLAS thread limits as appropriate.
+
+```sh
+python prepare_dfly_context.py "$run/cases.json" "$scratch/cpu" "$target" "$engram" \
+  --scales "$scales" --ggml "$ggml"
+python build_dfly_trace.py --contexts "$build" "$scratch/proposal"
+```
+
+Use a GPU lease for trace-contexts. Set STRATA_HY4_FLASH_GGUF to the target,
+STRATA_DFLY_GGUF to the drafter, STRATA_HY41_DFLY_Q8 and
+STRATA_HY41_DFLY_FAST_HEAD to 1, DFLY_CONTEXT to the resulting input.bin,
+and DFLY_CAPTURE to a fresh replay.bin alongside replay.jsonl. Leave
+DFLY_TAP_DELTA unset for the baseline. Setting it to -1 tests the previous
+hidden row with all KV and RoPE positions unchanged. Use a separate output.
+Run sim_dfly_tree.py on replay.jsonl. Split the compact array by the original
+split field for the grid and trainer. The CPU pass also writes all.trc for
+the router experiment. Never combine different target quantizations in
+the same report.

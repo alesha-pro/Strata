@@ -8,10 +8,14 @@ import subprocess
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("build", type=Path)
 parser.add_argument("out", type=Path)
+parser.add_argument("--contexts", action="store_true", help="use CPU contexts and the proposal fixture")
 args = parser.parse_args()
 build, out = args.build.resolve(), args.out.resolve()
 out.mkdir(parents=True, exist_ok=True)
-commands = subprocess.check_output(["ninja", "-t", "commands", "strata"], cwd=build, text=True)
+target = "hy4_flash_dfly21_proposal" if args.contexts else "strata"
+commands = subprocess.check_output(["ninja", "-t", "commands", target], cwd=build, text=True)
+if args.contexts:
+    commands = "\n".join(line for line in commands.splitlines() if f"CMakeFiles/{target}.dir/" in line)
 compile_cmd, = [shlex.split(line) for line in commands.splitlines() if "/dfly.cu " in line]
 src = Path(compile_cmd[compile_cmd.index("-c") + 1])
 call = "const DflyResult r = m.run(anchor, a, ctx, k, draft, confidence, err);"
@@ -22,10 +26,33 @@ hook = Path(__file__).with_name("dfly_head_trace.inc").resolve()
 (out / "trace.cu").write_text(source.replace(call, f'#include "{hook}"'))
 obj = str(out / "trace.o")
 subprocess.run(compile_cmd[:compile_cmd.index("-MD")] +
-               ["-I" + str(src.parent), "-c", str(out / "trace.cu"), "-o", obj], cwd=out, check=True)
-link, = [shlex.split(line) for line in commands.splitlines() if " -o strata " in line]
+               ["-I" + str(src.parent), "-O3", "-c", str(out / "trace.cu"), "-o", obj], cwd=out, check=True)
+link, = [shlex.split(line) for line in commands.splitlines() if f" -o {target} " in line]
 if link[:2] != [":", "&&"] or link[-2:] != ["&&", ":"]:
     raise ValueError("expected Ninja Linux link command")
-link[link.index("-o") + 1] = str(out / "trace-strata")
-link.insert(link.index("libstrata_hy4_flash.a"), obj)
+if args.contexts:
+    link[link.index("-o")+1] = str(out/"trace-contexts")
+    for line in commands.splitlines():
+        cmd = shlex.split(line)
+        if "-c" not in cmd:
+            continue
+        src = Path(cmd[cmd.index("-c")+1])
+        old = cmd[cmd.index("-o")+1]
+        if src.name == "dfly.cu":
+            link[link.index(old)] = obj
+            continue
+        new = str(out/Path(old).name)
+        if src.name == "dfly21_proposal_test.cpp":
+            code = src.read_text()
+            code = code.replace("    check_mtp_confidence();", "").replace("    check_carry();", "")
+            begin = code.index("    std::vector<float> h(2 * g.hidden_dim);")
+            end = code.index("} catch (const std::exception& ex)", begin)
+            tail = Path(__file__).with_name("dfly_context_replay.inc").resolve()
+            src = out/src.name
+            src.write_text(code[:begin] + f'#include "{tail}"\n' + code[end:])
+        subprocess.run(cmd[:cmd.index("-MD")]+["-O3", "-c", str(src), "-o", new], cwd=out, check=True)
+        link[link.index(old)] = new
+else:
+    link[link.index("-o") + 1] = str(out / "trace-strata")
+    link.insert(link.index("libstrata_hy4_flash.a"), obj)
 subprocess.run(link[2:-2], cwd=build, check=True)

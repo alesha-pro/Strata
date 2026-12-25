@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: MIT
+import json
+from pathlib import Path
+import struct
+import tempfile
 import unittest
 
 if __package__:
-    from .sim_dfly_tree import audit, replay
+    from .sim_dfly_tree import audit, read_capture, replay
     from .fit_dfly_tree import Suffix, calibrate, header, plan, results
 else:
-    from sim_dfly_tree import audit, replay
+    from sim_dfly_tree import audit, read_capture, replay
     from fit_dfly_tree import Suffix, calibrate, header, plan, results
 
 
@@ -18,6 +22,25 @@ def answer(ids):
 
 
 class Replay(unittest.TestCase):
+    def test_capture_requires_aligned_target_and_complete_arms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"answer.jsonl"
+            path.write_text(json.dumps(dict(domain="code", ids=[3, 4, 5], prompt=[1, 2])))
+            row = struct.pack("<5i", 2, 1, 3, 1, 3072) + struct.pack("<f", 1.)*3072
+            scores = struct.pack("<fififif", .8, 4, 1., 5, 0., 6, -1.)
+            data = row + scores*2
+            binary = path.with_suffix(".bin")
+            binary.write_bytes(data)
+            case, = read_capture(path)
+            self.assertEqual(case["rows"][0]["rms"], 1.)
+            self.assertEqual(audit(case)["top2_set"], 1)
+            self.assertEqual(replay(case), 1)
+            for bad in [data+b"x", struct.pack("<i", 3)+data[4:], data[:-1]]:
+                binary.write_bytes(bad)
+                with self.assertRaises((ValueError, struct.error)):
+                    list(read_capture(path))
+
+
     def test_budget(self):
         for n in range(2, 19):
             for w in (4, 8):
