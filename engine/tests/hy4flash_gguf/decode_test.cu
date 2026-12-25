@@ -457,9 +457,13 @@ void test_mmvq_all() {
 void test_grouped(int type, int K = 1536, int n_out = 48, int slots = 24) {
     const int f0 = g_fail;
     const int n_group_max = 64;
+    // The null-index launch reads matrix g for each group, even when
+    // indexed split-shape cases draw their IDs from only eight slots.
+    constexpr int direct_groups = 20;
+    const int matrices = std::max(slots, direct_groups);
     const size_t wstride = row_bytes(type, K) * n_out, xrow = own::act_size(K, 1);
-    const auto w = make_weights(type, K, n_out * slots, 777 + type);
-    const auto w2 = make_weights(type, K, n_out * slots, 888 + type);
+    const auto w = make_weights(type, K, n_out * matrices, 777 + type);
+    const auto w2 = make_weights(type, K, n_out * matrices, 888 + type);
     Dev dw(w.size()), dw2(w2.size());
     dw.put(w);
     dw2.put(w2);
@@ -566,7 +570,7 @@ void test_grouped(int type, int K = 1536, int n_out = 48, int slots = 24) {
     }
     // null index: group g uses matrix g
     {
-        const int n_group = 20;
+        const int n_group = direct_groups;
         Dev y1(n_group * n_out * 4);
         own::mmvq_grouped(type, dw.p, wstride, img.p, xrow, y1.as<float>(), K, n_out, n_group, g_stream);
         ck(cudaStreamSynchronize(g_stream));
