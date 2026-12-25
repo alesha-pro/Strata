@@ -1,0 +1,127 @@
+# Hy4.1 CUDA peer execution
+
+This is an experimental, opt-in path for a single request. It changes the order
+of the floating-point sum. Do not infer whole-model quality or generation speed
+from a collective or one MoE layer.
+
+## Build and launch
+
+Use a CUDA build of the GGUF engine. The following commands start in the
+repository root. Set B to a new build directory on the test machine.
+
+```sh
+cmake -S engine -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=86 -DSTRATA_ENABLE_CUDA=ON \
+  -DSTRATA_BUILD_HY4_FLASH=ON -DSTRATA_HY41_SM86_MOE=ON -DSTRATA_BUILD_TESTS=OFF
+cmake --build "$B" --target strata hy4_flash_peer_plan_test \
+  hy4_flash_peer_team_test hy4_flash_peer_sample_test
+"$B/hy4_flash_peer_plan_test"
+```
+
+Reserve the devices first. Set CUDA_DEVICE_ORDER=PCI_BUS_ID and expose only
+the selected cards. Local ordinal 0 owns the trunk. On the two-card lane:
+
+```sh
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2,3
+export STRATA_HY4_FLASH_EP=2 STRATA_HY4_FLASH_KV=q8
+export STRATA_HY4_FLASH_SWA_RING=1 STRATA_HY4_FLASH_DSA_TIERED=1
+export STRATA_HY41_ENGRAM_SHARD="$ENGRAM"
+"$B/strata" --model "$MAYA_S_TRUNK" --hy41-direct --hy41-scales "$SCALES" \
+  --serve --context 262144 --draft dfly --draft-model "$DFLY_Q8" --draft-max 7
+```
+
+For four reserved devices set CUDA_VISIBLE_DEVICES=0,1,2,3 and
+STRATA_HY4_FLASH_EP=4. For AngelSlim Q3_K omit the Maya scale option.
+Set STRATA_HY4_FLASH_EP=0 or unset it to return to the single-device tier.
+Do not combine EP with the host-only reference, layer-major prefill, borrowed
+prefill arena, or the single-device async/window scheduler. A failed peer mesh
+aborts the requested mode. It never silently reports single-device results as EP.
+
+## Placement and arithmetic
+
+- **Placement:** Each router ID has one owner for its gate, up and down planes.
+  The automatic plan uses free bytes after KV allocation, actual quantized
+  strides and mapped dense tensor sizes. Device 0 reserves the chunk's scratch,
+  matrix buffers and indexer, plus 3072 MiB for staging, draft and runtime.
+  Other devices reserve 1024 MiB each in addition to TP weights. The planner
+  deals slots evenly until a card is full.
+  These are estimates, not a guarantee that the draft, indexer, and temporary
+  buffers will fit. Check HY4_FLASH_EP_PLAN and HY4_FLASH_EP on every load.
+- **Controls:** STRATA_HY4_FLASH_EP_SLOTS=160,256 forces per-block capacities.
+  Use 128,128,128,128 to require equal four-way residency. The sum cannot exceed
+  512. A positive --expert-vram limits the primary's expert bytes. Set
+  STRATA_HY4_FLASH_EP_PROFILE to a whitespace-separated file of block ID,
+  expert ID, and answer count triples. STRATA_HY4_FLASH_SMART_PROFILE is the
+  fallback. Higher counts are placed first on the least loaded rank with room.
+  Without a file this is a deterministic count-based layout, not prediction.
+- **Decode and verification:** For 1 to 9 rows one producer kernel publishes
+  inputs, IDs, and weights. A graph per rank, layer, and width computes the
+  owned experts, combines them locally, then posts a tagged FP16 pair in a
+  64-bit word to every other rank. Each rank sums rounded operands in rank
+  order in FP32. In partial mode a persistent AVX2 pool groups repeated misses
+  in windows of up to eight positions. The primary adds one weighted FP16
+  vector per token after the GPU sum. STRATA_HY4_FLASH_EP_THREADS controls
+  workers. A miss-heavy request can be slower than the resident control.
+- **Tensor split:** Attention output and shared down projections use independent
+  row ranges of the quantized weight on each device for small MMVQ calls.
+  The primary keeps the original matrix for prompt GEMM. Scores, KV, other
+  dense matrices, the head, and drafter are not distributed. Set
+  STRATA_HY4_FLASH_TP=0 to isolate EP.
+- **Prefill:** Each owner stages its cold complement once per input chunk.
+  The SM86 kernel works in tiles up to 2048 rows. Partial vectors use an
+  FP16 peer-DMA reduce-scatter, FP32 sum in rank order and FP16 all-gather.
+  In partial mode the hit and miss counters cover decode windows only;
+  prompt staging is reported in bytes and expert transfers.
+  STRATA_HY4_FLASH_EP_PREFETCH=1 overlaps the cold copy with local computation
+  and queues the next layer after the current layer's final tile. This
+  deterministic prompt prefetch does not predict decode routes.
+- **Decode lookahead:** In partial SM86 mode, STRATA_HY4_EXPERTNET_PATH may
+  name a trained cross-layer EXPN v1 model (3072 inputs, 512 outputs).
+  The predictor stages up to two cold experts per destination layer in a
+  separate buffer on rank 0. Only ready entries matching the actual top-16
+  are used. Late or unpredicted picks still run on CPU. The answer profile
+  is independent of the predictor. No trained weights are bundled.
+
+## Checks
+
+The CUDA tests require two or four visible devices. The first uses a full-size
+synthetic Q8_0 layer and compares both projection sites with monolithic MMVQ.
+The sample test takes one encoded expert, rotates rows to fill 512 slots,
+and compares equal input routes with the single-device SM86 kernel. Use
+the sample format described in hy41_moe.md. No real routing distribution
+or model-level accuracy is implied.
+
+```sh
+"$B/hy4_flash_peer_team_test"
+STRATA_HY4_FLASH_EP_PREFETCH=1 "$B/hy4_flash_peer_team_test"
+STRATA_HY4_FLASH_EP_SLOTS=256,256 "$B/hy4_flash_peer_sample_test" 16 16 "$IQ2_SAMPLE"
+STRATA_HY4_FLASH_EP_SLOTS=160,256 "$B/hy4_flash_peer_sample_test" 16 16 "$IQ2_SAMPLE"
+python3 engine/tests/hy4flash_gguf/peer_forecast.py "$B/synthetic-forecast.bin"
+STRATA_HY4_EXPERTNET_PATH="$B/synthetic-forecast.bin" STRATA_HY4_FLASH_EP_SLOTS=160,256 \
+  "$B/hy4_flash_peer_sample_test" 16 16 "$IQ2_SAMPLE"
+```
+
+The last command forces a ready hit on expert 511 and compares against the
+unsplit layer. It drains the copy stream before the timed loop. It measures
+neither the predictor's recall nor the latency of real lookahead.
+
+For the transport benchmark set R to the number of reserved devices (2 or 4).
+It links the existing Split kernels for the comparison, not a host-loop imitation.
+Hy4 GGUF had no corresponding collective. Compare only like widths: Split uses
+2560, while the Hy4 hidden and latent widths are 3072 and 1536.
+
+```sh
+nvcc -std=c++17 -O3 -arch=sm_86 -DFNX_27B=0 -DFNX_NCARD="$R" -DFNX_KPART=0 \
+  -Iengine/include -Iengine/src/hy4flash_gguf -Iengine/src/split/src \
+  tools/hy4_flash/peer_bench.cu engine/src/split/src/kernels.cu -lcuda -o "$B/peer$R"
+"$B/peer$R"
+```
+
+The program checks posted writes and peer copies in both directions before
+running. The queued 8-byte copy interval is not a round trip. The dependent
+posted-write ping-pong reports the full round trip. Large copies use 16 MiB.
+Collective timings are wall-clock medians of 11 batches, including identical
+input generation and a final stream join. Small batches replay 64 reductions
+per graph per rank, four times per sample. Large batches run twice.
+Exactly representable test values check all ranks before and after timing.
+The stock and peer reductions do not in general have identical rounding.
