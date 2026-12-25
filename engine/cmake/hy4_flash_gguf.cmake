@@ -1,7 +1,7 @@
 # Strata's own prompt GEMM for the Hy4 GGUF engine (clean-room; no ggml, no llama.cpp kernels).
 add_library(strata_hy4_flash_own STATIC src/hy4flash_gguf/pgemm/prompt_gemm.cu src/hy4flash_gguf/pgemm/dense_gemm.cu src/hy4flash_gguf/own/rms_norm.cu src/hy4flash_gguf/own/router.cu
     src/hy4flash_gguf/own/decode_mv.cu src/hy4flash_gguf/own/decode_misc.cu
-    src/hy4flash_gguf/own/head_screen.cu src/hy4flash_gguf/own/fused_glue.cu)
+    src/hy4flash_gguf/own/head_screen.cu src/hy4flash_gguf/own/fused_glue.cu src/hy4flash_gguf/profile.cpp)
 target_include_directories(strata_hy4_flash_own PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(strata_hy4_flash_own PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
 target_link_libraries(strata_hy4_flash_own PUBLIC CUDA::cudart CUDA::cublas)
@@ -33,7 +33,7 @@ if(STRATA_CPU_X86)
   endif()
 endif()
 target_link_libraries(strata_hy4_flash_cpu PUBLIC strata_kernels_cpu)
-add_library(strata_hy4_flash STATIC src/hy4flash_gguf/cpu_experts.cpp src/hy4flash_gguf/engine.cpp src/hy4flash_gguf/profile.cpp src/hy4flash_gguf/geometry.cpp src/hy4flash_gguf/ihc.cu
+add_library(strata_hy4_flash STATIC src/hy4flash_gguf/cpu_experts.cpp src/hy4flash_gguf/engine.cpp src/hy4flash_gguf/geometry.cpp src/hy4flash_gguf/ihc.cu
                                   src/hy4flash_gguf/engram.cpp src/hy4flash_gguf/attention.cu
                                   src/hy4flash_gguf/engram_layer.cu src/hy4flash_gguf/mat.cu src/hy4flash_gguf/head.cu
                                   src/hy4flash_gguf/engram_io.cpp
