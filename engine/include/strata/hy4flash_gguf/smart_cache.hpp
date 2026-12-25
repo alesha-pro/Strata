@@ -59,7 +59,9 @@ public:
     const int32_t* prefill_view(int block, ExpertGroup& group, int& slots, void* stream) const;
     // Change the loan only between synchronized forward passes. Returning
     // space preserves both the committed map and any unpublished spare.
-    void lend_prompt(size_t bytes);
+    // With overlap, prompt_slots publishes only completed layers. Always
+    // join via lend_prompt(0) before resuming decode, even for a zero loan.
+    void lend_prompt(size_t bytes, bool overlap = false);
     int prompt_slots(int block, ExpertGroup& group, int32_t* slots) const;
     // After synchronization of the caller's inference stream.
     bool check(std::string& error) const;

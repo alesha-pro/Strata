@@ -22,6 +22,11 @@ struct ExpertMajor {
     struct PrefillProfile* profile = nullptr;
     int promotion_limit = -1;
     std::vector<unsigned char> promote;
+    // EP ranks own their own sorted GEMM scratch and FP32 partials.
+    // Reserve only the compact attention staging image on the primary.
+    std::size_t peer_stage=0;
+    std::vector<int32_t> first_bank;
+    std::vector<int32_t> histogram(int rows,void* stream);
     bool fp16() const;
     bool supports(int gu, int up, int dn) const;
     bool tile_supported(int n) const;

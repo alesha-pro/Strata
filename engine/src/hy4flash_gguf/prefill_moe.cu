@@ -687,9 +687,18 @@ std::size_t ExpertMajor::layout(void* arena) {
     state = (float*)take(4ull * tokens * hidden * hc);
     post = (float*)take(4ull * tokens * hc);
     shared = (float*)take(4ull * tokens * hidden);
-    input = take(fp16() ? 2ull * tokens * dim : MMQ::q8_bytes(tokens, dim));
+    input = take(peer_stage ? 4ull * tokens * dim :
+                 fp16() ? 2ull * tokens * dim : MMQ::q8_bytes(tokens, dim));
     ids = (int32_t*)take(4ull * n);
     weights = (float*)take(4ull * n);
+    if (peer_stage) {
+        parts = (float*)take(peer_stage);
+        latent = (float*)take(4ull * tokens * dim);
+        output = (float*)take(4ull * tile * hidden);
+        next = (float*)take(4ull * tile * hidden * hc);
+        quant = take(MMQ::q8_bytes(tile, dim));
+        return bytes;
+    }
     counts = (int32_t*)take(4ull * experts);
     starts = (int32_t*)take(4ull * experts);
     entries = (int32_t*)take(4ull * n);
@@ -720,9 +729,27 @@ std::size_t ExpertMajor::layout(void* arena) {
 }
 
 LatentMoeTile ExpertMajor::view(int at) const {
-    const auto offset = fp16() ? 2ull * at * dim : MMQ::q8_bytes(at, dim);
+    const auto offset = peer_stage ? 4ull * at * dim :
+                        fp16() ? 2ull * at * dim : MMQ::q8_bytes(at, dim);
     return {ids + at * k, weights + at * k, static_cast<char*>(input) + offset,
             shared + (std::size_t)at * hidden};
+}
+
+std::vector<int32_t> ExpertMajor::histogram(int rows,void* stream) {
+    const auto st = static_cast<cudaStream_t>(stream);
+    const int n=rows*k;
+    if (!st || !counts || rows<=0 || rows>tokens) throw std::runtime_error("expert-major: invalid routing prefix");
+    auto check = [](cudaError_t rc) {
+        if (rc != cudaSuccess) throw std::runtime_error(std::string("expert-major: ") + cudaGetErrorString(rc));
+    };
+    std::vector<int32_t> hist(experts);
+    check(cudaMemsetAsync(counts, 0, 4ull * experts, st));
+    route_count_k<<<grid_for(n), kBlock, 0, st>>>(ids, n, experts, experts, nullptr, counts);
+    check(cudaMemcpyAsync(hist.data(), counts, 4ull * experts, cudaMemcpyDeviceToHost, st));
+    check(cudaStreamSynchronize(st));
+    if (std::accumulate(hist.begin(), hist.end(), 0) != n)
+        throw std::runtime_error("expert-major: router id out of range");
+    return hist;
 }
 
 std::vector<int32_t> ExpertMajor::run(const LatentMoeWeights& w, const int32_t* host_slot,
@@ -735,16 +762,27 @@ std::vector<int32_t> ExpertMajor::run(const LatentMoeWeights& w, const int32_t* 
     auto check = [](cudaError_t rc) {
         if (rc != cudaSuccess) throw std::runtime_error(std::string("expert-major: ") + cudaGetErrorString(rc));
     };
-    std::vector<int32_t> hist(experts), cursor(experts), cold, hot;
-    check(cudaMemsetAsync(counts, 0, 4ull * experts, st));
-    route_count_k<<<grid_for(n), kBlock, 0, st>>>(ids, n, experts, experts, nullptr, counts);
-    check(cudaMemcpyAsync(hist.data(), counts, 4ull * experts, cudaMemcpyDeviceToHost, st));
-    check(cudaStreamSynchronize(st));
-    if (std::accumulate(hist.begin(), hist.end(), 0) != n)
-        throw std::runtime_error("expert-major: router id out of range");
+    auto hist=histogram(tokens,stream);
+    std::vector<int32_t> cursor(experts),cold,hot;
+    // A preloaded prefix may no longer match after asynchronous cache
+    // restoration. Reuse it only if every key still needs this exact DMA.
+    if (int(first_bank.size())==width && std::all_of(first_bank.begin(),first_bank.end(),
+        [&](int e){return hist[e] && host_slot[e]<0;})) {
+        cold=first_bank;
+        for (int e:cold) cursor[e]=-1;
+    }
+    first_bank.clear();
     for (int e = 0; e < experts; ++e) if (hist[e]) {
         if (host_slot[e] >= w.stage_resident_slots) throw std::runtime_error("expert-major: invalid tier slot");
+        if (cursor[e]<0) continue;
         (host_slot[e] < 0 ? cold : hot).push_back(e);
+    }
+    // Route before touching the host planes, then overlap bank zero with
+    // the CPU sort, tile planning, device scatter and resident products.
+    if (!cold.empty()) {
+        if (full_tier || !w.stage_plan || !w.stage_experts || !w.stage_release)
+            throw std::runtime_error("expert-major: missing DMA pipeline");
+        w.stage_plan(w.stage_block, cold.data(), (int)cold.size(), stream, w.stage_user);
     }
     std::sort(hot.begin(), hot.end(), [&](int a, int b) { return host_slot[a] < host_slot[b]; });
     // Keep cold runs in file order for DMA. Only promote the most frequently
@@ -810,11 +848,6 @@ std::vector<int32_t> ExpertMajor::run(const LatentMoeWeights& w, const int32_t* 
     check(cudaMemcpyAsync(starts, cursor.data(), 4ull * experts, cudaMemcpyHostToDevice, st));
     check(cudaMemcpyAsync(bounds, meta.data(), 4ull * meta.size(), cudaMemcpyHostToDevice, st));
     expert_entries_k<<<grid_for(n), kBlock, 0, st>>>(ids, n, starts, entries);
-    if (!cold.empty()) {
-        if (full_tier || !w.stage_plan || !w.stage_experts || !w.stage_release)
-            throw std::runtime_error("expert-major: missing DMA pipeline");
-        w.stage_plan(w.stage_block, cold.data(), (int)cold.size(), stream, w.stage_user);
-    }
     MMQ::Context ctx;
     std::size_t si = 0;
     for (const Batch& b : batches) {

@@ -3002,6 +3002,14 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     capture_probe(stream, "routed_down");
 
     if (w.collect) {
+        if (w.team) {
+            // Team::moe takes FP32 rows and packs once on each rank.
+            if (cudaMemcpyAsync(w.collect->input,routed_in,4ull*expert_dim*n_tok,cudaMemcpyDeviceToDevice,
+                                static_cast<cudaStream_t>(stream))!=cudaSuccess)
+                throw std::runtime_error("EP: cannot collect routed inputs");
+            shared_expert(stream,q8_sh);
+            return;
+        }
         // One rounded row per token, not one per (token, pick). The expert pass
         // gathers these same bytes regardless of the number of DMA batches.
 #ifdef STRATA_HY41_SM86_MOE

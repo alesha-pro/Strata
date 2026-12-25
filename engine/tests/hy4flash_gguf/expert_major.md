@@ -3,12 +3,27 @@
 In the native sm86 build, set `STRATA_HY4_FLASH_PREFILL_AUTO=1` for
 single-card `--hy41-direct` prompts of at least 2048 tokens with
 offloaded experts. Keep this opt-in until the real-model gates pass.
-The choice is made per fresh prompt after the KV allocation. It excludes
-CPU reference, peer, hybrid, smart cache, exclusive, all-row hidden export
-and unsupported quant paths.
+The choice is made per fresh prompt after the KV allocation. The original
+planner excludes CPU reference, peer, hybrid, exclusive, all-row hidden
+export and unsupported quant paths.
 An explicit `STRATA_HY4_FLASH_PREFILL_EXPERT_MAJOR=0` disables it; `=1`
 forces the manual settings below. `PREFILL_CHUNK=auto` still selects the
 older tile planner and is incompatible with forced expert-major.
+
+Two configurations have their own planner in the sm86 build. A local
+SmartCache of at least 4 GiB or a partially resident two-rank EP team
+selects grouped direct prompts from 256 fresh tokens. This includes the
+DFly prompt and the new suffix on a later turn. Set `PREFILL_EXPERT_MAJOR=0`
+to retain ordinary staging. Both planners honor the fixed tile and
+superblock limits. They leave decode and speculative verification alone.
+
+The two-rank path defers the routed FFN until all tiles have supplied
+their FP32 inputs, IDs and weights. Each rank stages its cold planes once
+per superblock and reuses them across its local GEMM tiles. Set
+`STRATA_HY4_FLASH_EP_PREFETCH=1` to overlap the next transfer. The primary
+needs room for the attention workspace and deferred rows in addition to
+the rank slots. The limits are 16384 rows per superblock and 1024 per
+attention tile. Check `HY4_FLASH_EP_MAJOR` for traffic on both ranks.
 
 The attention tile (default 2048) sets the dense operation shapes. The
 superblock controls how many tokens share one expert upload. Automatic
@@ -35,8 +50,8 @@ export STRATA_HY4_FLASH_KV=q8_0
 
 Each nonresident batch is gathered from mmap by parallel CPU workers
 (AVX2 streaming stores on supported aligned x86 hosts) into two
-`cudaMallocHost` buffers, each capped at 128 MiB. A producer thread submits
-packed transfers on the copy stream. Each host packet waits for its own
+`cudaMallocHost` buffers sized for a complete bank. A producer thread submits
+packed transfers on the nonblocking copy stream. Each host packet waits for its own
 previous DMA; each device bank waits for its previous GEMM consumer.
 Device slot budgets 64 and 128 select two banks of 32 and 64 respectively.
 Use `STRATA_HY4_FLASH_PREFILL_DIRECT_DMA=1` to compare registered mmap;
@@ -45,8 +60,11 @@ failed registration retains pinned staging. Set
 when host memory is contended. This still overlaps the producer with GPU
 compute. `STRATA_HY4_FLASH_PREFILL_HOST_ASYNC=0` runs submission inline.
 The copy stream waits for the last reader before reusing a bank. A hot expert
-is read directly from its physical slot. Only one histogram per layer goes to
-the host; the device groups the original token/rank pairs by counting sort.
+is read directly from its physical slot. The first tile can identify a
+full bank before all rows are ready. Long repeated superblocks can use
+the previous histogram to start the next layer's transfer. The final
+histogram validates the bank and excludes zero-count keys from compute.
+The device groups the original token/rank pairs by counting sort.
 The MMQ route stores one Q8_1 row per token. The sm86 route stores one FP16
 row and uses the same 64-column MMA as the ordinary native prompt path.
 Compare against the same build and KV precision, not against another quant.
@@ -61,7 +79,7 @@ the loan does not fit, lower the superblock (e.g. 16384), then the tile.
 `STRATA_HY4_FLASH_PREFILL_BORROW=0` allocates the workspace outside the
 expert tier instead. Exclusive placement does not lend expert slots.
 
-Each layer gets a share of its format pool's remaining free slots. Its
+For a plain tier, each layer gets a share of its pool's free slots. Its
 most frequently routed cold experts enter those slots by device copy
 before their staging bank is reused. The last logit request returns the
 loan. Newly released slots stay free for decode. There is no host warmup
@@ -82,7 +100,8 @@ adds device-to-host copies and must be off for timings.
 Look for `HY4_FLASH_EXPERT_MAJOR` with active and cold counts, weight bytes,
 arena bytes, tile and bank size. All-row hidden export or
 a short tail requiring different arithmetic uses the prior implementation.
-Unsupported kernels fail explicitly. This path is not expert parallelism.
+Unsupported kernels fail explicitly. `early` counts banks submitted ahead
+of the final histogram and `reused` counts matching plans.
 
 When the expert tier lends space, `HY4_FLASH_PREFILL_REUSE` reports the
 attention scratch bytes placed in the routed output buffer. The first

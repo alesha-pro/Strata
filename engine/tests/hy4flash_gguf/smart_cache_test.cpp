@@ -77,6 +77,7 @@ int main(int argc, char** argv) try {
     cfg.min_picks=2;
     if (peer) { cfg.peer=1; cfg.peer_bytes=17*f.bytes; }
     const size_t bytes=(peer?17:34)*f.bytes;
+    if (!peer) cfg.prompt_bytes=bytes/2;
     void* arena=nullptr;
     Device* device=nullptr;
     cudaStream_t s=nullptr;
@@ -91,6 +92,7 @@ int main(int argc, char** argv) try {
     double worst=0;
     {
         smart::SmartExpertCache cache(layers,arena,bytes,cpu,cfg);
+        if (!peer) cache.lend_prompt(0);
         for (int m : {1,2,3,4,5,6,7,8}) {
             cudaGraph_t graph=nullptr;
             cudaGraphExec_t exec=nullptr;
@@ -129,6 +131,7 @@ int main(int argc, char** argv) try {
                         int32_t map[512];
                         require(!cache.prompt_slots(2,group,map),"exposed a borrowed layer");
                         require(std::all_of(map,map+512,[](int id){return id==-1;}),"stale prompt slot");
+                        cache.lend_prompt(0,true);
                         cache.lend_prompt(0);
                         require(cache.prompt_slots(2,group,map)==17,"failed to return a layer");
                         require(cache.stats().moves==st.moves,"loan changed replacement state");

@@ -113,6 +113,12 @@ struct Engine {
     float* parts=nullptr;
     cudaStream_t dma=nullptr, compute=nullptr;
     uint8_t* stage=nullptr;
+    // Prompt seeding and decode moves are mutually exclusive. During
+    // seeding the two halves of this same host buffer alternate.
+    static constexpr int packet=8;
+    size_t packet_bytes=0;
+    unsigned next_packet=0;
+    cudaEvent_t sent[2]{};
     bool owns_arena=false, quit=false;
     std::thread worker;
     std::mutex mutex;
@@ -155,6 +161,7 @@ struct Engine {
         own::DeviceGuard guard(device);
         if (dma) { cudaStreamSynchronize(dma); cudaStreamDestroy(dma); }
         for (auto event:ready) if (event) cudaEventDestroy(event);
+        for (auto event:sent) if (event) cudaEventDestroy(event);
         if (compute) { cudaStreamSynchronize(compute); cudaStreamDestroy(compute); }
         if (work) cudaFree(work);
         if (parts) cudaFree(parts);
@@ -180,6 +187,43 @@ void upload(Engine& engine, const Layer& layer, int id, int slot, bool initializ
         }
         cuda_ok(cudaMemcpyAsync(dst,src,size,cudaMemcpyHostToDevice,engine.dma));
         pos+=size;
+    }
+}
+
+// Send contiguous runs of occupied slots. The map can contain holes and
+// the GPU may have a spare that the next graph replay will publish.
+void seed(Engine& engine, const Layer& layer, uint32_t patch=0) {
+    const auto& slots=layer.policy.slots();
+    if (!engine.packet_bytes) {
+        for (int id=0;id<experts;++id)
+            if (slots[id]>=0) upload(engine,layer,id,slots[id],true);
+        if (patch) upload(engine,layer,patch&511,(patch>>19)&511,true);
+        return;
+    }
+    std::array<int,experts> keys;
+    keys.fill(-1);
+    for (int id=0;id<experts;++id)
+        if (slots[id]>=0) keys[slots[id]]=id;
+    if (patch) keys[(patch>>19)&511]=patch&511;
+    const auto& w=layer.host;
+    const void* targets[]={layer.gpu.gate,layer.gpu.up,layer.gpu.down};
+    for (int first=0;first<experts;) {
+        if (keys[first]<0) { ++first; continue; }
+        int n=1;
+        while (n<Engine::packet && first+n<experts && keys[first+n]>=0) ++n;
+        const auto bank=engine.next_packet++ & 1u;
+        cuda_ok(cudaEventSynchronize(engine.sent[bank]));
+        auto* chunk=engine.stage+bank*engine.packet_bytes;
+        for (int r=0;r<3;++r) {
+            const auto bytes=plane_size(w.fmt,r);
+            for (int i=0;i<n;++i)
+                std::memcpy(chunk+i*bytes,w.plane[r]+size_t(keys[first+i])*bytes,bytes);
+            auto* dst=static_cast<uint8_t*>(const_cast<void*>(targets[r]))+size_t(first)*bytes;
+            cuda_ok(cudaMemcpyAsync(dst,chunk,n*bytes,cudaMemcpyHostToDevice,engine.dma));
+            chunk+=n*bytes;
+        }
+        cuda_ok(cudaEventRecord(engine.sent[bank],engine.dma));
+        first+=n;
     }
 }
 } // namespace
@@ -326,8 +370,13 @@ struct SmartExpertCache::Impl {
         } else cuda_ok(cudaStreamCreateWithFlags(&e.dma,cudaStreamNonBlocking));
         cuda_ok(cudaHostGetDevicePointer(reinterpret_cast<void**>(&e.mail),host,0));
         cuda_ok(cudaMalloc(&e.work,workspace_bytes()));
-        if (!cfg.pinned_source || cfg.locked_ram)
-            cuda_ok(cudaHostAlloc(&e.stage,max_size+e.stage_stride,cudaHostAllocPortable));
+        if (!cfg.pinned_source || cfg.locked_ram) {
+            if (cfg.prompt_bytes) {
+                e.packet_bytes=max_size*Engine::packet;
+                for (auto& event:e.sent) cuda_ok(cudaEventCreateWithFlags(&event,cudaEventDisableTiming));
+            }
+            cuda_ok(cudaHostAlloc(&e.stage,e.packet_bytes ? 2*e.packet_bytes : max_size+e.stage_stride,cudaHostAllocPortable));
+        }
     }
     void init(std::vector<Weights> src, void* arena, size_t bytes) {
         if (cfg.prompt_bytes>bytes || (cfg.prompt_bytes && cfg.peer>=0))
@@ -409,8 +458,7 @@ struct SmartExpertCache::Impl {
             if (l->arena_end>bytes-prompt_bytes) continue;
             stats.seed_bytes+=policy.size()*w.fmt.bytes;
             own::DeviceGuard selected(engine.device);
-            for (int id=0;id<experts;++id) if (policy.slots()[id]>=0)
-                upload(engine,*l,id,policy.slots()[id],true);
+            seed(engine,*l);
         }
         for (Engine* e:{&primary,&peer}) if (e->device>=0) {
             own::DeviceGuard guard(e->device);
@@ -597,7 +645,7 @@ SmartExpertCache::SmartExpertCache(const std::vector<Weights>& w, void* arena, s
 }
 SmartExpertCache::~SmartExpertCache()=default;
 
-void SmartExpertCache::lend_prompt(size_t bytes) {
+void SmartExpertCache::lend_prompt(size_t bytes, bool overlap) {
     auto& a=*impl_;
     if (a.restore.joinable()) a.restore.join();
     std::string why;
@@ -628,11 +676,8 @@ void SmartExpertCache::lend_prompt(size_t bytes) {
             for (const auto& p:a.layers) {
                 if (!p || p->arena_end<=from || p->arena_end>to) continue;
                 const auto& l=*p;
-                const auto& slots=l.policy.slots();
-                for (int id=0;id<experts;++id)
-                    if (slots[id]>=0) upload(a.primary,l,id,slots[id],true);
                 const auto patch=own::load_acquire(&a.host->patch[l.host.block]);
-                if (patch) upload(a.primary,l,patch&511,(patch>>19)&511,true);
+                seed(a.primary,l,patch);
                 cuda_ok(cudaStreamSynchronize(a.primary.dma));
                 {
                     std::lock_guard<std::mutex> guard(a.mutex);
@@ -643,7 +688,7 @@ void SmartExpertCache::lend_prompt(size_t bytes) {
             a.ready_bytes=to;
         } catch (const std::exception& e) { a.fail(e.what()); }
     };
-    if (bytes) a.restore=std::thread(fill);
+    if (bytes || overlap) a.restore=std::thread(fill);
     else {
         fill();
         if (!check(why)) throw std::runtime_error(why);
@@ -669,7 +714,7 @@ int SmartExpertCache::prompt_slots(int b,ExpertGroup& group,int32_t* slots) cons
 void SmartExpertCache::run(int b, const float* x, const int32_t* ids, const float* weights,
                            float* parts, float* latent, int nt, void* stream) const {
     auto& a=*impl_;
-    if (a.prompt_bytes || b<0 || b>=max_blocks || !a.layers[b] || nt<1 || nt>kWindowTokens || !stream || !x ||
+    if (a.prompt_bytes || a.restore.joinable() || b<0 || b>=max_blocks || !a.layers[b] || nt<1 || nt>kWindowTokens || !stream || !x ||
         !ids || !weights || !parts || !latent) throw std::invalid_argument("bad smart dispatch");
     auto& l=*a.layers[b];
     const auto& fmt=l.host.fmt;

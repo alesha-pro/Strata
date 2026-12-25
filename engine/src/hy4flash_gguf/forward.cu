@@ -240,9 +240,18 @@ struct LayerMajorCall {
     std::size_t h2d=0,d2d=0;
     ExpertMajor super;
     std::size_t super_bytes=0, cold=0, active=0, dsa_h2d=0;
+    uint64_t first_transfer=0, first_bytes=0;
+    int early=0, reused=0;
 };
 thread_local LayerMajorCall* g_layer_major=nullptr;
 thread_local const ForwardOptions* g_prompt_plan = nullptr;
+bool ep_pair() {
+    static const bool on=[]{
+        const char* v=std::getenv("STRATA_HY4_FLASH_EP");
+        return v && std::atoi(v)==2;
+    }();
+    return on;
+}
 bool expert_major_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_EXPERT_MAJOR");
@@ -250,7 +259,7 @@ bool expert_major_on() {
     }();
     // Smart prompts are opted in per call. A global layer-major flag must
     // never switch a verification, all-logits or diagnostic call.
-    return g_prompt_plan || (on && !smart::enabled());
+    return g_prompt_plan || (on && !smart::enabled() && !ep_pair());
 }
 bool collecting_experts() { return g_layer_major && g_layer_major->super.tokens > 0; }
 int expert_major_width() {
@@ -265,7 +274,7 @@ bool layer_major_state_device(){
 }
 bool prefill_borrow_on() {
     if (g_prompt_plan) return g_prompt_plan->prompt_loan;
-    if (smart::enabled()) return false;
+    if (smart::enabled() || ep_pair()) return false;
     const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_BORROW");
     return v ? std::atoi(v) != 0 : expert_major_on();
 }
@@ -2267,7 +2276,12 @@ struct ExpertSlices {
     /// Initialize the copy stream and its events together.
     bool ensure_copy() {
         if (copy != nullptr) return true;
-        if (cudaStreamCreate(&copy) != cudaSuccess) return false;
+        if (collecting_experts()) {
+            int low=0, high=0;
+            if (cudaDeviceGetStreamPriorityRange(&low,&high)!=cudaSuccess ||
+                cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,high)!=cudaSuccess)
+                return false;
+        } else if (cudaStreamCreate(&copy) != cudaSuccess) return false;
         for (cudaEvent_t* e : {&ev_arena, &ev_group, &ev_copy[0]})
             if (cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) return false;
         return true;
@@ -2321,6 +2335,7 @@ struct ExpertSlices {
         return (slots * stride + pgemm::kSlotGuard + 255) & ~std::size_t(255);
     }
     std::vector<int32_t> prefill_plan;
+    std::vector<std::vector<int32_t>> prefill_history;
     std::size_t prefill_cursor = 0;
     int prefill_plan_block = -1;
     PrefillRing* prefill_current = nullptr;
@@ -2432,7 +2447,10 @@ struct ExpertSlices {
         if (collecting_experts() && !hy41_split_enabled() && !exclusive && !own::peer_portable()) {
             const char* overlap = std::getenv("STRATA_HY4_FLASH_PREFILL_GATHER_OVERLAP");
             overlap_gather = !overlap || std::atoi(overlap) != 0;
-            pring.packet_bytes = std::min(total, std::size_t(128) << 20);
+            // Hold a complete bank, including the wider Maya-S layers.
+            // Splitting a 64-expert bank at 128 MiB stalls the producer
+            // twice and serializes a small tail copy behind the main one.
+            pring.packet_bytes = total;
             if (cudaMallocHost(&pring.packet, pring.packet_bytes) != cudaSuccess ||
                 cudaEventCreateWithFlags(&pring.sent, cudaEventDisableTiming) != cudaSuccess) {
                 cudaGetLastError();
@@ -2671,7 +2689,9 @@ struct ExpertSlices {
             }
         }
         } // staged source
-        if (cudaMemcpyAsync(pring.slot_dev.p, map,
+        // Sorted batches index the compact bank directly. A pageable
+        // slot-map upload here would serialize the issuing CPU thread.
+        if (!pring.packet && cudaMemcpyAsync(pring.slot_dev.p, map,
                             pring.slot_of_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice,
                             copy) != cudaSuccess) {
             cudaGetLastError();
@@ -2832,11 +2852,38 @@ struct ExpertSlices {
         if (n <= 0 || ids == nullptr) throw std::runtime_error("prefill pipeline: empty plan");
         prefill_issue_wait(); // previous plan/source metadata must not be changed under the issuer
         dma_profile = collecting_experts() ? g_layer_major->super.profile : nullptr;
+        const bool ready=collecting_experts() && prefill_cursor==0 && block_id==prefill_plan_block &&
+            int(prefill_plan.size())==pring.slots && n>=pring.slots &&
+            std::equal(prefill_plan.begin(),prefill_plan.end(),ids);
         prefill_plan.assign(ids, ids + n);
         prefill_cursor = 0;
         prefill_plan_block = block_id;
         prefill_current = nullptr;
-        prefill_schedule(0, stream);
+        if (ready) ++g_layer_major->reused;
+        else prefill_schedule(0, stream);
+    }
+
+    // For a short prompt the first tile proves that every selected key
+    // will be used. On repeated long blocks, the previous histogram can
+    // supply bank zero before the next attention layer even starts.
+    void prefill_first(int il,const std::vector<int32_t>& hist,cudaStream_t stream,bool predicted) {
+        if (!collecting_experts() || complete || !pring.dev || int(hist.size())!=n_expert ||
+            !g_layer_major->super.first_bank.empty()) return;
+        auto& lm=*g_layer_major;
+        std::array<int32_t,smart::experts> hot;
+        ExpertGroup group;
+        const auto* slots=slot_of.data()+size_t(il)*n_expert;
+        if (smart_cache) {
+            smart_cache->prompt_slots(il,group,hot.data());
+            slots=hot.data();
+        }
+        std::vector<int32_t> first;
+        for (int e=0;e<n_expert && int(first.size())<pring.slots;++e)
+            if (hist[e]>=(predicted?16:1) && slots[e]<0) first.push_back(e);
+        if (int(first.size())!=pring.slots) return;
+        lm.super.first_bank=first;
+        prefill_plan_begin(il,first.data(),int(first.size()),stream);
+        ++lm.early;
     }
 
     void prefill_prepare(std::size_t at, cudaStream_t stream) {
@@ -3005,6 +3052,10 @@ struct ExpertSlices {
     /// Point at one block's three expert tensors. False when any is missing or will not fit.
     bool open_block(Gguf& g, const std::string& prefix, int block_index, int expert_dim, int expert_ff,
                     cudaStream_t compute) {
+        // The issuer may still be gathering this block's early bank.
+        // Do not rewrite its source metadata on every attention tile.
+        if (collecting_experts() && ok && block==block_index && gg==&g) return true;
+        if (collecting_experts()) prefill_issue_wait();
         gg = &g;
         ok = false;
         block = block_index;
@@ -3023,6 +3074,7 @@ struct ExpertSlices {
             const uint64_t n_expert = t->shape.size() > 2 ? t->shape[2] : 1;
             if (n_expert == 0) return false;
             stride[r] = (std::size_t) (tensor_payload_bytes(*t) / n_expert);
+            if (collecting_experts()) continue; // the two prompt banks own their pinned packets
             for (int w = 0; w < kWays; ++w) {
                 // Size slots by bytes because expert quantization can vary by layer.
                 if (pin_bytes[w][r] < stride[r]) {
@@ -3242,7 +3294,7 @@ struct AttentionLoan {
 
     AttentionLoan() = default;
     AttentionLoan(const ExpertMajor& block, const Geometry& g, const KvCache& c, Plan& plan) {
-        const auto capacity = sizeof(float) * block.tokens * block.k * block.dim;
+        const auto capacity = block.peer_stage ? block.peer_stage : sizeof(float) * block.tokens * block.k * block.dim;
         if (c.dsa_recent_slots) {
             const auto format = kv_format(c);
             const auto row = kv_cache_lat_row_bytes(g.kv_lora_rank, format) +
@@ -3401,6 +3453,7 @@ struct DenseResidency::Work {
     int borrow_phase = -1;  // -1: never configured, 0: decode, 1: prefill
     int borrow_tokens = 0;
     bool borrow_failed = false;
+    bool release_short_prompt = false;
     Buf prefill_device_logits;  // GPU sampler consumes these after returning the loan
     int auto_prompt_chunk = 0; // fixed until this prompt commits its final logits
     std::vector<int32_t> decode_slot_of; // pre-prompt permanent residency, including original slot numbers
@@ -3608,7 +3661,19 @@ W take(Gguf& gg, DenseResidency::Slot* r, std::size_t* bytes, const std::string&
 std::size_t warm_range(const void* p, std::size_t bytes) {
     if (p == nullptr || bytes == 0) return 0;
 #ifndef _WIN32
-    (void) ::madvise(const_cast<void*>(p), bytes, MADV_WILLNEED);
+    // GGUF tensor offsets are not page aligned. madvise rejects the raw
+    // address, leaving the first prompt to fault the file page by page.
+    const long system_page=::sysconf(_SC_PAGESIZE);
+    if (system_page>0) {
+        const auto offset=reinterpret_cast<uintptr_t>(p)%size_t(system_page);
+        auto* begin=reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(p)-offset);
+#if defined(__linux__) && defined(MADV_POPULATE_READ)
+        // Batch the PTE faults as well as disk readahead for the cold
+        // host planes. Older kernels still need the portable touch loop.
+        if (smart::enabled() && ::madvise(begin,bytes+offset,MADV_POPULATE_READ)==0) return bytes;
+#endif
+        (void) ::madvise(begin,bytes+offset,MADV_WILLNEED);
+    }
 #endif
     const volatile uint8_t* q = static_cast<const volatile uint8_t*>(p);
     std::size_t page = 4096;
@@ -3650,17 +3715,25 @@ int prefill_prompt_chunk(const Geometry& g, ForwardOptions& opt, std::size_t tok
     const char* major=std::getenv("STRATA_HY4_FLASH_PREFILL_EXPERT_MAJOR");
     const char* borrow_flag=std::getenv("STRATA_HY4_FLASH_PREFILL_BORROW");
     const bool grouped=major ? std::atoi(major)!=0 : (!automatic || std::atoi(automatic)!=0);
-    if (smart::enabled() && grouped && (!borrow_flag || std::atoi(borrow_flag)) &&
+    const bool partial_pair=opt.dense && opt.dense->peer_ranks==2 && !opt.dense->peer_full;
+    if ((smart::enabled() || partial_pair) && grouped && (!borrow_flag || std::atoi(borrow_flag)) &&
         tokens>=256 && opt.hy41_direct && opt.dense && opt.dense->work && opt.cache &&
         !opt.resident_experts && !opt.host_reference && !opt.picture && !opt.hidden_all_rows &&
         !opt.on_block && !opt.on_attn && !opt.on_routing && !opt.teacher_state && !opt.poison_scratch &&
         !opt.exact_columns && !opt.decode_equivalent && !auto_chunk_on() && !hy41_split_enabled() &&
-        (!opt.hooks || !opt.hooks->observes_routes()) && own::peer_device()<0 &&
-        !opt.dense->peer_ranks && opt.expert_vram_bytes>=(size_t(4)<<30)) {
+        (!opt.hooks || !opt.hooks->observes_routes()) &&
+        (partial_pair || (own::peer_device()<0 && !opt.dense->peer_ranks && opt.expert_vram_bytes>=(size_t(4)<<30)))) {
         const auto* cap=std::getenv("STRATA_HY4_FLASH_PREFILL_SUPERCHUNK");
         const auto* tile_env=std::getenv("STRATA_HY4_FLASH_PREFILL_CHUNK");
         const int tile=tile_env ? std::atoi(tile_env) : 2048;
         if (tile<256 || tile>2048) return ordinary;
+        if (partial_pair) {
+            opt.prompt_bank_width=expert_major_width();
+            opt.prompt_loan=true;
+            // Two ranks retain their compute buffers and pinned cold banks.
+            // Only the primary carries deferred rows and the attention tile.
+            return cap ? std::clamp(std::atoi(cap),tile,16384) : 16384;
+        }
         const auto bytes=opt.dense->work->slices.smart_capacity;
         const auto gib=(bytes ? bytes : opt.expert_vram_bytes)>>30;
         const int max_block=gib>=14 ? 65536 : gib>=8 ? 32768 : gib>=6 ? 16384 : 4096;
@@ -3761,11 +3834,11 @@ int prefill_prompt_chunk(const Geometry& g, ForwardOptions& opt, std::size_t tok
 // SmartCache owns a fixed, per-layer slot layout. Never destroy its worker
 // or rebuild the policy when borrowing space for a grouped prompt. The
 // stream has finished before any alias of a captured address is installed.
-static bool smart_phase_transition(DenseResidency& res,const Geometry& g,const ForwardOptions& opt,
+static bool grouped_phase_transition(DenseResidency& res,const Geometry& g,const ForwardOptions& opt,
                                    bool phase,int nt,cudaStream_t stream,std::string& err) {
     auto& wk=*res.work;
     auto& es=wk.slices;
-    if (!phase && wk.borrow_phase!=1) return true;
+    if (!phase && wk.borrow_phase!=1 && !wk.release_short_prompt) return true;
     if (phase && wk.borrow_phase==1 && nt<=wk.borrow_tokens &&
         g_layer_major->super_bytes==wk.borrowed_layer_bytes) return true;
     const auto began=std::chrono::steady_clock::now();
@@ -3800,38 +3873,50 @@ static bool smart_phase_transition(DenseResidency& res,const Geometry& g,const F
         const AttentionLoan reuse(lm.super,g,*opt.cache,plan);
         size_t scratch=0;
         for (auto n:plan) scratch+=(n+255)&~size_t(255);
-        const size_t bank=es.prefill_bank_size(expert_major_width());
+        const size_t bank=wk.team ? 0 : es.prefill_bank_size(expert_major_width());
         const size_t work=scratch+lm.super_bytes;
-        // A full-size loan can span many layers. On the last short tile,
-        // give those layers back early. Keep both DMA banks in the tier.
+        // A full-size loan can span many layers. During the final short
+        // tile, let the cache refill while the trunk is still computing.
+        // Both DMA banks move with the workspace or stay in the loan.
+        const auto span=work+2*bank;
         if (es.smart_cache && lm.super.tokens<=2048 &&
-            own::device_budget(own::engine_device(),size_t(384)<<20).usable()>=work) {
-            if (cudaMalloc(&wk.prompt_workspace.p,work)!=cudaSuccess) cudaGetLastError();
+            own::device_budget(own::engine_device(),size_t(384)<<20).usable()>=span) {
+            if (cudaMalloc(&wk.prompt_workspace.p,span)!=cudaSuccess) cudaGetLastError();
         }
-        bytes=(wk.prompt_workspace.p ? 0 : work)+2*bank;
-        // The GGUF direct loader materializes the non-expert weights on
-        // demand. Leave room for them, the drafter and decode workspaces.
-        const size_t reserve=res.bytes ? size_t(512)<<20 : size_t(8)<<30;
-        if (!es.prepare_smart(gg,g,err,bytes,reserve)) return false;
-        auto* loan=static_cast<char*>(es.smart_tier.p)+es.smart_capacity-bytes;
-        auto* base=wk.prompt_workspace.p ? static_cast<char*>(wk.prompt_workspace.p) : loan;
+        auto* base=static_cast<char*>(wk.prompt_workspace.p);
+        if (wk.team) {
+            if (cudaMalloc(&wk.prompt_workspace.p,work)!=cudaSuccess) {
+                err="EP: insufficient memory for prompt layer, reduce EP_SLOTS or PREFILL_SUPERCHUNK"; return false;
+            }
+            bytes=work;
+            base=static_cast<char*>(wk.prompt_workspace.p);
+        } else {
+            bytes=base ? 0 : span;
+            // The GGUF direct loader materializes the non-expert weights on
+            // demand. Leave room for them, the drafter and decode workspaces.
+            const size_t reserve=res.bytes ? size_t(512)<<20 : size_t(8)<<30;
+            if (!es.prepare_smart(gg,g,err,bytes,reserve)) return false;
+            if (base) es.smart_cache->lend_prompt(0,true);
+            else base=static_cast<char*>(es.smart_tier.p)+es.smart_capacity-bytes;
+            es.prefill_banks=base+work;
+            es.prefill_bank_bytes=bank;
+        }
         wk.sc.lend(base,scratch,plan);
         wk.borrowed_layer=base+scratch;
         wk.borrowed_layer_bytes=lm.super_bytes;
         lm.super.layout(wk.borrowed_layer);
         reuse.bind(wk.sc,lm.super.parts);
-        es.prefill_banks=loan+bytes-2*bank;
-        es.prefill_bank_bytes=bank;
-    } else {
+    } else if (es.smart_cache) {
         es.smart_cache->lend_prompt(0);
     }
+    wk.release_short_prompt=false;
     wk.borrow_phase=phase;
     wk.borrow_tokens=phase?nt:0;
     wk.borrowed_super=phase;
     wk.borrow_failed=false;
     const auto space=own::device_budget(own::engine_device(),0);
-    std::fprintf(stderr,"HY4_FLASH_SMART_LOAN phase=%s tile=%d arena=%zu scratch=%zu free=%zu "
-                 "transition_ms=%.3f\n",phase?"prefill":"decode",nt,es.smart_capacity,bytes,space.free_b,
+    std::fprintf(stderr,"HY4_FLASH_%s_LOAN phase=%s tile=%d arena=%zu scratch=%zu free=%zu "
+                 "transition_ms=%.3f\n",wk.team?"EP":"SMART",phase?"prefill":"decode",nt,es.smart_capacity,bytes,space.free_b,
                  std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-began).count());
     return true;
 }
@@ -3839,7 +3924,8 @@ static bool smart_phase_transition(DenseResidency& res,const Geometry& g,const F
 bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const ForwardOptions& opt,
                               bool phase,int nt,cudaStream_t stream,std::string& err){
     if(!res||!res->work||!res->file){err="prefill borrow: no initialized residency";return false;}
-    if (smart::enabled()) return smart_phase_transition(*res,g,opt,phase && collecting_experts(),nt,stream,err);
+    if (smart::enabled() || res->work->team)
+        return grouped_phase_transition(*res,g,opt,phase && collecting_experts(),nt,stream,err);
     auto& wk=*res->work;auto& sc_pool=wk.sc;auto& gg=res->file->gg;
     const int n_blocks=(int)g.layers.size()-g.n_mtp_blocks;
     const int base_pos=opt.cache?opt.cache->len:0;
@@ -4503,17 +4589,18 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     }
     if (!opt.exact_columns && layer_major_on() && (!auto_chunk_on() || g_auto_dispatch) && !g_layer_major &&
         (tokens.size() > (std::size_t)prefill_compute_chunk() ||
-         (allow_borrow && tokens.size() > (smart::enabled()?255u:(std::size_t)kGemmT)) ||
+         (allow_borrow && tokens.size() > ((smart::enabled() || ep_pair())?255u:(std::size_t)kGemmT)) ||
          (expert_major_on() && tokens.size() == (std::size_t)prefill_compute_chunk()))) {
         if(!opt.cache || !opt.dense || (opt.want_logits && !opt.logits_last_only) || opt.on_block || opt.teacher_state || opt.on_routing || opt.poison_scratch){
             err="layer-major requires cached last-row inference without diagnostic hooks";return false;
         }
         const int nb=(int)g.layers.size()-g.n_mtp_blocks;
         int chunk=prefill_compute_chunk();
-        if (smart::enabled() && g_prompt_plan) {
+        if ((smart::enabled() || opt.dense->peer_ranks) && g_prompt_plan) {
             // Spread a sub-256 tail across tiles instead of turning the
             // entire superblock into an ungrouped host stream.
             const int n=int(tokens.size());
+            if (opt.dense->peer_ranks) chunk=std::min(chunk,1024);
             chunk=std::min(n,chunk);
             if (n%chunk && n%chunk<256) {
                 const int tiles=(n+chunk-1)/chunk;
@@ -4532,6 +4619,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         history.insert(history.end(),tokens.begin(),tokens.end());
         PrefillProfile profile;
         LayerMajorCall lm;float* host=nullptr;
+        if (opt.dense->work) {
+            const auto& initial=opt.dense->work->slices;
+            lm.first_transfer=initial.prefill_weight_transfers.load();
+            lm.first_bytes=opt.dense->peer_ranks ? opt.dense->h2d_bytes : initial.prefill_weight_bytes.load();
+        }
         lm.state_device=layer_major_state_device();
         lm.state_bytes=width*tokens.size()*sizeof(float);
         if (expert_major_on() && tokens.size() >= (std::size_t)chunk) {
@@ -4548,6 +4640,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             } else {
                 if (tokens.size() > 65536) { err="expert-major: split prompts at 65536 tokens";return false; }
                 lm.super = block;
+                if (opt.dense->peer_ranks) {
+                    const auto fmt=kv_format(*opt.cache);
+                    const auto row=kv_cache_lat_row_bytes(g.kv_lora_rank,fmt)+kv_cache_pe_row_bytes(g.rope_dim,fmt);
+                    lm.super.peer_stage=opt.cache->dsa_recent_slots ? row*opt.cache->max_tokens : 1;
+                }
                 const char* timing = std::getenv("STRATA_HY4_FLASH_PREFILL_PROFILE");
                 if (profile::active || (timing && std::atoi(timing))) lm.super.profile = &profile;
                 lm.super_bytes = lm.super.layout();
@@ -4628,9 +4725,16 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         opt.cache->len=original+(int)tokens.size();
         if (lm.super.tokens) {
             if (!allow_borrow) opt.dense->work->slices.prefill_ring_close();
-            std::fprintf(stderr,"HY4_FLASH_EXPERT_MAJOR tokens=%d tile=%d banks=2 width=%d active=%zu "
-                         "cold=%zu weight_h2d=%zu arena=%zu dsa_h2d=%zu\n", lm.super.tokens,chunk,expert_major_width(),
-                         lm.active,lm.cold,lm.h2d,lm.super_bytes,lm.dsa_h2d);
+            if (opt.dense->peer_ranks) {
+                std::fprintf(stderr,"HY4_FLASH_EP_MAJOR tokens=%d tile=%d ranks=%d weight_h2d=%zu "
+                             "arena=%zu dsa_h2d=%zu\n",lm.super.tokens,chunk,opt.dense->peer_ranks,
+                             size_t(opt.dense->h2d_bytes-lm.first_bytes),lm.super_bytes,lm.dsa_h2d);
+            } else {
+                std::fprintf(stderr,"HY4_FLASH_EXPERT_MAJOR tokens=%d tile=%d banks=2 width=%d active=%zu "
+                             "cold=%zu weight_h2d=%zu arena=%zu dsa_h2d=%zu early=%d reused=%d\n",
+                             lm.super.tokens,chunk,expert_major_width(),lm.active,lm.cold,lm.h2d,lm.super_bytes,
+                             lm.dsa_h2d,lm.early,lm.reused);
+            }
             if (lm.super.profile) {
                 if (profile::active) {
                     profile::add("moe_pack_dma", lm.super.tokens, profile.h2d.ms() * 1000., lm.h2d, 0, profile.h2d.marks.size()/2);
@@ -4758,6 +4862,13 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     Gguf& gg = res != nullptr ? res->file->gg : *own_gg;
     DenseResidency::Work& wk = res != nullptr ? *res->work : *own_work;
     if(!wk.slices.drain_window()){err="window service drain failed";return false;}
+    // A cancelled chunk can leave an outstanding loan. Also discard the
+    // prompt-only ring and large scratch from sub-256 prompts before
+    // sizing SmartCache or building a decode graph. The prior device
+    // logits remain valid until entry into this next pass.
+    if (res && !collecting_experts() && (smart::enabled() || wk.team) &&
+        (wk.borrow_phase==1 || wk.release_short_prompt) &&
+        !grouped_phase_transition(*res,g,opt,false,1,stream,err)) return false;
     // Prompt reuse does not itself invalidate window captures. Address generation,
     // KV identity, Engram buffer growth and indexer-mode changes do so below.
     Scratch& sc_pool = wk.sc;
@@ -6807,7 +6918,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 const auto& c = *opt.cache;
                 const auto lat = kv_cache_lat_row_bytes(kv_lora, keys_format);
                 const auto pe = kv_cache_pe_row_bytes(n_rot, keys_format);
-                const auto capacity = sizeof(float) * lm.super.tokens * lm.super.k * lm.super.dim;
+                const auto capacity = lm.super.peer_stage ? lm.super.peer_stage :
+                    sizeof(float) * lm.super.tokens * lm.super.k * lm.super.dim;
                 if ((lat + pe) * c.max_tokens <= capacity && lm.super.tile <= c.dsa_recent_slots) {
                     auto* dst = reinterpret_cast<char*>(lm.super.parts);
                     auto stage = [&](char* out, const void* host, const void* recent, std::size_t width) {
@@ -7221,7 +7333,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 host.reset(new HostPass{wk.host_workers.get(), {plane(ti_ge), plane(ti_ue), plane(ti_de), g.swiglu_clamp}});
                 mw.host_user = host.get();
                 mw.host_parts = HostPass::run;
-            } else if (wk.team) {
+            } else if (wk.team && !collecting_experts()) {
                 mw.team = wk.team.get();
 #ifdef STRATA_HY41_SM86_MOE
             } else if (hy41_split_enabled() && nt <= kWindowTokens && !slices.complete && !g_layer_major &&
@@ -7280,6 +7392,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 const int at = (int)(lm.state_offset / (n_embd * hc));
                 tile = block.view(at);
                 mw.collect = &tile;
+                mw.team=wk.team.get();
                 if (cudaMemcpyAsync(block.post + (std::size_t)at * hc, post.p, 4ull * nt * hc,
                                     cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
                     err="expert-major: HC post staging failed";return false;
@@ -7424,39 +7537,59 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 auto& block = lm.super;
                 const int at = (int)(lm.state_offset / (n_embd * hc));
                 pending_experts = at + nt < block.tokens;
+                if (!wk.team && pending_experts && at==0 && !slices.complete && block.first_bank.empty()) {
+                    if (!slices.prefill_ring_open(2*expert_major_width(),n_expert,err)) return false;
+                    slices.prefill_first(il,block.histogram(nt,stream),stream,false);
+                }
                 if (!pending_experts) {
-                    const int batch = expert_major_width();
-                    if (!slices.complete && !slices.prefill_ring_open(2 * batch, n_expert, err)) return false;
-                    if (!slices.resident_group_raw(il, &rg_part)) { err="expert-major: no tier";return false; }
-                    mw.stage_resident = &rg_part;
-                    mw.stage_resident_slots = slices.pools[slices.pool_i].n;
-                    mw.stage_batch_max = batch;
-                    mw.stage_experts = stage_experts_cb;
-                    mw.stage_plan = stage_plan_cb;
-                    mw.stage_release = stage_release_cb;
-                    mw.stage_block = il;
-                    mw.stage_user = &slices;
-                    const auto transfers = slices.prefill_weight_transfers.load();
-                    const auto bytes = slices.prefill_weight_bytes.load();
-                    const std::size_t key = (std::size_t)il * n_expert;
-                    const auto& pool = slices.pools[slices.pool_i];
-                    const int remaining = (int)std::count(slices.pool_of.begin() + il,
-                        slices.pool_of.end(), slices.pool_i);
-                    block.promotion_limit = std::max(0, pool.n - pool.overflow - pool.prefetch_slots -
-                        pool.next_free) / std::max(1, remaining);
-                    std::array<int32_t,smart::experts> hot;
-                    const auto* slots=slices.slot_of.data()+key;
-                    if (slices.smart_cache) {
-                        mw.stage_resident_slots=slices.smart_cache->prompt_slots(il,rg_part,hot.data());
-                        slots=hot.data();
-                        block.promotion_limit=-1;
+                    if (wk.team) {
+                        // One call spans the layer. Team::moe keeps a cold
+                        // plane across its internal rank-sized compute tiles.
+                        wk.team->moe(il,static_cast<float*>(block.input),block.ids,block.weights,
+                                     block.latent,block.tokens,stream,nullptr);
+                    } else {
+                        const int batch = expert_major_width();
+                        if (!slices.complete && !slices.prefill_ring_open(2 * batch, n_expert, err)) return false;
+                        if (!slices.resident_group_raw(il, &rg_part)) { err="expert-major: no tier";return false; }
+                        mw.stage_resident = &rg_part;
+                        mw.stage_resident_slots = slices.pools[slices.pool_i].n;
+                        mw.stage_batch_max = batch;
+                        mw.stage_experts = stage_experts_cb;
+                        mw.stage_plan = stage_plan_cb;
+                        mw.stage_release = stage_release_cb;
+                        mw.stage_block = il;
+                        mw.stage_user = &slices;
+                        const std::size_t key = (std::size_t)il * n_expert;
+                        const auto& pool = slices.pools[slices.pool_i];
+                        const int remaining = (int)std::count(slices.pool_of.begin() + il,
+                            slices.pool_of.end(), slices.pool_i);
+                        block.promotion_limit = std::max(0, pool.n - pool.overflow - pool.prefetch_slots -
+                            pool.next_free) / std::max(1, remaining);
+                        std::array<int32_t,smart::experts> hot;
+                        const auto* slots=slices.slot_of.data()+key;
+                        if (slices.smart_cache) {
+                            mw.stage_resident_slots=slices.smart_cache->prompt_slots(il,rg_part,hot.data());
+                            slots=hot.data();
+                            block.promotion_limit=-1;
+                        }
+                        const auto hist = block.run(mw, slots, g.swiglu_clamp,
+                                                    slices.complete, stream);
+                        slices.prefill_issue_wait();
+                        lm.cold=slices.prefill_weight_transfers.load()-lm.first_transfer;
+                        lm.h2d=slices.prefill_weight_bytes.load()-lm.first_bytes;
+                        for (int count : hist) lm.active += count != 0;
+                        if (block.tokens>8192 && !slices.complete) {
+                            auto& past=slices.prefill_history;
+                            past.resize(n_blocks);
+                            past[il]=hist;
+                            if (il+1<n_blocks && !past[il+1].empty() && slices.pool_of[il+1]>=0) {
+                                if (!slices.open_block(gg,blk(il+1),il+1,expert_dim,expert_ff,stream)) {
+                                    err="expert-major: next layer metadata unavailable";return false;
+                                }
+                                slices.prefill_first(il+1,past[il+1],stream,true);
+                            }
+                        }
                     }
-                    const auto hist = block.run(mw, slots, g.swiglu_clamp,
-                                                slices.complete, stream);
-                    lm.cold += slices.prefill_weight_transfers.load() - transfers;
-                    lm.h2d += slices.prefill_weight_bytes.load() - bytes;
-
-                    for (int count : hist) lm.active += count != 0;
                     // Earlier tiles saved post-attention residuals. Finish them in place
                     // via a separate destination, then let the ordinary tail run HC/head.
                     for (int t = 0; t <= at; t += block.tile) {
@@ -7865,13 +7998,16 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     if(!g_layer_major && opt.speculative && opt.decode_equivalent && nt>1 && base_pos>0)wk.spec_warm_nt=nt;
 
     const bool returned_loan = allow_borrow && opt.want_logits && wk.borrow_phase==1;
+    if (smart_option && !g_layer_major && nt>kGemmT && !opt.speculative && !opt.decode_equivalent)
+        wk.release_short_prompt=true;
     if(returned_loan){
         if(g_layer_major)g_layer_major->weights.reset();
         if(!prefill_phase_transition(res,g,opt,false,1,stream,err)){logits_out.clear();return false;}
     }
     // Advanced only now: a pass that failed half way leaves the cache as it was, so a caller can retry
     // rather than find the sequence half extended.
-    if (wk.team) {
+    if (wk.team && (!collecting_experts() || (g_layer_major->layer+1==n_blocks &&
+        g_layer_major->state_offset+size_t(nt)*n_embd*hc==g_layer_major->state_bytes/sizeof(float)))) {
         const auto s = wk.team->finish(verify_replay ? nt : 0);
         if (peer_timing) {
             auto& p = *peer_timing;
@@ -7990,7 +8126,7 @@ bool forward_prefill(const std::string& gguf_path, const Geometry& g, const std:
         ~PromptScope() { g_prompt_plan = previous; }
     } prompt;
     if (!g_layer_major && opt.prompt_bank_width &&
-        (tokens.size() >= (smart::enabled()?256u:2048u) ||
+        (tokens.size() >= ((smart::enabled() || ep_pair())?256u:2048u) ||
          (opt.dense && opt.dense->work && opt.dense->work->borrow_phase == 1)))
         g_prompt_plan = &opt;
     mat_set_decode_equivalent(opt.decode_equivalent);
