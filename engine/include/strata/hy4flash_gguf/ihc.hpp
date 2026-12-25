@@ -6,6 +6,15 @@
 /// The inter-block hidden state consists of four parallel residual streams.
 namespace strata::hy4_flash {
 
+namespace own {
+/// F32 mix only, 4 x 3072. Updates post in place. Returns false before launch
+/// if the device cannot fit the shared row. Only reduced needs a Q8 image.
+bool hc_transition(const float* y, const float* residual, float* post, const float* fn,
+                   const float* scale, const float* base, const float* weight, int tokens,
+                   float eps, float gate_eps, float magnitude, float* state, float* norm,
+                   float* mixes, float* reduced, void* q8, void* stream);
+}  // namespace own
+
 /// Scratch one hc_pre needs: the normalised row in F32 plus its Q8_1 form for the matvec.
 /// `hc_width` is hc * hidden.
 std::size_t hc_scratch_bytes(int hc_width, int n_tok);

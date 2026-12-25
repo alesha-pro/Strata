@@ -221,12 +221,117 @@ __global__ void __launch_bounds__(256) sigmoid_gate_quantize_k(
     store_dec_block(q8_out, i, nb, width, row_bytes, dsz, v);
 }
 
+// One CTA owns a token through both normalizations. Keep the unnormalized
+// streams in registers and reuse the shared F32 mix image for the final Q8.
+// The two half-CTAs emulate eight independent 256-thread f32_matvec_k trees.
+__global__ __launch_bounds__(512) void hc_transition_k(
+        const float* y, const float* residual, float* post, const float* fn,
+        const float* scale, const float* base, const float* weight,
+        float eps, float gate_eps, float magnitude, float* state, float* norm,
+        float* mixes, float* reduced, char* q8, size_t pitch) {
+    constexpr int D = 3072, N = 4 * D;
+    extern __shared__ float buf[];
+    __shared__ float sums[16], part[8][8], gate[8];
+    const int t = blockIdx.x, i = threadIdx.x;
+    const int row = t * N;
+    if (i < 4) gate[i] = post[4 * t + i];
+    __syncthreads();
+    float raw[4][6];
+    float acc = 0.f;
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+#pragma unroll
+        for (int j = 0; j < 6; ++j) {
+            const int d = i + 512 * j, c = row + h * D + d;
+            const float v = residual[c] + y[t * D + d] * gate[h];
+            state[c] = raw[h][j] = v;
+            acc = __fmaf_rn(v, v, acc);
+        }
+    }
+    const float inv = rms_reduce_inv(acc, N, eps, sums);
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+#pragma unroll
+        for (int j = 0; j < 6; ++j) {
+            const int c = i + 512 * j + h * D;
+            norm[row + c] = buf[c] = __fmul_rn(raw[h][j], inv);
+        }
+    }
+    __syncthreads();
+    const int group = i / 256, thread = i % 256;
+    float dot[4] = {};
+#pragma unroll 4
+    for (int j = thread; j < N / 2; j += 256) {
+        const float2 x = reinterpret_cast<const float2*>(buf)[j];
+#pragma unroll
+        for (int a = 0; a < 4; ++a) {
+            const float2 w = reinterpret_cast<const float2*>(fn + (group * 4 + a) * N)[j];
+            dot[a] += w.x * x.x;
+            dot[a] += w.y * x.y;
+        }
+    }
+#pragma unroll
+    for (int a = 0; a < 4; ++a) {
+#pragma unroll
+        for (int m = 16; m; m >>= 1) dot[a] += __shfl_xor_sync(0xffffffffu, dot[a], m);
+        if (!(i & 31)) part[group * 4 + a][thread / 32] = dot[a];
+    }
+    __syncthreads();
+    const int warp = i / 32, lane = i % 32;
+    if (warp < 8) {
+        float v = lane < 8 ? part[warp][lane] : 0.f;
+#pragma unroll
+        for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+        if (!lane) {
+            mixes[8 * t + warp] = v;
+            float p = __fadd_rn(__fmul_rn(v, scale[warp / 4]), base[warp]);
+            float g = __fdividef(1.f, 1.f + __expf(-p));
+            if (warp < 4) gate[warp] = g + gate_eps;
+            else post[t * 4 + warp - 4] = g * magnitude + gate_eps;
+        }
+    }
+    __syncthreads();
+    float r[6] = {};
+    acc = 0.f;
+#pragma unroll
+    for (int j = 0; j < 6; ++j) {
+#pragma unroll
+        for (int h = 0; h < 4; ++h) r[j] += raw[h][j] * gate[h];
+        acc = __fmaf_rn(r[j], r[j], acc);
+    }
+    const float rinv = rms_reduce_inv(acc, D, eps, sums);
+#pragma unroll
+    for (int j = 0; j < 6; ++j) {
+        const int d = i + j * 512;
+        reduced[t * D + d] = buf[d] = __fmul_rn(__fmul_rn(r[j], rinv), weight[d]);
+    }
+    __syncthreads();
+    if (i < D / 32) {
+        float v[32];
+        load32<true>(buf + 32 * i, v);
+        store_dec_block(q8, t * (D / 32) + i, D / 32, D, pitch, row_dsz(D), v);
+    }
+}
+
 void check_launch(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
 }  // namespace
+
+bool hc_transition(const float* y, const float* residual, float* post, const float* fn,
+                   const float* scale, const float* base, const float* weight, int tokens,
+                   float eps, float gate_eps, float magnitude, float* state, float* norm,
+                   float* mixes, float* reduced, void* q8, void* stream) {
+    constexpr size_t bytes = 4 * 3072 * sizeof(float);
+    if (!ensure_dynamic_smem(hc_transition_k, bytes)) return false;
+    hc_transition_k<<<tokens, 512, bytes, static_cast<cudaStream_t>(stream)>>>(
+        y, residual, post, fn, scale, base, weight, eps, gate_eps, magnitude, state,
+        norm, mixes, reduced, static_cast<char*>(q8), act_size(3072, 1));
+    check_launch("hc_transition");
+    return true;
+}
 
 bool fused_glue_enabled() {
     static const bool on = parse_env_flag("STRATA_HY4_FLASH_FUSED_GLUE") != 0;

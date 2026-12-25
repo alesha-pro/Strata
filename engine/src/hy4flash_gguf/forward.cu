@@ -5972,6 +5972,28 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     const int first_layer=g_layer_major?g_layer_major->layer:0;
     const int end_layer=g_layer_major?first_layer+1:n_blocks;
     bool hc_pre_staged = false;
+    // Mode 1 preserves the decode matvec order. Mode 2 also uses that order
+    // on prompt tiles, where cuBLAS SGEMM may otherwise round differently.
+    static const int transition_mode = [] {
+        const char* v = std::getenv("STRATA_HY41_HC_TRANSITION");
+        return v ? std::atoi(v) : 0;
+    }();
+    const bool transition = own::fused_glue_enabled() && hc == 4 && n_embd == 3072 &&
+                            (transition_mode == 2 || (transition_mode == 1 && nt <= gemm_t()));
+    // After the host swaps buffers, next is the old residual. Never defer
+    // across Engram, a layer graph boundary or an observer of the state.
+    const float* pending_y = nullptr;
+    auto consume_transition = [&](const W& fn, const W& scale, const W& base, const W& weight, void* q8) {
+        if (!pending_y) return false;
+        const float* y = pending_y;
+        pending_y = nullptr;
+        if (fn.type == 0 && own::hc_transition(y, next.as<float>(), post.as<float>(), fn.as<float>(),
+                scale.as<float>(), base.as<float>(), weight.as<float>(), nt, rms_eps, hc_eps, magnitude,
+                state.as<float>(), scratch_hc.as<float>(), mixes.as<float>(), reduced.as<float>(), q8, stream))
+            return true;
+        hc_post(y, next.as<float>(), post.as<float>(), n_embd, hc, nt, state.as<float>(), stream);
+        return false;
+    };
     for (int il = first_layer; il < end_layer; ++il) {
         // Reuse the FP16 activation arena after each block finishes reading its inputs.
         mat_pass_begin(mc);
@@ -6172,10 +6194,12 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if (!replay) {
         S cur_q8 = sc_pool.get(Scratch::kCurQ8, own::act_size(n_embd, nt));
         if (own::fused_glue_enabled()) {
-            hc_pre_fused_norm_q8(state.as<float>(), hcfn.p, hcs.as<float>(), hcb.as<float>(), anorm.as<float>(),
-                                 n_embd, hc, nt, 2 * hc, rms_eps, hc_eps, magnitude, scratch_hc.p, mixes.as<float>(),
-                                 pre.as<float>(), post.as<float>(), reduced.as<float>(), cur_q8.p, stream, mc,
-                                 hcfn.type, hc_pre_staged && !capturing);
+            if (!consume_transition(hcfn, hcs, hcb, anorm, cur_q8.p)) {
+                hc_pre_fused_norm_q8(state.as<float>(), hcfn.p, hcs.as<float>(), hcb.as<float>(), anorm.as<float>(),
+                                     n_embd, hc, nt, 2 * hc, rms_eps, hc_eps, magnitude, scratch_hc.p, mixes.as<float>(),
+                                     pre.as<float>(), post.as<float>(), reduced.as<float>(), cur_q8.p, stream, mc,
+                                     hcfn.type, hc_pre_staged && !capturing);
+            }
             hc_pre_staged = false;
         } else {
             hc_pre(state.as<float>(), hcfn.p, hcs.as<float>(), hcb.as<float>(), n_embd, hc, nt, 2 * hc, rms_eps,
@@ -6591,7 +6615,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if (profile) profile->out.mark(stream);
         probe("mla_output");
         // The residual is the state the block RECEIVED - after Engram, where there is one.
-        if (own::fused_glue_enabled() && !partial_attn_graph && hc <= 16 && ((n_embd * hc) % 32) == 0) {
+        if (transition && !partial_attn_graph) {
+            pending_y = attn_out.as<float>();
+            hc_pre_staged = false;
+        } else if (own::fused_glue_enabled() && !partial_attn_graph && hc <= 16 && ((n_embd * hc) % 32) == 0) {
             float* hc_norm = static_cast<float*>(scratch_hc.p);
             void* hc_q8 = static_cast<void*>(hc_norm + (std::size_t) n_embd * hc * nt);
             own::hc_post_flat_rms_quantize_act(attn_out.as<float>(), state.as<float>(), post.as<float>(),
@@ -6661,10 +6688,12 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         W pfn = take(gg, rs, budget, blk(il) + "post_ffw_norm.weight");
         S f_cur_q8 = sc_pool.get(Scratch::kCurQ8, own::act_size(n_embd, nt));
         if (own::fused_glue_enabled()) {
-            hc_pre_fused_norm_q8(state.as<float>(), hcffn.p, hcfs.as<float>(), hcfb.as<float>(), fnorm.as<float>(),
-                                 n_embd, hc, nt, 2 * hc, rms_eps, hc_eps, magnitude, scratch_hc.p, mixes.as<float>(),
-                                 pre.as<float>(), post.as<float>(), reduced.as<float>(), f_cur_q8.p, stream, mc,
-                                 hcffn.type, hc_pre_staged);
+            if (!consume_transition(hcffn, hcfs, hcfb, fnorm, f_cur_q8.p)) {
+                hc_pre_fused_norm_q8(state.as<float>(), hcffn.p, hcfs.as<float>(), hcfb.as<float>(), fnorm.as<float>(),
+                                     n_embd, hc, nt, 2 * hc, rms_eps, hc_eps, magnitude, scratch_hc.p, mixes.as<float>(),
+                                     pre.as<float>(), post.as<float>(), reduced.as<float>(), f_cur_q8.p, stream, mc,
+                                     hcffn.type, hc_pre_staged);
+            }
             hc_pre_staged = false;
         } else {
             hc_pre(state.as<float>(), hcffn.p, hcfs.as<float>(), hcfb.as<float>(), n_embd, hc, nt, 2 * hc,
@@ -7115,7 +7144,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                     g.layers[(std::size_t) (il + 1)].engram_table < 0 &&
                                     hc <= 16 && ((n_embd * hc) % 32) == 0;
         if (pending_experts) { std::swap(state, next); hc_pre_staged = false; }
-        else if (stage_next_blk) {
+        else if (stage_next_blk && transition) {
+            pending_y = ffn_out.as<float>();
+            hc_pre_staged = false;
+        } else if (stage_next_blk) {
             float* hc_norm = static_cast<float*>(scratch_hc.p);
             void* hc_q8 = static_cast<void*>(hc_norm + (std::size_t) n_embd * hc * nt);
             own::hc_post_flat_rms_quantize_act(ffn_out.as<float>(), state.as<float>(), post.as<float>(),

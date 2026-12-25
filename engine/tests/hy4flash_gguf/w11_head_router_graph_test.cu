@@ -537,6 +537,30 @@ void test_fused_glue_and_router_parity(cudaStream_t s) {
                             "decode F32 HC mix mismatch M=%d fused=%d row=%d mix=%d", M, fused, t, j);
         }
 
+        // Dense weights exercise the full float2 reduction, including all
+        // eight warp trees. post is intentionally both an input and output.
+        for (float& v : select) v = 0.01f * nd(rng);
+        fn.put(select);
+        hc_pre_fused_norm_q8(dst_ref.as<float>(), fn.p, dsc.as<float>(), dbase.as<float>(),
+                             dnw.as<float>(), D, hc, M, 2 * hc, rms_eps, hc_eps, mag,
+                             scratch.p, dmix.as<float>(), dpre.as<float>(), dpost_fus.as<float>(),
+                             dred_ref.as<float>(), dq_ref.p, s, nullptr, 0);
+        CK(cudaStreamSynchronize(s));
+        const auto ref_mix = dmix.get<float>(8 * M);
+        CK(cudaMemsetAsync(scratch.p, 0xff, scratch.n, s));
+        CK(cudaMemsetAsync(dmix.p, 0xff, dmix.n, s));
+        REQUIRE(own::hc_transition(dy.as<float>(), dx.as<float>(), dpost_ref.as<float>(), fn.as<float>(),
+                                   dsc.as<float>(), dbase.as<float>(), dnw.as<float>(), M, rms_eps, hc_eps,
+                                   mag, dst_fus.as<float>(), scratch.as<float>(), dmix.as<float>(),
+                                   dred_fus.as<float>(), dq_fus.p, s), "transition unavailable");
+        CK(cudaStreamSynchronize(s));
+        REQUIRE(dst_fus.get<float>(sr.size()) == sr, "transition state M=%d", M);
+        REQUIRE(scratch.get<float>(nr.size()) == nr, "transition norm M=%d", M);
+        REQUIRE(dmix.get<float>(8 * M) == ref_mix, "transition mix M=%d", M);
+        REQUIRE(dpost_ref.get<float>(4 * M) == dpost_fus.get<float>(4 * M), "transition post M=%d", M);
+        REQUIRE(dred_fus.get<float>(D * M) == dred_ref.get<float>(D * M), "transition reduced M=%d", M);
+        REQUIRE(dq_fus.get<uint8_t>(dq_ref.n) == dq_ref.get<uint8_t>(dq_ref.n), "transition Q8 M=%d", M);
+
         // sigmoid_gate_quantize_act
         const int aw = 2048;
         std::vector<float> hkqv((size_t) M * aw), hgate((size_t) M * aw);
