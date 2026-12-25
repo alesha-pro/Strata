@@ -27,7 +27,8 @@ class Team {
 public:
     // Set up once per model. No CUDA work on the default path.
     static std::unique_ptr<Team> create(int ranks, const std::vector<Layer>& layers, size_t primary_budget,
-                                        std::array<size_t,4> dense_bytes = {});
+                                        std::array<size_t,4> dense_bytes = {}, int chunk = 2048,
+                                        size_t primary_workspace = 0);
     virtual ~Team() = default;
     virtual void moe(int block, const float* x, const int32_t* ids, const float* weights,
                      float* latent, int rows, void* stream) = 0;

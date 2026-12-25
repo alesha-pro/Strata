@@ -787,7 +787,11 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                 sel_rows_k<<<w, kThreads, 0, s>>>(graph ? source_sel + i * max_sel : ctx.sel[i], selections, d_pos, w, d_sel);
             const int width = ctx.engaged ? ctx.n_sel + w : 0;
             KvAttnView kv_view{};
-            if (!kv_cache_prepare_attn(*cache, blk, w, graph ? max_tokens : (a + w), nullptr,
+            // A captured graph must not freeze the first request's context length.
+            // d_pq holds absolute end positions, refreshed on every replay.
+            const int end = graph ? max_tokens : a + w;
+            const int32_t* live_end = graph ? d_pq + w - 1 : nullptr;
+            if (!kv_cache_prepare_attn(*cache, blk, w, end, live_end,
                                        ctx.engaged ? d_sel : nullptr, width, kv_view, e, s))
                 throw std::runtime_error(e);
             // Every query as a decode step at its position would run it: in one call a stage (MlaPerQuery), the

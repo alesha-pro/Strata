@@ -3397,7 +3397,28 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
         std::array<size_t,4> reserve{};
         for (int r = 0; r < ranks; ++r)
             reserve[r] = file.peer_weights(blocks,r,ranks);
-        auto team = peer::Team::create(ranks, layers, opt.expert_vram_bytes, reserve);
+        // Dense tensors are uploaded lazily. Account for the prompt's high
+        // water mark before the expert tier can consume that space. A short
+        // first request is not representative of the next full-size chunk.
+        if (!opt.cache) throw std::invalid_argument("EP needs a reserved KV cache");
+        const int ctx = opt.cache->max_tokens;
+        const int ct = std::min(ctx, prefill_chunk_max());
+        const auto plan = prefill_workspace_plan(file, g, ct, ctx, 0, kGemmT, g.n_experts, false, kGemmT);
+        size_t work = 0;
+        for (auto bytes : plan) work += (bytes + 255) & ~size_t(255);
+        int64_t heads = 0;
+        for (int il = 0; il < blocks; ++il) {
+            heads = std::max<int64_t>(heads, g.layers[il].n_heads);
+            if (g.layers[il].attention != Attention::Sliding && g.idx_kpool > 0)
+                work += size_t(g.idx_key_dim) * 4 * ((ctx + g.idx_kpool - 1) / g.idx_kpool + 1 + 2*g.idx_kpool);
+        }
+        const int64_t widest = std::max<int64_t>({int64_t(g.hidden_dim)*g.hc_mult, g.q_lora_rank,
+                                                  g.v_head_dim*heads, g.dense_ff});
+        const int64_t elems = std::max<int64_t>(int64_t(g.dense_ff)*g.hidden_dim,
+                                                int64_t(g.q_lora_rank)*g.qk_head_dim*heads);
+        work += mat_ctx_plan_bytes(ct, widest, elems);
+        std::fprintf(stderr, "HY4_FLASH_EP_WORKSPACE chunk=%d context=%d bytes=%zu\n", ct, ctx, work);
+        auto team = peer::Team::create(ranks, layers, opt.expert_vram_bytes, reserve, ct, work);
         const auto stats = team->finish();
         res.peer_ranks = ranks;
         res.peer_full = size_t(stats.slots) == layers.size()*512;

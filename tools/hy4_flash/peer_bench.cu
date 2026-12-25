@@ -123,7 +123,22 @@ void setup() {
     }
 }
 
-// Completion interval for queued one-way peer copies, not a host round trip.
+// A dependent read/write chain measures a real round trip. Timing starts on
+// the sender, after the responder is enqueued. No host loop between packets.
+__global__ void ping(volatile p::Word* local, volatile p::Word* remote,
+                     unsigned* error, bool first, int count) {
+    const auto start = clock64();
+    for (int i = 1; i <= count; ++i) {
+        const auto packet = (p::Word(i) << 32) | unsigned(~i);
+        if (first) *remote = packet;
+        while (*local != packet) {
+            if (clock64() - start > 1000000000ULL) { atomicOr(error, 8u); return; }
+        }
+        if (!first) *remote = packet;
+    }
+}
+
+// The queued one-way interval and the serial, dependent RTT answer different questions.
 void links() {
     constexpr size_t bytes = 16 << 20;
     for (int g = 0; g < R; ++g) {
@@ -145,7 +160,28 @@ void links() {
                 return 1000.0 * ms / it;
             };
             double latency = us(8, 512), bandwidth = bytes / us(bytes, 12) / 1000.;
-            printf("link=%d>%d copy8_us=%.3f copy16MiB_GBs=%.3f\n", g, j, latency, bandwidth);
+            auto* l = reinterpret_cast<p::Word*>(d[g].x);
+            auto* r = reinterpret_cast<p::Word*>(d[j].x);
+            constexpr int rounds = 4096;
+            device(j);
+            check(cudaMemsetAsync(r, 0, 8, d[j].stream), "clear response");
+            check(cudaEventRecord(d[j].sent,d[j].stream), "responder ready");
+            ping<<<1,1,0,d[j].stream>>>(r, l, d[j].error, false, rounds);
+            device(g);
+            check(cudaMemsetAsync(l, 0, 8, s), "clear request");
+            check(cudaStreamWaitEvent(s,d[j].sent,0), "wait for responder");
+            check(cudaEventRecord(start, s), "ping start");
+            ping<<<1,1,0,s>>>(l, r, d[g].error, true, rounds);
+            check(cudaEventRecord(end, s), "ping end");
+            sync();
+            device(g);
+            float elapsed;
+            check(cudaEventElapsedTime(&elapsed,start,end), "ping interval");
+            unsigned error;
+            check(cudaMemcpy(&error,d[g].error,4,cudaMemcpyDeviceToHost), "ping result");
+            if (error) throw std::runtime_error("posted ping timeout");
+            printf("link=%d>%d copy8_us=%.3f copy16MiB_GBs=%.3f posted8_RTT_us=%.3f\n",
+                   g, j, latency, bandwidth, 1000.*elapsed/rounds);
         }
         check(cudaEventDestroy(start), "start destroy");
         check(cudaEventDestroy(end), "end destroy");

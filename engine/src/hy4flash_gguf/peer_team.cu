@@ -17,7 +17,7 @@
 
 namespace strata::hy4_flash::peer {
 namespace {
-constexpr int tile = 2048, fallback_tile = 256, window = 9;
+constexpr int max_tile = 2048, fallback_tile = 256, window = 9;
 
 bool use_sm86(const Layer& l) {
 #ifdef STRATA_HY41_SM86_MOE
@@ -167,6 +167,7 @@ template<int R> class Group final : public Team {
     uint16_t *sums_host{}, *cpu_dev{};
     Stats stats;
     bool tp = true;
+    int tile = max_tile;
 
     void init_rank(int g, size_t stage) {
         Rank& r = a[g];
@@ -404,8 +405,10 @@ template<int R> class Group final : public Team {
     }
 
 public:
-    void init(const std::vector<Layer>& layers, size_t budget, std::array<size_t,4> dense) {
+    void init(const std::vector<Layer>& layers, size_t budget, std::array<size_t,4> dense,
+              int chunk, size_t primary_workspace) {
         Restore restore;
+        tile = std::clamp(chunk, window, max_tile);
         int devices;
         check(cudaGetDeviceCount(&devices), "EP devices");
         if (devices != R || restore.device != 0 || layers.empty())
@@ -453,7 +456,8 @@ public:
                 select(g);
                 size_t free, total;
                 check(cudaMemGetInfo(&free, &total), "EP budget");
-                const size_t reserve = size_t(g ? 1536 : 3584) << 20;
+                const size_t reserve = g ? (size_t(1024) << 20) :
+                    (size_t(3072) << 20) + primary_workspace;
                 if (free > dense[g] && free - dense[g] > reserve)
                     room[g] = free - dense[g] - reserve;
             }
@@ -502,7 +506,7 @@ public:
              int rows, void* stream) override {
         Restore restore;
         auto& b = blocks.at(block);
-        const int step = use_sm86(b.layer) ? tile : fallback_tile;
+        const int step = use_sm86(b.layer) ? tile : std::min(tile, fallback_tile);
         for (int off = 0; off < rows; off += step)
             run(b, std::min(step, rows-off), off, x + off*dim, ids + off*picks, weights + off*picks,
                 latent + off*dim, static_cast<cudaStream_t>(stream), rows > window);
@@ -555,15 +559,15 @@ public:
 }  // namespace
 
 std::unique_ptr<Team> Team::create(int ranks, const std::vector<Layer>& layers, size_t budget,
-                                   std::array<size_t,4> dense) {
+                                   std::array<size_t,4> dense, int chunk, size_t primary_workspace) {
     if (ranks == 2) {
         auto g = std::make_unique<Group<2>>();
-        g->init(layers, budget, dense);
+        g->init(layers, budget, dense, chunk, primary_workspace);
         return g;
     }
     if (ranks == 4) {
         auto g = std::make_unique<Group<4>>();
-        g->init(layers, budget, dense);
+        g->init(layers, budget, dense, chunk, primary_workspace);
         return g;
     }
     throw std::invalid_argument("STRATA_HY4_FLASH_EP must be 2 or 4");
