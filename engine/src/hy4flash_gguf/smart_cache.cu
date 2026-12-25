@@ -160,11 +160,11 @@ struct Engine {
         if (device<0) return;
         own::DeviceGuard guard(device);
         if (dma) { cudaStreamSynchronize(dma); cudaStreamDestroy(dma); }
-        for (auto event:ready) if (event) cudaEventDestroy(event);
-        for (auto event:sent) if (event) cudaEventDestroy(event);
         if (compute) { cudaStreamSynchronize(compute); cudaStreamDestroy(compute); }
         if (work) cudaFree(work);
         if (parts) cudaFree(parts);
+        for (auto event:ready) if (event) cudaEventDestroy(event);
+        for (auto event:sent) if (event) cudaEventDestroy(event);
         if (stage) cudaFreeHost(stage);
         if (owns_arena && arena) cudaFree(arena);
     }
@@ -192,18 +192,18 @@ void upload(Engine& engine, const Layer& layer, int id, int slot, bool initializ
 
 // Send contiguous runs of occupied slots. The map can contain holes and
 // the GPU may have a spare that the next graph replay will publish.
-void seed(Engine& engine, const Layer& layer, uint32_t patch=0) {
+void seed(Engine& engine, const Layer& layer, uint32_t patch=0, const bool* copied=nullptr) {
     const auto& slots=layer.policy.slots();
     if (!engine.packet_bytes) {
         for (int id=0;id<experts;++id)
-            if (slots[id]>=0) upload(engine,layer,id,slots[id],true);
+            if (slots[id]>=0 && (!copied || !copied[slots[id]])) upload(engine,layer,id,slots[id],true);
         if (patch) upload(engine,layer,patch&511,(patch>>19)&511,true);
         return;
     }
     std::array<int,experts> keys;
     keys.fill(-1);
     for (int id=0;id<experts;++id)
-        if (slots[id]>=0) keys[slots[id]]=id;
+        if (slots[id]>=0 && (!copied || !copied[slots[id]])) keys[slots[id]]=id;
     if (patch) keys[(patch>>19)&511]=patch&511;
     const auto& w=layer.host;
     const void* targets[]={layer.gpu.gate,layer.gpu.up,layer.gpu.down};
@@ -305,16 +305,21 @@ struct SmartExpertCache::Impl {
     uint64_t hinted_layers=0, hinted_moves=0;
     bool initialized=false;
     size_t capacity_bytes=0, prompt_bytes=0;
-    std::thread restore;
-    std::atomic<size_t> ready_bytes{0};
+    // Only the synchronized trunk changes the loan. Ordered GPU consumers
+    // see the newly committed prefix after the bank copy and DMA fence.
+    size_t ready_bytes=0;
+    bool from_banks=false;
+    int next_layer=0, copied_count=0;
+    std::array<bool,experts> copied{};
+    cudaEvent_t seeded=nullptr;
 
     Impl(CpuExperts& executor, const Config& config):cpu(executor),cfg(config) {}
     ~Impl() {
         stop.store(true);
-        if (restore.joinable()) restore.join();
         if (service.joinable()) service.join();
         primary.shutdown();
         peer.shutdown();
+        if (seeded) cudaEventDestroy(seeded);
         if (map) cudaFree(map);
         if (host) cudaFreeHost(host);
         if (!initialized) return;
@@ -332,12 +337,12 @@ struct SmartExpertCache::Impl {
                          (unsigned long long)hinted_layers,(unsigned long long)hinted_moves);
         std::fprintf(stderr,"HY4_FLASH_SMART_STATS layers=%llu picks=%llu hits=%llu pinned=%llu peer=%llu"
             " cpu_unique=%llu compute_ms=%.3f return_bytes=%llu scheduled=%llu committed=%llu evictions=%llu"
-            " dma_bytes=%llu seed_bytes=%llu\n",
+            " dma_bytes=%llu seed_bytes=%llu prompt_d2d_bytes=%llu\n",
             (unsigned long long)a.layers,(unsigned long long)a.picks,(unsigned long long)a.hits,
             (unsigned long long)a.pinned_hits,(unsigned long long)a.peer_hits,(unsigned long long)a.jobs,
             double(a.cpu_ns)*1e-6,(unsigned long long)a.return_bytes,(unsigned long long)a.moves,
             (unsigned long long)a.committed,(unsigned long long)a.evictions,(unsigned long long)a.dma_bytes,
-            (unsigned long long)a.seed_bytes);
+            (unsigned long long)a.seed_bytes,(unsigned long long)a.prompt_d2d_bytes);
     }
     void fail(const char* why) {
         std::lock_guard<std::mutex> guard(mutex);
@@ -369,21 +374,22 @@ struct SmartExpertCache::Impl {
             e.stage_stride=max_size;
         } else cuda_ok(cudaStreamCreateWithFlags(&e.dma,cudaStreamNonBlocking));
         cuda_ok(cudaHostGetDevicePointer(reinterpret_cast<void**>(&e.mail),host,0));
-        cuda_ok(cudaMalloc(&e.work,workspace_bytes()));
-        if (!cfg.pinned_source || cfg.locked_ram) {
-            if (cfg.prompt_bytes) {
-                e.packet_bytes=max_size*Engine::packet;
-                for (auto& event:e.sent) cuda_ok(cudaEventCreateWithFlags(&event,cudaEventDisableTiming));
-            }
-            cuda_ok(cudaHostAlloc(&e.stage,e.packet_bytes ? 2*e.packet_bytes : max_size+e.stage_stride,cudaHostAllocPortable));
+        if ((cfg.prompt_bytes || cfg.seed_from_prompt) && (!cfg.pinned_source || cfg.locked_ram)) {
+            e.packet_bytes=max_size*Engine::packet;
+            max_size=2*e.packet_bytes;
+            for (auto& event:e.sent) cuda_ok(cudaEventCreateWithFlags(&event,cudaEventDisableTiming));
         }
+        cuda_ok(cudaMalloc(&e.work,workspace_bytes()));
+        if (!cfg.pinned_source || cfg.locked_ram)
+            cuda_ok(cudaHostAlloc(&e.stage,e.packet_bytes ? max_size : max_size+e.stage_stride,cudaHostAllocPortable));
     }
     void init(std::vector<Weights> src, void* arena, size_t bytes) {
-        if (cfg.prompt_bytes>bytes || (cfg.prompt_bytes && cfg.peer>=0))
+        if (cfg.prompt_bytes>bytes || ((cfg.prompt_bytes || cfg.seed_from_prompt) && cfg.peer>=0))
             throw std::invalid_argument("invalid primary smart cache loan");
         capacity_bytes=bytes;
         prompt_bytes=cfg.prompt_bytes;
-        ready_bytes=bytes-prompt_bytes;
+        from_banks=cfg.seed_from_prompt;
+        ready_bytes=from_banks ? 0 : bytes-prompt_bytes;
         if (src.empty() || !arena || !bytes || cfg.moves<0 || cfg.moves>max_blocks ||
             cfg.min_picks<1 || cfg.min_picks>65535 || (cfg.peer>=0)!=(cfg.peer_bytes!=0) ||
             (cfg.peer>=0 && src.size()<2)) throw std::invalid_argument("invalid smart cache configuration");
@@ -432,6 +438,7 @@ struct SmartExpertCache::Impl {
         std::memset(host,0,sizeof(Mail));
         cuda_ok(cudaMalloc(&map,max_blocks*experts*sizeof(Slot)));
         init_engine(primary,dev,arena,bytes,max_size);
+        cuda_ok(cudaEventCreateWithFlags(&seeded,cudaEventDisableTiming));
         stats.peer_bytes=remote_slots*(total-a);
         if (cfg.peer>=0) init_engine(peer,cfg.peer,nullptr,stats.peer_bytes,max_size);
         if (cfg.locked_ram && !std::all_of(src.begin(),src.end(),[](const Weights& w){return bool(w.locked);}))
@@ -455,7 +462,7 @@ struct SmartExpertCache::Impl {
             resident+=policy.size();
             capacity+=policy.capacity();
             cuda_ok(cudaMemcpy(map+w.block*experts,policy.slots().data(),sizeof(Slots),cudaMemcpyHostToDevice));
-            if (l->arena_end>bytes-prompt_bytes) continue;
+            if (l->arena_end>ready_bytes) continue;
             stats.seed_bytes+=policy.size()*w.fmt.bytes;
             own::DeviceGuard selected(engine.device);
             seed(engine,*l);
@@ -645,14 +652,14 @@ SmartExpertCache::SmartExpertCache(const std::vector<Weights>& w, void* arena, s
 }
 SmartExpertCache::~SmartExpertCache()=default;
 
-void SmartExpertCache::lend_prompt(size_t bytes, bool overlap) {
+void SmartExpertCache::lend_prompt(size_t bytes, bool from_banks) {
     auto& a=*impl_;
-    if (a.restore.joinable()) a.restore.join();
     std::string why;
     if (!check(why)) throw std::runtime_error(why);
     if (bytes>a.capacity_bytes || a.peer.device>=0)
         throw std::invalid_argument("invalid smart prompt arena size or peer configuration");
-    if (bytes==a.prompt_bytes) return;
+    if (bytes==a.prompt_bytes && !a.from_banks) return;
+    if (a.from_banks) cuda_ok(cudaStreamSynchronize(a.primary.dma));
     // The caller has synchronized the trunk. Acquire the CPU mirror before
     // reading slots, then drain even the spare that is still unpublished.
     if (own::load_acquire(&a.host->cpu_done)!=own::load_acquire(&a.host->request))
@@ -665,33 +672,88 @@ void SmartExpertCache::lend_prompt(size_t bytes, bool overlap) {
             std::this_thread::yield();
         }
     }
-    const size_t from=a.capacity_bytes-a.prompt_bytes, to=a.capacity_bytes-bytes;
+    const size_t to=a.capacity_bytes-bytes;
     a.prompt_bytes=bytes;
-    if (from>=to) { a.ready_bytes=to; return; }
-    // Restore only the layers intersecting the returned range. A smaller
-    // final prompt block can consume the intact prefix in parallel.
-    auto fill=[&a,from,to] {
-        try {
-            own::DeviceGuard guard(a.primary.device);
-            for (const auto& p:a.layers) {
-                if (!p || p->arena_end<=from || p->arena_end>to) continue;
-                const auto& l=*p;
-                const auto patch=own::load_acquire(&a.host->patch[l.host.block]);
-                seed(a.primary,l,patch);
-                cuda_ok(cudaStreamSynchronize(a.primary.dma));
-                {
-                    std::lock_guard<std::mutex> guard(a.mutex);
-                    a.stats.seed_bytes+=(l.policy.size()+int(bool(patch)))*l.host.fmt.bytes;
-                }
-                a.ready_bytes=l.arena_end;
-            }
-            a.ready_bytes=to;
-        } catch (const std::exception& e) { a.fail(e.what()); }
-    };
-    if (bytes || overlap) a.restore=std::thread(fill);
-    else {
-        fill();
-        if (!check(why)) throw std::runtime_error(why);
+    a.from_banks=false;
+    a.copied_count=0;
+    a.copied.fill(false);
+    if (a.ready_bytes>=to) { a.ready_bytes=to; return; }
+    if (from_banks) {
+        a.next_layer=0;
+        a.from_banks=true;
+        return;
+    }
+    // A cancelled prompt, a final residual loan or a direct return to
+    // decode has no more banks. Complete any uncovered layers from RAM.
+    uint64_t sent=0;
+    for (const auto& p:a.layers) {
+        if (!p || p->arena_end<=a.ready_bytes || p->arena_end>to) continue;
+        const auto patch=own::load_acquire(&a.host->patch[p->host.block]);
+        seed(a.primary,*p,patch);
+        sent+=(p->policy.size()+int(bool(patch)))*p->host.fmt.bytes;
+    }
+    cuda_ok(cudaStreamSynchronize(a.primary.dma));
+    std::lock_guard<std::mutex> guard(a.mutex);
+    a.stats.seed_bytes+=sent;
+    a.ready_bytes=to;
+}
+
+void SmartExpertCache::restore_bank(int b,const ExpertGroup& bank,const int32_t* ids,int n,void* stream) {
+    auto& a=*impl_;
+    if (!a.from_banks) return;
+    if (b<0 || b>=max_blocks || !a.layers[b] || !stream || !ids || n<1 || n>experts)
+        throw std::invalid_argument("invalid smart prompt bank");
+    const auto& l=*a.layers[b];
+    if (l.arena_end<=a.ready_bytes || l.arena_end>a.capacity_bytes-a.prompt_bytes) return;
+    if (l.ordinal!=a.next_layer) throw std::runtime_error("unordered smart prompt bank");
+    const auto& slots=l.policy.slots();
+    const void* src[]={bank.gate,bank.up,bank.down};
+    const size_t stride[]={bank.gate_stride,bank.up_stride,bank.down_stride};
+    const void* dst[]={l.gpu.gate,l.gpu.up,l.gpu.down};
+    for (int i=0;i<n;++i) {
+        if (ids[i]<0 || ids[i]>=experts) throw std::invalid_argument("invalid smart bank key");
+        const int slot=slots[ids[i]];
+        if (slot<0 || a.copied[slot]) continue;
+        for (int r=0;r<3;++r) {
+            const size_t bytes=plane_size(l.host.fmt,r);
+            if (!src[r] || stride[r]<bytes) throw std::invalid_argument("short smart bank plane");
+            auto* out=static_cast<uint8_t*>(const_cast<void*>(dst[r]))+slot*bytes;
+            auto* in=static_cast<const uint8_t*>(src[r])+i*stride[r];
+            cuda_ok(cudaMemcpyAsync(out,in,bytes,cudaMemcpyDeviceToDevice,static_cast<cudaStream_t>(stream)));
+        }
+        a.copied[slot]=true;
+        ++a.copied_count;
+    }
+}
+
+void SmartExpertCache::finish_prompt_layer(int b,void* stream) {
+    auto& a=*impl_;
+    if (!a.from_banks) return;
+    if (b<0 || b>=max_blocks || !a.layers[b] || !stream)
+        throw std::invalid_argument("invalid smart prompt completion");
+    const auto& l=*a.layers[b];
+    if (l.ordinal!=a.next_layer) throw std::runtime_error("unordered smart prompt layer");
+    const size_t limit=a.capacity_bytes-a.prompt_bytes;
+    if (l.arena_end>a.ready_bytes && l.arena_end<=limit) {
+        const auto patch=own::load_acquire(&a.host->patch[b]);
+        const int missing=l.policy.size()-a.copied_count+int(bool(patch));
+        if (missing) {
+            // D2D on the trunk and H2D on the copy stream write disjoint
+            // slots. The bank cannot be overwritten before its used event.
+            seed(a.primary,l,patch,a.copied.data());
+            cuda_ok(cudaEventRecord(a.seeded,a.primary.dma));
+            cuda_ok(cudaStreamWaitEvent(static_cast<cudaStream_t>(stream),a.seeded,0));
+        }
+        std::lock_guard<std::mutex> guard(a.mutex);
+        a.stats.prompt_d2d_bytes+=a.copied_count*l.host.fmt.bytes;
+        a.stats.seed_bytes+=missing*l.host.fmt.bytes;
+        a.ready_bytes=l.arena_end;
+        a.copied.fill(false);
+        a.copied_count=0;
+    }
+    if (++a.next_layer==a.count) {
+        a.from_banks=false;
+        a.ready_bytes=limit;
     }
 }
 
@@ -700,7 +762,7 @@ int SmartExpertCache::prompt_slots(int b,ExpertGroup& group,int32_t* slots) cons
     if (b<0 || b>=max_blocks || !a.layers[b] || !slots || a.peer.device>=0)
         throw std::invalid_argument("invalid smart prompt block");
     const auto& l=*a.layers[b];
-    if (l.arena_end>a.ready_bytes.load()) {
+    if (l.arena_end>a.ready_bytes) {
         // No published mapping for this layer during the loan. All active
         // experts will use the two streaming banks instead.
         std::fill_n(slots,experts,-1);
@@ -714,7 +776,7 @@ int SmartExpertCache::prompt_slots(int b,ExpertGroup& group,int32_t* slots) cons
 void SmartExpertCache::run(int b, const float* x, const int32_t* ids, const float* weights,
                            float* parts, float* latent, int nt, void* stream) const {
     auto& a=*impl_;
-    if (a.prompt_bytes || a.restore.joinable() || b<0 || b>=max_blocks || !a.layers[b] || nt<1 || nt>kWindowTokens || !stream || !x ||
+    if (a.prompt_bytes || a.from_banks || b<0 || b>=max_blocks || !a.layers[b] || nt<1 || nt>kWindowTokens || !stream || !x ||
         !ids || !weights || !parts || !latent) throw std::invalid_argument("bad smart dispatch");
     auto& l=*a.layers[b];
     const auto& fmt=l.host.fmt;
@@ -741,7 +803,7 @@ const int32_t* SmartExpertCache::prefill_view(int b, ExpertGroup& group, int& sl
     if (b<0 || b>=max_blocks || !a.layers[b] || !stream)
         throw std::invalid_argument("bad smart prefill block");
     const auto& l=*a.layers[b];
-    if (l.peer) return nullptr; // a peer pointer is not a primary staging slot
+    if (l.peer || l.arena_end>a.ready_bytes) return nullptr;
     auto* out=a.primary.work->prefill;
     expand_slots<<<1,experts,0,static_cast<cudaStream_t>(stream)>>>(a.map+b*experts,out);
     cuda_ok(cudaPeekAtLastError());

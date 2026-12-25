@@ -25,7 +25,7 @@ def check(stdout, stderr, prompt, suffix, new, ep=False):
     for line in stdout.splitlines():
         if line.startswith("ERR "):
             raise ValueError(line)
-        if line.startswith("READY "):
+        if line == "READY" or line.startswith("READY "):
             ready += 1
         elif line.startswith("T "):
             require(ready == 1 and 0 <= int(line.split()[1]) < 120832, "invalid token")
@@ -48,6 +48,7 @@ def check(stdout, stderr, prompt, suffix, new, ep=False):
     returns = []
     spec = []
     cache = []
+    restored = {}
     opened = False
     for line in stderr.splitlines():
         if not line.startswith("HY4_FLASH_"):
@@ -56,6 +57,7 @@ def check(stdout, stderr, prompt, suffix, new, ep=False):
         values = dict(x.split("=", 1) for x in items if "=" in x)
         if tag == "HY4_FLASH_" + mode + "_LOAN":
             if values["phase"] == "prefill":
+                require(len(returns) == len(spec), "prefill reopened before decode")
                 opened = True
             else:
                 require(opened and values["phase"] == "decode", "unpaired loan return")
@@ -68,8 +70,11 @@ def check(stdout, stderr, prompt, suffix, new, ep=False):
                 require(0 <= int(values["cold"]) <= int(values["active"]), "invalid routed counts")
             grouped.append((int(values["tokens"]), int(values["weight_h2d"])))
         elif tag == "HY4_FLASH_DFLY_STATS":
+            require(not opened and len(returns) == len(spec) + 1, "missing return before decode")
             require(int(values["fallbacks"]) == 0 and int(values["rounds"]) > 0, "DFly bypass or fallback")
             spec.append(int(values["accepted"]))
+        elif tag == "HY4_FLASH_SMART_STATS" and "prompt_d2d_bytes" in values:
+            restored = dict(prompt_d2d_bytes=int(values["prompt_d2d_bytes"]), seed_bytes=int(values["seed_bytes"]))
         elif tag == "HY4_FLASH_SMART_INIT":
             cache.append(int(values["resident"]))
         elif tag == "HY4_FLASH_SMART_ERROR":
@@ -92,7 +97,7 @@ def check(stdout, stderr, prompt, suffix, new, ep=False):
                             grouped_weight_bytes=traffic, prefill_tok_s=1000 * fresh / prefill_ms,
                             decode_tok_s=1000 * new / decode_ms))
     require(not grouped, "extra grouped prompt")
-    return dict(mode=mode, resident=cache[0] if cache else None, turns=results)
+    return dict(mode=mode, resident=cache[0] if cache else None, turns=results, **restored)
 
 
 def main():

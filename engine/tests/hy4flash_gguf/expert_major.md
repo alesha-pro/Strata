@@ -16,6 +16,10 @@ selects grouped direct prompts from 256 fresh tokens. This includes the
 DFly prompt and the new suffix on a later turn. Set `PREFILL_EXPERT_MAJOR=0`
 to retain ordinary staging. Both planners honor the fixed tile and
 superblock limits. They leave decode and speculative verification alone.
+For last-row SmartCache prompts of at least 16384 rows, the final 256
+rows run as a separate group to recover cache slots before generation.
+Its two banks each hold 16 experts. An all-row logits request retains
+the original tile boundaries for parity checks.
 
 The two-rank path defers the routed FFN until all tiles have supplied
 their FP32 inputs, IDs and weights. Each rank stages its cold planes once

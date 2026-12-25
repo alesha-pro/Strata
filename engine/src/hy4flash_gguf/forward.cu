@@ -2025,7 +2025,7 @@ struct ExpertSlices {
     bool prepare_smart(Gguf& file,const Geometry& g,std::string& err,
                        size_t prompt_bytes=0,size_t reserve=size_t(512)<<20) try {
         if (smart_cache) {
-            if (prompt_bytes) smart_cache->lend_prompt(prompt_bytes);
+            if (prompt_bytes) smart_cache->lend_prompt(prompt_bytes,true);
             return smart_cache->check(err);
         }
         if (exclusive || !tier.p || smart_budget<=tier_capacity ||
@@ -2048,6 +2048,7 @@ struct ExpertSlices {
         const auto space=own::device_budget(own::engine_device(),reserve);
         smart_capacity=std::min(smart_budget-tier_capacity,space.usable()) & ~size_t(255);
         cfg.prompt_bytes=prompt_bytes;
+        cfg.seed_from_prompt=prompt_bytes!=0;
         if (!smart_capacity || prompt_bytes>smart_capacity || cudaMalloc(&smart_tier.p,smart_capacity)!=cudaSuccess) {
             smart_capacity=0;
             err="smart cache: insufficient VRAM after prompt, KV and graph headroom"; return false;
@@ -3394,6 +3395,8 @@ bool stage_experts_cb(int block_id, const int32_t* ids, int n, ExpertGroup* out,
         throw std::runtime_error("prefill supply: " + err);
     }
     s->prefill_ring_group(*bank, out);
+    if (s->smart_cache && collecting_experts())
+        s->smart_cache->restore_bank(block_id,*out,ids,n,stream);
     // Fill free tier slots from what we just staged, so the next chunk and the first decode steps find
     // these experts resident. Opt-out with STRATA_HY4_FLASH_PREFILL_ADMIT=0 to measure what it is worth.
     static const bool admit = [] {
@@ -3741,7 +3744,7 @@ int prefill_prompt_chunk(const Geometry& g, ForwardOptions& opt, std::size_t tok
         const auto bytes=opt.dense->work->slices.smart_capacity;
         const auto gib=(bytes ? bytes : opt.expert_vram_bytes)>>30;
         const int max_block=gib>=14 ? 65536 : gib>=8 ? 32768 : gib>=6 ? 16384 : 4096;
-        opt.prompt_bank_width=expert_major_width();
+        opt.prompt_bank_width=tokens<=512 ? std::min(16,expert_major_width()) : expert_major_width();
         opt.prompt_loan=true;
         return cap ? std::clamp(std::atoi(cap),tile,max_block) : std::min(max_block,32768);
     }
@@ -3883,8 +3886,11 @@ static bool grouped_phase_transition(DenseResidency& res,const Geometry& g,const
         // tile, let the cache refill while the trunk is still computing.
         // Both DMA banks move with the workspace or stay in the loan.
         const auto span=work+2*bank;
+        if (lm.super.profile)
+            std::fprintf(stderr,"HY4_FLASH_PROMPT_WORK rows=%d span=%zu scratch=%zu banks=%zu attn=%zu index=%zu ffn=%zu\n",
+                         lm.super.tokens,span,scratch,2*bank,plan[Scratch::kAttnSc],plan[Scratch::kIndexerSc],plan[Scratch::kFfnSc]);
         if (es.smart_cache && lm.super.tokens<=2048 &&
-            own::device_budget(own::engine_device(),size_t(384)<<20).usable()>=span) {
+            own::device_budget(own::engine_device(),size_t(256)<<20).usable()>=span) {
             if (cudaMalloc(&wk.prompt_workspace.p,span)!=cudaSuccess) cudaGetLastError();
         }
         auto* base=static_cast<char*>(wk.prompt_workspace.p);
@@ -4600,7 +4606,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // Return most of the workspace while there is still a full pass
         // through the trunk to hide its refill. Only the tail owns DFly's
         // selection capture, sampling and logits.
-        constexpr int tail=512;
+        constexpr int tail=256;
         const int original=opt.cache->len;
         auto prefix=opt;
         prefix.want_logits=false;
@@ -4614,6 +4620,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if (original) history.assign(opt.history->begin(),opt.history->begin()+original);
         history.insert(history.end(),tokens.begin(),tokens.end());
         auto last=opt;
+        last.prompt_bank_width=std::min(16,opt.prompt_bank_width);
         last.history=&history;
         if (forward_prefill(gguf_path,g,pack_dir,{tokens.end()-tail,tokens.end()},logits_out,err,last))
             return true;
@@ -7693,6 +7700,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                         const auto hist = block.run(mw, slots, g.swiglu_clamp,
                                                     slices.complete, stream);
                         slices.prefill_issue_wait();
+                        if (slices.smart_cache) slices.smart_cache->finish_prompt_layer(il,stream);
                         lm.cold=slices.prefill_weight_transfers.load()-lm.first_transfer;
                         lm.h2d=slices.prefill_weight_bytes.load()-lm.first_bytes;
                         for (int count : hist) lm.active += count != 0;

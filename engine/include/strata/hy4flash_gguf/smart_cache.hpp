@@ -34,12 +34,14 @@ struct Config {
     bool freeze=false, locked_ram=false, pinned_source=false;
     // Optional high end of the primary arena reserved for a cold prompt.
     size_t prompt_bytes=0;
+    bool seed_from_prompt=false;
     std::string profile, save_profile;
 };
 struct Stats {
     uint64_t layers=0, picks=0, hits=0, pinned_hits=0, peer_hits=0;
     uint64_t jobs=0, cpu_ns=0, return_bytes=0, moves=0, evictions=0, dma_bytes=0;
     uint64_t unique=0, committed=0, seed_bytes=0, peer_bytes=0;
+    uint64_t prompt_d2d_bytes=0;
     int capacity=0, resident=0;
 };
 
@@ -59,9 +61,13 @@ public:
     const int32_t* prefill_view(int block, ExpertGroup& group, int& slots, void* stream) const;
     // Change the loan only between synchronized forward passes. Returning
     // space preserves both the committed map and any unpublished spare.
-    // With overlap, prompt_slots publishes only completed layers. Always
-    // join via lend_prompt(0) before resuming decode, even for a zero loan.
-    void lend_prompt(size_t bytes, bool overlap = false);
+    // During a grouped pass, refill the returned space from its cold banks.
+    // Always call lend_prompt(0) after draining the trunk before decode.
+    void lend_prompt(size_t bytes, bool from_banks = false);
+    // Supply every bank in order on the consumer stream before releasing it.
+    // Finish each layer even if it had no cold routes.
+    void restore_bank(int block, const ExpertGroup& bank, const int32_t* ids, int n, void* stream);
+    void finish_prompt_layer(int block, void* stream);
     int prompt_slots(int block, ExpertGroup& group, int32_t* slots) const;
     // After synchronization of the caller's inference stream.
     bool check(std::string& error) const;

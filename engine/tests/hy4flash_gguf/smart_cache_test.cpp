@@ -80,6 +80,18 @@ int main(int argc, char** argv) try {
     if (!peer) cfg.prompt_bytes=bytes/2;
     void* arena=nullptr;
     Device* device=nullptr;
+    uint8_t* bank=nullptr;
+    ExpertGroup batch;
+    if (!peer) {
+        check(cudaMalloc(&bank,2*f.bytes));
+        for (int r=0;r<3;++r)
+            check(cudaMemcpy(bank+2*offset[r],l.plane[r],2*(offset[r+1]-offset[r]),cudaMemcpyHostToDevice));
+        batch.gate=bank;
+        batch.up=bank+2*f.up_off;
+        batch.down=bank+2*f.down_off;
+        batch.gate_stride=batch.up_stride=f.up_off;
+        batch.down_stride=f.bytes-f.down_off;
+    }
     cudaStream_t s=nullptr;
     check(cudaStreamCreateWithFlags(&s,cudaStreamNonBlocking));
     check(cudaMalloc(&arena,bytes));
@@ -126,7 +138,14 @@ int main(int argc, char** argv) try {
                         cache.lend_prompt(bytes);
                         check(cudaMemsetAsync(arena,0xa5,bytes,s));
                         check(cudaStreamSynchronize(s));
-                        cache.lend_prompt(bytes/2);
+                        cache.lend_prompt(bytes/2,true);
+                        const int32_t keys[]={0,1};
+                        cache.restore_bank(1,batch,keys,2,s);
+                        cache.finish_prompt_layer(1,s);
+                        cache.finish_prompt_layer(2,s);
+                        check(cudaStreamSynchronize(s));
+                        require(cache.stats().prompt_d2d_bytes==st.prompt_d2d_bytes+2*f.bytes,
+                                "bank did not restore both pinned slots");
                         ExpertGroup group;
                         int32_t map[512];
                         require(!cache.prompt_slots(2,group,map),"exposed a borrowed layer");
@@ -191,6 +210,7 @@ int main(int argc, char** argv) try {
                     (unsigned long long)st.picks,(unsigned long long)st.peer_hits,(unsigned long long)st.moves,
                     (unsigned long long)st.evictions,(unsigned long long)st.jobs,(unsigned long long)st.return_bytes,worst);
     }
+    if (bank) check(cudaFree(bank));
     check(cudaStreamDestroy(s)); check(cudaFree(device)); check(cudaFree(arena));
     return 0;
 } catch (const std::exception& e) { std::fprintf(stderr,"%s\n",e.what()); return 1; }

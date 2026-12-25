@@ -128,10 +128,16 @@ thread. Registered GGUF pages can be read directly by the copy engine.
 The local sm86 direct path can lend the high end of the cache to a
 [grouped prompt](expert_major.md). The prefix stays in its original
 slots. A partially covered layer is treated as entirely cold. The
-host policy and pending replacement survive the loan. When the loan
-shrinks, the restore worker publishes each recovered layer after its DMA
-finishes. Decode joins the worker and rebuilds graphs before reusing
-the slot addresses. The `HY4_FLASH_SMART_LOAN` lines report transition
+host policy and pending replacement survive the loan. On a grouped cold
+start or when the loan shrinks, the trunk copies each staged hot expert
+into its assigned slot before releasing the bank. The copy stream fills
+unrouted hot slots and any unpublished spare. A stream event orders those
+writes before the next consumer. Returning directly to decode fills any
+remaining displaced layers from the host after the prompt stream drains.
+
+`HY4_FLASH_SMART_STATS` separates prompt device copies (`prompt_d2d_bytes`)
+from initial and recovery uploads (`seed_bytes`). Check both counters in
+addition to cold-bank traffic. `HY4_FLASH_SMART_LOAN` reports transition
 time, scratch and free bytes. `HY4_FLASH_SMART_BUDGET` reports the actual
 arena size. A requested budget is an upper bound.
 
