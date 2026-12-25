@@ -301,16 +301,33 @@ __global__ __launch_bounds__(1024) void window_hit(ExpertGroup w, const int* ids
 
 // Each warp owns four rows of one pick. Skip the inactive warps and
 // consume all sixteen partials in the same order as moe_combine_multi.
-template<int T>
+template<int T, int Warps = K>
 __global__ void window_fold(ExpertGroup w, const int* ids, const int* map,
                             const Q8* hidden, const float* weights, float* y) {
     __shared__ float partial[K][4];
-    const int t = threadIdx.x, j = t/32, l = t%8;
-    const int token = blockIdx.y, p = token*K+j;
-    const int e = slot(w, ids, map, p);
+    const int t = threadIdx.x, lane = t%32, l = t%8;
+    const int token = blockIdx.y;
     const int i = t/8%4, row = 4*blockIdx.x+i;
-    float g = 0;
-    if (e >= 0) {
+    int local = -1, count = K;
+    unsigned active = (1u << K) - 1;
+    if constexpr (Warps < K) {
+        // Peer owners see only part of the top-16. Each warp ballots
+        // the same map. Overflow picks reuse a warp and retain their
+        // original position for the final FP32 accumulation.
+        if (lane < K) local = slot(w,ids,map,token*K+lane);
+        active = __ballot_sync(~0u,local >= 0);
+        count = __popc(active);
+    }
+    for (int at = t/32; at < count; at += Warps) {
+        const int j = Warps == K ? at : int(__fns(active,0,at+1));
+        const int p = token*K+j;
+        const int e = Warps == K ? slot(w,ids,map,p) : __shfl_sync(~0u,local,j);
+        if (e < 0) {
+            if (!l) partial[j][i] = 0;
+            if constexpr (Warps == K) break;
+            continue;
+        }
+        float g = 0;
         const Ptr a = Ptr(w.down)+w.down_stride*e+row*(6*block_bytes(T));
         #pragma unroll 1
         for (int k = l; k < B; k += 8) {
@@ -321,14 +338,16 @@ __global__ void window_fold(ExpertGroup w, const int* ids, const int* map,
         }
         #pragma unroll
         for (int d = 4; d; d /= 2) g += __shfl_xor_sync(~0u,g,d);
+        if (!l) partial[j][i] = g;
+        if constexpr (Warps == K) break;
     }
-    if (!l) partial[j][i] = g;
     __syncthreads();
     if (t < 4) {
         const float* a = weights+token*K;
-        float sum = __fmul_rn(partial[0][t],a[0]);
+        float sum = __fmul_rn((active & 1u) ? partial[0][t] : 0.f,a[0]);
         #pragma unroll
-        for (int k = 1; k < K; ++k) sum = __fmaf_rn(partial[k][t],a[k],sum);
+        for (int k = 1; k < K; ++k)
+            sum = __fmaf_rn((active & (1u << k)) ? partial[k][t] : 0.f,a[k],sum);
         y[token*D+4*blockIdx.x+t] = sum;
     }
 }
@@ -346,14 +365,18 @@ void format(int type, F launch) {
 
 void window(ExpertGroup planes, int gu, int dn, const float* x, const int* ids,
             const int* map, float* parts, const float* weights, float* y, int m,
-            float clamp, Q8* hidden, cudaStream_t st) {
+            float clamp, Q8* hidden, cudaStream_t st, int ep_ranks = 1) {
     const dim3 grid(D/32, m*K);
     format(gu, [&](auto type) {
         window_gate<decltype(type)::value><<<grid,256,0,st>>>(planes,ids,map,x,hidden,clamp);
     });
     format(dn, [&](auto type) {
         constexpr int T = decltype(type)::value;
-        if (weights)
+        if (weights && ep_ranks == 4)
+            window_fold<T,4><<<dim3(D/4,m),128,0,st>>>(planes,ids,map,hidden,weights,y);
+        else if (weights && ep_ranks == 2)
+            window_fold<T,8><<<dim3(D/4,m),256,0,st>>>(planes,ids,map,hidden,weights,y);
+        else if (weights)
             window_fold<T><<<dim3(D/4,m),K*32,0,st>>>(planes,ids,map,hidden,weights,y);
         else
             small<T,false><<<grid,256,0,st>>>(planes,ids,map,nullptr,nullptr,nullptr,
@@ -570,7 +593,7 @@ bool fused_window() { return window_mode() != 0; }
 
 void weighted(ExpertGroup planes, int gu, int dn, const float* x, const int* ids,
               const int* map, const float* weights, float* y, int m,
-              float clamp, void* workspace, void* stream) {
+              float clamp, void* workspace, void* stream, int ep_ranks) {
     if (m < 1 || m > 8 || !x || !ids || !weights || !y || !workspace ||
         !planes.gate || !planes.up || !planes.down || !bytes(gu) || !bytes(dn) ||
         planes.gate_stride < bytes(gu) || planes.up_stride < bytes(gu) || planes.down_stride < bytes(dn))
@@ -580,7 +603,7 @@ void weighted(ExpertGroup planes, int gu, int dn, const float* x, const int* ids
         return;
     }
     window(planes,gu,dn,x,ids,map,nullptr,weights,y,m,clamp,
-           static_cast<Q8*>(workspace),static_cast<cudaStream_t>(stream));
+           static_cast<Q8*>(workspace),static_cast<cudaStream_t>(stream),ep_ranks);
 }
 
 size_t scratch(int m,bool fp32) {

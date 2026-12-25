@@ -90,6 +90,42 @@ int main(int argc, char** argv) try {
     auto* dy = allocate<float>(x.size());
     auto* parts = allocate<float>(x.size()*K);
     auto* ws = allocate<uint8_t>(scratch(max_m));
+    // Compare per-rank weighted windows including empty rows, holes and
+    // overflows. The compact CTA must preserve all sixteen FP32 positions.
+    for (int owners : {2,4}) {
+        constexpr int m = 8;
+        int map[E];
+        for (int e = 0; e < E; ++e) map[e] = (e%owners == 0) ? e : -1;
+        for (int k = 0; k < K; ++k) map[ids[K+k]] = ids[K+k];
+        for (int k = 0; k < K; ++k) map[ids[k]] = -1;
+        auto* dm = allocate(E,map);
+        auto measure = [&](int ranks_for_fold, std::vector<float>& y) {
+            auto one = [&] {
+                sm86::weighted(group,gu,dn,dx,di,dm,dw,dy,m,7.f,ws,stream,ranks_for_fold);
+            };
+            cudaEvent_t start, end;
+            check(cudaEventCreate(&start), "fold start");
+            check(cudaEventCreate(&end), "fold end");
+            one();
+            check(cudaEventRecord(start,stream), "fold start timing");
+            for (int r = 0; r < 32; ++r) one();
+            check(cudaEventRecord(end,stream), "fold end timing");
+            check(cudaEventSynchronize(end), "fold join");
+            float ms;
+            check(cudaEventElapsedTime(&ms,start,end), "fold time");
+            check(cudaEventDestroy(start), "fold start release");
+            check(cudaEventDestroy(end), "fold end release");
+            check(cudaMemcpy(y.data(),dy,m*D*4,cudaMemcpyDeviceToHost), "fold output");
+            return ms*1000/32;
+        };
+        const auto normal_us = measure(1,ref);
+        const auto compact_us = measure(owners,out);
+        if (std::memcmp(out.data(),ref.data(),m*D*4))
+            throw std::runtime_error("compact window changed rank output");
+        std::printf("peer fold owners=%d normal_us=%.3f compact_us=%.3f exact=%d\n",
+                    owners,normal_us,compact_us,m*D);
+        check(cudaFree(dm), "fold map release");
+    }
     profile::Session measurements(argc == 5 ? argv[4] : nullptr);
     for (int m : {1,8,max_m}) {
         profile::Pass pass(m);

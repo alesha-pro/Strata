@@ -277,6 +277,7 @@ template<int R> class Group final : public Team {
     bool direct_tp = false;
     bool packed_dma = false;
     bool graph_return = false;
+    bool compact_fold = false;
     bool prefetch = false;
     int tile = max_tile;
 
@@ -909,7 +910,7 @@ template<int R> class Group final : public Team {
                 if (!prompt && m <= 8 && use_sm86(b.layer) && sm86::fused_window()) {
                     sm86::weighted(v.hot, b.layer.type[0], b.layer.type[2], r.input, r.ids,
                                    v.live ? v.live : v.slots, r.weights, sum, m,
-                                   b.layer.clamp, r.sm_scratch, s);
+                                   b.layer.clamp, r.sm_scratch, s, compact_fold ? R : 1);
                     reduce();
                     return;
                 }
@@ -1069,7 +1070,9 @@ public:
         mapped_checks = order && std::atoi(order) == 2;
         const auto* gather = std::getenv("STRATA_HY4_FLASH_EP_ROOT");
         root = !ordered && gather && std::atoi(gather);
-        graph_return = root && std::atoi(gather) == 2;
+        compact_fold = root && std::atoi(gather) == 3;
+        graph_return = compact_fold || (root && std::atoi(gather) == 2);
+        if (compact_fold) std::fprintf(stderr, "HY4_FLASH_EP_ROOT fold_warps=%d\n", picks/R);
         if (graph_return) std::fprintf(stderr, "HY4_FLASH_EP_ROOT graph_direct=1\n");
         const auto* transport = std::getenv("STRATA_HY4_FLASH_EP_DMA");
         packed_dma = root && transport && std::atoi(transport) == 2;

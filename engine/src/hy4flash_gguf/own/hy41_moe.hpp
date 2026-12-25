@@ -31,7 +31,7 @@ bool fused_window();
 int mma_min_tokens();
 void weighted(ExpertGroup planes, int gu, int dn, const float* x, const int* ids,
               const int* slot_of, const float* weights, float* y, int m,
-              float clamp, void* workspace, void* stream);
+              float clamp, void* workspace, void* stream, int ep_ranks = 1);
 size_t scratch(int m, bool fp32 = false);
 
 // Planes must be at least two-byte aligned. ids[m,16] are router expert ids,
