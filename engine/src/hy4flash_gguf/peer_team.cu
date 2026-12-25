@@ -1380,7 +1380,7 @@ public:
         const bool stage_keys = (attention_mode() & 8) && m <= window && !x.ring && !x.slots &&
             !x.window && x.kv_pos && (!x.sel || (x.n_sel > 0 && x.max_sel >= x.n_sel));
         const size_t scratch = std::max(mla_absorb_scratch_bytes(192,m,h),
-            mla_attention_scratch_bytes(512,256,h,m,x.stride,x.max_sel,x.pq != nullptr,x.window));
+            mla_attention_scratch_bytes(512,256,h,m,x.stride,x.max_sel,x.pq != nullptr,x.window,x.heads));
         HeadPackets<R> packets{};
         ProjectionInputs<R> residuals{};
         char* work[R]{};
@@ -1510,7 +1510,7 @@ public:
             mla_attention(qa, packets.rope[g], lat, pe, kKvQ8, x.sinks ? x.sinks+g*h : nullptr, v, x.vt,
                           512,64,256,h,m,x.n_kv,x.pos,positions,x.window,1.0f/16.0f,y,sc,s,
                           x.stride,x.pq ? nullptr : x.length,x.sel,x.n_sel,x.max_sel,
-                          x.pq,x.ring,x.linear,x.slots);
+                          x.pq,x.ring,x.linear,x.slots,nullptr,x.heads);
             gather_heads<<<(ne*64+255)/256,256,0,s>>>(reinterpret_cast<float4*>(x.result),
                 reinterpret_cast<const float4*>(y),g,R,h*64,ne*64);
             check(cudaPeekAtLastError(), "EP head return");

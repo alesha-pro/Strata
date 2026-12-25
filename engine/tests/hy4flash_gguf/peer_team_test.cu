@@ -96,7 +96,7 @@ static void check_index(Team& team, int m, int live, int fmt, cudaStream_t s) {
 static void check_heads(Team& team, int heads, int window, cudaStream_t stream) {
     // Compare a contiguous primary result to the peer slices with real Q8
     // layouts, nonuniform values, per-query visibility and unequal sinks.
-    constexpr int stride = 256;
+    const int stride = window ? 256 : 2048;
     std::mt19937 gen(9217 + heads);
     auto scalar = [&] { return (int(gen()%256)-128)/256.f; };
     auto matrix = [&](int in, int out) {
@@ -131,10 +131,16 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
     auto* kp = gpu(stride, positions.data());
     // Prime a 128-row prefix with a deliberately invalid tail. Append a
     // second tile and then replace the prefix as a fresh request would.
-    for (int pass = window ? 2 : 0; pass < (window ? 6 : 7); ++pass) {
-        const int m = pass == 3 || pass >= 5 ? 8 : 128;
+    for (int pass = window ? 2 : 0; pass < (window ? 6 : 8); ++pass) {
+        // With the automatic split planner, 64 queries and 2048 keys exercise
+        // different split choices for the full and sharded geometries.
+        const int m = pass == 7 ? 64 : (pass == 3 || pass >= 5 ? 8 : 128);
         const int cells = pass == 6 ? 64 : 0;
-        const int live = pass == 0 ? m : stride;
+        const int live = pass == 0 ? m : pass == 7 ? stride : 256;
+        if (pass == 7) {
+            std::iota(positions.begin(),positions.end(),0);
+            check(cudaMemcpyAsync(kp,positions.data(),stride*4,cudaMemcpyHostToDevice,stream),"restore linear keys");
+        }
         if (pass == 0) {
             check(cudaMemsetAsync(dl + m*544,0xff,m*544,stream), "poison tail");
             check(cudaMemsetAsync(dp + m*64,0xff,m*128,stream), "poison tail rope");
@@ -221,7 +227,7 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
             delta = std::max(delta,std::abs(ref[i]-got[i]));
         }
         std::printf("heads=%d T=%d window=%d live=%d pass=%d max_abs=%g\n",heads,m,window,live,pass,delta);
-        if (delta != 0) throw std::runtime_error("peer head mismatch with fixed split count");
+        if (delta != 0) throw std::runtime_error("peer head mismatch");
         if (residual) check(cudaFree(residual),"free query image");
         if (selection) check(cudaFree(selection),"free selection");
         for (void* p : std::vector<void*>{dq,dr,qa,out,sc,at,ends,map}) check(cudaFree(p), "free");

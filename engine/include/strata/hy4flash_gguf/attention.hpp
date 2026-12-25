@@ -81,7 +81,8 @@ std::size_t mla_absorb_scratch_bytes(int nope, int n_tok, int n_head);
 
 /// Score visible keys with the per-head sink, reduce the latent values and apply the value projection.
 std::size_t mla_attention_scratch_bytes(int kv_lora, int v_head, int n_head, int n_tok, int n_kv,
-                                       int max_sel = 0, bool per_query = false, int causal_window = 0);
+                                       int max_sel = 0, bool per_query = false, int causal_window = 0,
+                                       int plan_heads = 0);
 
 /// `kv_cmpr` and `k_pe` are the cache's rows in `kv_format` (a KvFormat, kv_cache.hpp): F32, F16, or a Q8_0
 /// latent with an F16 rope key. A `bool` still means F32 / F16 (KvCache::fp16).
@@ -105,7 +106,9 @@ void mla_attention(const float* q_absorbed, const float* q_pe, const void* kv_cm
                    /// True when `sel` already contains direct cache slot indices (e.g. gathered tiered DSA staging).
                    bool sel_is_slots = false,
                    /// Write the latent here instead of projecting it. Used by independent decode rows.
-                   float* deferred_latent = nullptr);
+                   float* deferred_latent = nullptr,
+                   /// Use the unsharded head count for both split sizing and reduction order.
+                   int plan_heads = 0);
 
 /// The two transforms around single-row attention, with one projection per shared head.
 /// workspace has kv_lora * n_head * n_tok floats. scratch uses mla_attention_scratch_bytes.

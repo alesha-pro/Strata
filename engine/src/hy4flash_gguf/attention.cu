@@ -1508,7 +1508,7 @@ inline bool attn_prob_needed(int kv_lora) {
 }  // namespace
 
 std::size_t mla_attention_scratch_bytes(int kv_lora, int v_head, int n_head, int n_tok, int n_kv,
-                                       int max_sel, bool per_query, int causal_window) {
+                                       int max_sel, bool per_query, int causal_window, int plan_heads) {
     if (n_tok <= 0 || n_kv <= 0) return 0;
     const std::size_t f = sizeof(float);
     std::size_t b = 0;
@@ -1525,11 +1525,14 @@ std::size_t mla_attention_scratch_bytes(int kv_lora, int v_head, int n_head, int
     const bool mma_maybe = kv_lora == kMmaV && mma_heads(n_head);
     // A per-query call cuts each query's range the way a one-token call does, so it has that many chunks
     // for each of its n_tok queries - more than an n_tok call would.
+    // Plan the same key ranges on every shard as on the unsliced model.
+    // Keep all allocations and launches proportional to local heads.
+    if (!plan_heads) plan_heads = n_head;
     const int sp_tok = per_query ? 1 : n_tok;
     const int sp = std::max(
         mla_splits(n_head, sp_tok, n_kv, mla_head_group(n_head)),
-        mma_maybe ? std::max(mla_mma_splits(n_head, sp_tok, n_kv, 0, causal_window),
-                             max_sel > 0 ? mla_mma_splits(n_head, sp_tok, n_kv, max_sel, 0) : 0)
+        mma_maybe ? std::max(mla_mma_splits(plan_heads, sp_tok, n_kv, 0, causal_window),
+                             max_sel > 0 ? mla_mma_splits(plan_heads, sp_tok, n_kv, max_sel, 0) : 0)
                   : 0);
     if (sp > 1 || mma_maybe) {
         b += (std::size_t) n_head * n_tok * sp * kv_lora * f;
@@ -1597,7 +1600,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
                    int causal_window, float kq_scale, float* out, void* scratch, void* stream,
                    int kv_stride, const int32_t* d_n_kv, const int32_t* sel, int n_sel, int max_sel,
                    const MlaPerQuery* pq, int ring_mask, bool kv_pos_linear, bool sel_is_slots,
-                   float* deferred_latent) {
+                   float* deferred_latent, int plan_heads) {
     if (q_absorbed == nullptr || q_pe == nullptr || kv_cmpr == nullptr || k_pe == nullptr || wv_b == nullptr ||
         q_pos == nullptr || (!sel_is_slots && !(kv_pos_linear && causal_window > 0) && kv_pos == nullptr) ||
         out == nullptr || scratch == nullptr || stream == nullptr)
@@ -1637,7 +1640,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     if (pq && pq->tree_mask && !mma) throw std::invalid_argument("tree attention requires tensor cores");
     const int q_tok = pq != nullptr ? 1 : n_tok;
     const int n_split =
-        mma ? mla_mma_splits(n_head, q_tok, kv_stride,
+        mma ? mla_mma_splits(plan_heads ? plan_heads : n_head, q_tok, kv_stride,
                              sel != nullptr && n_sel > 0 ? std::max(max_sel, n_sel) : 0,
                              (sel == nullptr && kv_pos_linear && causal_window > 0) ? causal_window : 0)
             : (fused ? mla_splits(n_head, n_tok, kv_stride, n_group) : 1);
@@ -1939,26 +1942,26 @@ void mla_attention(const float* q_absorbed, const float* q_pe, const void* kv_cm
                    int causal_window, float kq_scale, float* out, void* scratch, void* stream,
                    int kv_stride, const int32_t* d_n_kv, const int32_t* sel, int n_sel, int max_sel,
                    const MlaPerQuery* per_query, int ring_mask, bool kv_pos_linear, bool sel_is_slots,
-                   float* deferred_latent) {
+                   float* deferred_latent, int plan_heads) {
     if (kv_format == kKvQ8) {
         if (kv_lora % 32 != 0) throw std::invalid_argument("mla_attention: a Q8_0 latent needs kv_lora % 32 == 0");
         mla_attention_t<KvQ8>(q_absorbed, q_pe, static_cast<const KvQ8*>(kv_cmpr),
                               static_cast<const __half*>(k_pe), sinks, wv_b, wv_b_type, kv_lora, n_rot,
                               v_head, n_head, n_tok, n_kv, q_pos, kv_pos, causal_window, kq_scale, out,
                               scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query,
-                              ring_mask, kv_pos_linear, sel_is_slots, deferred_latent);
+                              ring_mask, kv_pos_linear, sel_is_slots, deferred_latent, plan_heads);
     } else if (kv_format == kKvF16) {
         mla_attention_t<__half>(q_absorbed, q_pe, static_cast<const __half*>(kv_cmpr),
                                 static_cast<const __half*>(k_pe), sinks, wv_b, wv_b_type, kv_lora, n_rot,
                                 v_head, n_head, n_tok, n_kv, q_pos, kv_pos, causal_window, kq_scale, out,
                                 scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query,
-                                ring_mask, kv_pos_linear, sel_is_slots, deferred_latent);
+                                ring_mask, kv_pos_linear, sel_is_slots, deferred_latent, plan_heads);
     } else {
         mla_attention_t<float>(q_absorbed, q_pe, static_cast<const float*>(kv_cmpr),
                                static_cast<const float*>(k_pe), sinks, wv_b, wv_b_type, kv_lora, n_rot,
                                v_head, n_head, n_tok, n_kv, q_pos, kv_pos, causal_window, kq_scale, out,
                                scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query,
-                               ring_mask, kv_pos_linear, sel_is_slots, deferred_latent);
+                               ring_mask, kv_pos_linear, sel_is_slots, deferred_latent, plan_heads);
     }
 }
 
