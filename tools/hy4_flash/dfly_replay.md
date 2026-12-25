@@ -102,3 +102,27 @@ Run sim_dfly_tree.py on replay.jsonl. Split the compact array by the original
 split field for the grid and trainer. The CPU pass also writes all.trc for
 the router experiment. Never combine different target quantizations in
 the same report.
+
+## Paired CUDA graph timings
+
+Use an EP build with the primary-stream verifier replay timer from aa4094589,
+including the prompt growth fix from 9595bb8b0. This mode relinks a separate
+binary. It does not collect hidden rows. The stock build without the
+HY4_FLASH_EP_REPLAY hook cannot produce the paired device measurements.
+
+```sh
+python build_dfly_trace.py "$build" "$scratch/events" --events
+python check_dfly_head_events.py "$cases" "$run/events" "$draft" \
+  "$scratch/events/trace-strata" --model "$xs" --hy41-direct --serve \
+  --context 4096 --pool-workers 24 --conversation-cache-mib 256 --conversation-cache-slots 2
+```
+
+Use full EP residency with 194 and 318 experts per layer, Q8 KV, two devices,
+a 256-row prompt tile and no live reassignment. The six input objects each
+contain a name, a prompt, an interrupt and a followup. The last three fields
+are token arrays. Each arm runs in a new process with a 12-token warmup.
+The test checks the parked prefix length and compares 24 generated IDs for
+each of two turns in every case. The summary pairs K=7 and W=8 by request
+and anchor. It excludes eager steps and verifier capture. Times cover the
+graphs on their respective streams, including the verifier's peer join.
+They exclude host launch overhead, sampling, rollback and prompt loading.

@@ -10,7 +10,10 @@ parser.add_argument("build", type=Path)
 parser.add_argument("out", type=Path)
 parser.add_argument("--contexts", action="store_true", help="use CPU contexts and the proposal fixture")
 parser.add_argument("--device-top3", action="store_true", help="reduce the logits before copying to host")
+parser.add_argument("--events", action="store_true", help="time a single proposal graph instead of capturing logits")
 args = parser.parse_args()
+if args.events and (args.contexts or args.device_top3):
+    parser.error("event timing requires live single-head execution")
 build, out = args.build.resolve(), args.out.resolve()
 out.mkdir(parents=True, exist_ok=True)
 target = "hy4_flash_dfly21_proposal" if args.contexts else "strata"
@@ -26,7 +29,22 @@ if source.count(call) != 1:
 hook = Path(__file__).with_name("dfly_head_trace.inc").resolve()
 if args.device_top3:
     source = f'#define DFLY_TRACE_TOP3 1\n#include "{hook.with_name("dfly_trace_top3.cuh")}"\n' + source
-(out / "trace.cu").write_text(source.replace(call, f'#include "{hook}"'))
+if args.events:
+    # Record immediately around the graph. Read after the existing host-ID
+    # barrier, so no additional synchronization enters the measured interval.
+    source = '#include "prefill_profile.hpp"\n' + source
+    launch = '        check(cudaGraphLaunch(entry.exec, s), "launch DFly graph");'
+    before = '    if (!graph) {\n        enqueue();'
+    after = '        err = "dfly propose: the device failed at the end of the round";\n        return DflyResult::restart_worker;\n    }'
+    if any(source.count(x) != 1 for x in (before, launch, after)):
+        raise ValueError("unexpected proposal graph")
+    source = source.replace(before, "    PrefillProfile::Series timing;\n" + before)
+    source = source.replace(launch, "        timing.mark(s);\n" + launch + "\n        timing.mark(s);")
+    source = source.replace(after, after + '\n    if (graph) std::fprintf(stderr, '
+                            '"DFLY_GRAPH_MS pos=%d k=%d device_ms=%.6f\\n", a, k, timing.ms());')
+else:
+    source = source.replace(call, f'#include "{hook}"')
+(out / "trace.cu").write_text(source)
 obj = str(out / "trace.o")
 subprocess.run(compile_cmd[:compile_cmd.index("-MD")] +
                ["-I" + str(src.parent), "-O3", "-c", str(out / "trace.cu"), "-o", obj], cwd=out, check=True)

@@ -6,9 +6,11 @@ import tempfile
 import unittest
 
 if __package__:
+    from .check_dfly_head_events import events
     from .sim_dfly_tree import audit, read_capture, replay
     from .fit_dfly_tree import Suffix, calibrate, header, plan, results
 else:
+    from check_dfly_head_events import events
     from sim_dfly_tree import audit, read_capture, replay
     from fit_dfly_tree import Suffix, calibrate, header, plan, results
 
@@ -22,6 +24,21 @@ def answer(ids):
 
 
 class Replay(unittest.TestCase):
+    def test_pair_only_matching_device_steps(self):
+        log = """DFLY_GRAPH_MS pos=20 k=7 device_ms=2.125
+HY4_FLASH_EP_REPLAY pos=20 rows=8 device_ms=15.7
+DFLY a=20 k=7 w=8 m=3 r=2 fin=- propose=2.2ms
+DFLY_GRAPH_MS pos=23 k=5 device_ms=2.111
+DFLY a=23 k=5 w=6 m=6 r=5 fin=length verify=22.3
+"""
+        steps = events(log, 20, 10, 7, 12)
+        self.assertEqual(steps[0]["verify_ms"], 15.7)
+        self.assertIsNone(steps[1]["verify_ms"])
+        for bad in [log.replace("rows=8", "rows=7"), log.replace("pos=23", "pos=30"),
+                    log.replace("a=23", "a=21")]:
+            with self.assertRaises(ValueError):
+                events(bad, 20, 10, 7, 12)
+
     def test_capture_requires_aligned_target_and_complete_arms(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)/"answer.jsonl"
