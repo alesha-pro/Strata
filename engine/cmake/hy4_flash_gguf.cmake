@@ -259,6 +259,9 @@ if(STRATA_BUILD_TESTS)
                               strata_artifact CUDA::cudart)
       endforeach()
     endif()
+    if(TARGET hy41_ring_test)
+      target_include_directories(hy41_ring_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/moe)
+    endif()
     target_compile_definitions(hy4_flash_dfly21_proposal PRIVATE
         dfly_target_weights=dfly_fixture_weights forward_prefill=dfly_fixture_forward
         forward_indexer=dfly_fixture_indexer dense_experts_complete=dfly_fixture_complete)
