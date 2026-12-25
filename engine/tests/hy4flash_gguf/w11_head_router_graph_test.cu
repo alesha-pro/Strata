@@ -251,10 +251,10 @@ double bench_ms(cudaStream_t s, int warmup, int iters, const std::function<void(
 // the same executable graph. The reference stages the two matvecs separately.
 void test_sharded_head(cudaStream_t s, int ranks) {
     REQUIRE(ranks == 2 || ranks == 4, "TP head test needs two or four visible ranks");
-    unsigned* probe[4]{};
+    peer::Word* probe[4]{};
     for (int g = 0; g < ranks; ++g) {
         CK(cudaSetDevice(g));
-        CK(cudaMalloc(&probe[g], sizeof(unsigned)));
+        CK(cudaMalloc(&probe[g], sizeof(peer::Word)));
     }
     REQUIRE(peer::connect(ranks, probe), "TP head peer mesh");
     for (int g = ranks - 1; g >= 0; --g) {
