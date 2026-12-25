@@ -616,6 +616,20 @@ void pack_prompt(const float* x,void* half_input,int m,void* stream) {
     to_half<<<m*D/256,256,0,static_cast<cudaStream_t>(stream)>>>(x,static_cast<half*>(half_input));
 }
 
+void run_packed(ExpertGroup planes, int gu, int dn, void* input, const int* ids, const int* slot_of,
+                float* parts, int m, float clamp, void* workspace, void* stream) {
+    if (!input || !ids || !parts || !workspace || m < mma_cutover() || m > 65536 ||
+        !planes.gate || !planes.up || !planes.down || !bytes(gu) || !bytes(dn) ||
+        planes.gate_stride < bytes(gu) || planes.up_stride < bytes(gu) || planes.down_stride < bytes(dn))
+        throw std::invalid_argument("invalid packed peer prompt");
+    Layout l(m,workspace);
+    l.x = input;
+    auto st = static_cast<cudaStream_t>(stream);
+    route<<<1,E,0,st>>>(ids,slot_of,planes.index,m*K,64,l.pairs,l.tiles,l.size);
+    project<true>(gu,planes,m,ids,slot_of,l,parts,clamp,st);
+    project<false>(dn,planes,m,ids,slot_of,l,parts,clamp,st);
+}
+
 void run_sorted(ExpertGroup planes, int gu, int dn, void* half_input, int* pairs,
                 Tile* tiles, int count, void* hidden, float* parts, float clamp, void* stream) {
     if (count < 1 || count > 65535 || !pairs || !tiles || !half_input || !hidden || !parts ||

@@ -50,6 +50,9 @@ void dense_int8(int type, const void* weight, const float* x, int inputs, int ou
 // the current batch's list of original (token, rank) entries. Only the packed
 // SwiGLU scratch uses local indices; final results scatter to the original ranks.
 void pack_prompt(const float* x, void* half_input, int m, void* stream);
+// Reuse the exact pack_prompt image (2*D bytes per row) on an expert owner.
+void run_packed(ExpertGroup planes, int gu, int dn, void* input, const int* ids, const int* slot_of,
+                float* parts, int m, float clamp, void* workspace, void* stream);
 void run_sorted(ExpertGroup planes, int gu, int dn, void* half_input, int* pairs,
                 Tile* tiles, int count, void* hidden, float* parts, float clamp, void* stream);
 }  // namespace strata::hy4_flash::sm86

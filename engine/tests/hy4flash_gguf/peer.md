@@ -131,6 +131,10 @@ to zero to return to ordinary EP.
   vectors to a separate nonblocking stream per remote rank. The primary's
   expert kernel can run during transfers. The local product waits for the
   input event, and the final reduction waits for all the return copies.
+  EP_DMA=2 also runs the grouped kernel's own input packer once on the
+  primary. Each remote rank receives 3072 activation bytes per token
+  instead of 6144. Route IDs, weights and output sums keep their original
+  precision. Smaller tiles retain the original packet layout.
 - STRATA_HY4_FLASH_EP_WO=1 partitions FP16 prompt output projections
   from 128 rows across ranks by token. Replicating the complete quantized
   output matrices on each peer costs additional VRAM. Each token's dot

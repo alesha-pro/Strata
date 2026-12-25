@@ -198,6 +198,14 @@ template<int R> struct Inputs {
     float* weights[R];
 };
 
+__global__ void publish_routes(int4* dst, float4* values, const int4* ids, const float4* weights, int vectors) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < vectors) {
+        dst[i] = ids[i];
+        values[i] = weights[i];
+    }
+}
+
 // Publish all three small inputs in one launch on the producer. The following
 // event is the acquire boundary on peer streams. The model's scratch buffers
 // are 16-byte aligned and both 1536 and top-16 divide into complete words.
@@ -267,6 +275,7 @@ template<int R> class Group final : public Team {
     std::unique_ptr<PrefillProfile::Series> routed;
     bool tp = true;
     bool direct_tp = false;
+    bool packed_dma = false;
     bool prefetch = false;
     int tile = max_tile;
 
@@ -610,12 +619,17 @@ template<int R> class Group final : public Team {
         select(0);
     }
 
-    void compute(int g, const Layer& l, const ExpertGroup& w, const int32_t* map, int rows) {
+    void compute(int g, const Layer& l, const ExpertGroup& w, const int32_t* map, int rows, bool packed) {
         auto& r = a[g];
         auto s = r.stream;
         int count = picks*rows, n = dim*count;
 #ifdef STRATA_HY41_SM86_MOE
         if (use_sm86(l)) {
+            if (packed) {
+                sm86::run_packed(w, l.type[0], l.type[2], r.input, r.ids, map, r.parts, rows,
+                                 l.clamp, r.sm_scratch, s);
+                return;
+            }
             sm86::run(w, l.type[0], l.type[2], r.input, r.ids, map, ordered ? a[0].parts : r.parts, rows,
                       l.clamp, r.sm_scratch, s);
             return;
@@ -801,6 +815,11 @@ template<int R> class Group final : public Team {
     void run(Block& b, int m, int base, const float* x, const int32_t* ids, const float* weights,
              float* latent, cudaStream_t main, bool prompt, Block* next, int predicted) {
         const bool cpu = b.partial && !prompt;
+#ifdef STRATA_HY41_SM86_MOE
+        const bool packed = prompt && packed_dma && use_sm86(b.layer) && m >= sm86::mma_min_tokens();
+#else
+        const bool packed = false;
+#endif
         const int count = picks*m, n = count*dim;
         select(0);
         cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
@@ -810,9 +829,21 @@ template<int R> class Group final : public Team {
             profile::start(R == 2 ? "moe_ep2" : "moe_ep4", main, 6. * dim * dim * picks * m);
         if (prompt) {
             if (root) {
-                Inputs<1> first{{a[0].input}, {a[0].ids}, {a[0].weights}};
-                publish<1><<<(m*dim/4+255)/256,256,0,main>>>(first,x,ids,weights,m);
-                check(cudaPeekAtLastError(), "EP prompt packet");
+#ifdef STRATA_HY41_SM86_MOE
+                if (packed) {
+                    // All owners consume the same packed activation image.
+                    sm86::pack_prompt(x, a[0].input, m, main);
+                    publish_routes<<<(count/4+255)/256,256,0,main>>>(reinterpret_cast<int4*>(a[0].ids),
+                        reinterpret_cast<float4*>(a[0].weights), reinterpret_cast<const int4*>(ids),
+                        reinterpret_cast<const float4*>(weights), count/4);
+                    check(cudaPeekAtLastError(), "EP packed routes");
+                } else
+#endif
+                {
+                    Inputs<1> first{{a[0].input}, {a[0].ids}, {a[0].weights}};
+                    publish<1><<<(m*dim/4+255)/256,256,0,main>>>(first,x,ids,weights,m);
+                    check(cudaPeekAtLastError(), "EP prompt packet");
+                }
             }
             fork(main, root);
         }
@@ -840,7 +871,8 @@ template<int R> class Group final : public Team {
             if (prompt && !base && !mapped) stage(b, g);
             if (prompt && root) {
                 if (g) check(cudaMemcpyPeerAsync(r.ids, g, a[0].ids, 0,
-                    (2*tile*picks + m*dim)*sizeof(float), r.peer_copy ? r.peer_copy : s), "EP prompt DMA");
+                    2*tile*picks*sizeof(float) + m*dim*(packed ? 2 : 4),
+                    r.peer_copy ? r.peer_copy : s), "EP prompt DMA");
                 if (r.peer_copy) {
                     check(cudaEventRecord(r.sent, r.peer_copy), "EP prompt DMA complete");
                     check(cudaStreamWaitEvent(s, r.sent, 0), "EP local rows ready");
@@ -873,13 +905,13 @@ template<int R> class Group final : public Team {
                 }
 #endif
                 if (!ordered) check(cudaMemsetAsync(r.parts, 0, n*4, s), "EP parts");
-                compute(g, b.layer, v.hot, !prompt && v.live ? v.live : v.slots, m);
+                compute(g, b.layer, v.hot, !prompt && v.live ? v.live : v.slots, m, packed);
                 if (prompt && v.cold_bytes) {
                     if (!mapped && r.copy && !base) {
                         check(cudaStreamWaitEvent(s, r.staged, 0), "EP wait for cold weights");
                     }
                     compute(g, b.layer, group(b.layer, mapped ? v.mapped : r.staging, b.plan.staged[g]),
-                            v.cold_slots, m);
+                            v.cold_slots, m, packed);
                     if (v.extra) warm(b, g, count);
                     if (next && !mapped) stage(*next, g);
                 }
@@ -1015,6 +1047,9 @@ public:
         mapped_checks = order && std::atoi(order) == 2;
         const auto* gather = std::getenv("STRATA_HY4_FLASH_EP_ROOT");
         root = !ordered && gather && std::atoi(gather);
+        const auto* transport = std::getenv("STRATA_HY4_FLASH_EP_DMA");
+        packed_dma = root && transport && std::atoi(transport) == 2;
+        if (packed_dma) std::fprintf(stderr, "HY4_FLASH_EP_DMA packed_row_bytes=%d\n", 2*dim);
         if (root) std::fprintf(stderr, "HY4_FLASH_EP_ROOT fp32=1 packet_bytes=8 ranks=%d\n", R);
         if (ordered && !std::all_of(layers.begin(), layers.end(), use_sm86))
             throw std::invalid_argument("EP ordered reduction needs SM86 MoE on every layer");
