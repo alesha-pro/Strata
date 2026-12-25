@@ -154,6 +154,8 @@ int main() try {
     if (!cpu.compute(fmt, plane, plane, plane, order, picks, x.data(), ref.data(), err))
         throw std::runtime_error(err);
     const char* major = std::getenv("STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR");
+    const char* ordered = std::getenv("STRATA_HY4_FLASH_EP_ORDERED");
+    const bool mapped = ordered && std::atoi(ordered) == 2;
     const bool reuse = overlap && major && std::atoi(major);
     const std::vector<int> calls = reuse ? std::vector<int>{1,8,1,9,m,m,m,-m,-m,8,m,m} :
                                    overlap ? std::vector<int>{1,8,1,9,m,-m,m,8,m,-m} :
@@ -161,10 +163,13 @@ int main() try {
                                              std::vector<int>{1,8,1,9,m,8};
     for (int call : calls) {
         const int rows = std::abs(call);
+        const auto before = mapped ? team->finish().staged_bytes : 0;
         team->moe(call < 0 ? 2 : 1, dx, di, dr, dy, rows, s);
         check(cudaMemcpyAsync(output.data(), dy, rows*dim*4, cudaMemcpyDeviceToHost,s), "download");
         check(cudaStreamSynchronize(s), "test sync");
         auto stats = team->finish();
+        if (mapped && (stats.cpu_picks || (rows <= 9 && stats.staged_bytes != before)))
+            throw std::runtime_error("mapped ordered window staged cold experts");
         float worst = 0;
         for (int t = 0; t < rows; ++t) for (int k = 0; k < dim; ++k) {
             float sum = 0;
@@ -184,9 +189,11 @@ int main() try {
     if (live && ranks == 2 && stats.slots == 376 && (!stats.promotions || !stats.live_bytes ||
                                                     stats.cpu_picks >= 4*27 || stats.staged_experts != 136))
         throw std::runtime_error("live placement did not reduce CPU work");
-    if (!live && ranks == 2 && stats.slots == 376 && (stats.cpu_picks != 4*27 || stats.staged_experts != 136))
+    if (!live && ranks == 2 && stats.slots == 376 &&
+        (stats.cpu_picks != (ordered && std::atoi(ordered) ? 0 : 4*27) || stats.staged_experts != 136))
         throw std::runtime_error("partial placement counters");
-    if (overlap && stats.slots == 2*376 && ((!live && stats.cpu_picks != 4*27) || stats.staged_experts != (reuse ? 3 : 6)*136))
+    if (overlap && stats.slots == 2*376 && ((!live && stats.cpu_picks != (mapped ? 0 : 4*27)) ||
+        stats.staged_experts != (reuse ? 3 : 6)*136))
         throw std::runtime_error("overlap staging counters");
     if (stats.slots == int(layers.size())*experts && (stats.cpu_picks || stats.staged_bytes))
         throw std::runtime_error("resident miss");
