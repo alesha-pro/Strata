@@ -259,16 +259,20 @@ int serve_loop(const ServeState& s) {
         const char* v = std::getenv("STRATA_HY4_FLASH_NO_REUSE");
         return v != nullptr && *v == '1';
     }();
-    if (count) {
-        try {
-            return serve_slots(s, *in, int(count));
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "hy4-flash slot worker stopped: %s\n", e.what());
-            return 2;
-        }
-    }
     while (in->next(line)) {
         if (line.empty()) continue;
+        // Allow singleton reference requests before the first multiplexed
+        // request. Once SLOT begins every response has a request ID.
+        if (count && line.rfind("SLOT ", 0) == 0) {
+            try {
+                forward_session_changed(*s.fo->dense);
+                if (s.dfly) s.dfly->drafter.unbind();
+                return serve_slots(s, *in, int(count), line);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "hy4-flash slot worker stopped: %s\n", e.what());
+                return 2;
+            }
+        }
         if (line == "QUIT") return 0;
         if (line == "STOP") continue;   // nothing is running; the main engine ignores it too
         const bool picture_request = line.rfind("GENI ", 0) == 0;

@@ -49,7 +49,7 @@ struct IndexBinding {
     ~IndexBinding() { forward_exchange_indexer(dense, slot.index); }
 };
 
-int serve_slots(const ServeState& s, Lines& in, int capacity) {
+int serve_slots(const ServeState& s, Lines& in, int capacity, const std::string& first_line) {
     std::vector<std::unique_ptr<DecodeSlot>> pool;
     std::vector<DecodeSlot*> active;
     auto& dense = *s.fo->dense;
@@ -86,8 +86,10 @@ int serve_slots(const ServeState& s, Lines& in, int capacity) {
             return reject("token or context out of range");
         if (!slot) {
             auto fresh = std::make_unique<DecodeSlot>();
-            if (pool.empty()) fresh->kv = s.cache;
-            else {
+            if (pool.empty()) {
+                fresh->kv = s.cache;
+                forward_exchange_indexer(dense, fresh->index);
+            } else {
                 fresh->owned = std::make_unique<KvCache>();
                 fresh->kv = fresh->owned.get();
                 if (!kv_cache_init(*fresh->kv, *s.g, s.cache->max_tokens, chunk, err)) return reject(err.c_str());
@@ -166,6 +168,7 @@ int serve_slots(const ServeState& s, Lines& in, int capacity) {
     std::vector<DecodeRow> rows;
     std::vector<int32_t> tokens;
     size_t widths[9]{};
+    admit(first_line);
     for (;;) {
         while (active.empty() || in.pending()) {
             std::string line;

@@ -65,6 +65,8 @@ The bridge sets `STRATA_HY41_BATCH_SLOTS` to enable multiplexing at 2 to
 16 slots. At one slot it uses standard GEN for snapshot testing. Direct
 engine clients use `SLOT <number> GEN <count> temperature=0 <comma-separated ids>`
 and receive events prefixed with the same SLOT number. Use unique IDs.
+The worker accepts ordinary GEN references before the first SLOT line.
+The first SLOT switches it to multiplexed requests for the rest of its lifetime.
 The batch mode admits fresh prompts between decode steps, supports
 independent stop conditions and uses the host sampler. Prompt ingestion is
 serial. Live rows share projections, experts and the output head. The

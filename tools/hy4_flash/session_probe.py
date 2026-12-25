@@ -58,7 +58,18 @@ def switch(port, ids, depth, new=128, count=128):
     print(json.dumps(dict(match=count, reuse=depth, ttft_ms=back["ttft_ms"])), flush=True)
 
 
-def batch(port, ids, widths=(1, 2, 4, 8, 16), count=16, depth=64):
+def singleton_reference(worker, prompt, count):
+    """Capture the original GEN path before switching the same process to SLOT."""
+    from hy41_smoke import receive
+    print(f"GEN {count} temperature=0 cache_prompt=0 ignore_eos=1",
+          ",".join(map(str, prompt)), file=worker.stdin, flush=True)
+    out, done = receive(worker, "DONE")
+    if len(out) != count or int(done.split()[-1]):
+        raise RuntimeError(f"reference failed {done}")
+    return dict(ids=out, done=done)
+
+
+def batch(port, ids, widths=(1, 2, 4, 8, 16), count=16, depth=64, reference=None):
     """Compare each mixed-history slot with its own singleton greedy output."""
     import concurrent.futures
     import threading
@@ -66,7 +77,7 @@ def batch(port, ids, widths=(1, 2, 4, 8, 16), count=16, depth=64):
     prompts = [ids[i * 13:i * 13 + depth + i] for i in range(max(widths))]
     if len(prompts[-1]) != depth + len(prompts) - 1:
         raise ValueError("corpus too short")
-    refs = [request(port, p, count, False) for p in prompts]
+    refs = [reference(p, count) if reference else request(port, p, count, False) for p in prompts]
     print(json.dumps(dict(singletons=refs)), flush=True)
     failed = []
     for width in widths:
