@@ -2949,7 +2949,17 @@ struct DenseResidency::Work {
     }
     /// Capture only after dense uploads finish and device pointers are stable.
     bool warm = false;
+    /// Pinned staging for one pass's position/length metadata: async uploads on the compute stream
+    /// replace three pageable blocking memcpys a step. Every pass ends with a full stream drain,
+    /// so the staging is never rewritten while a previous upload is in flight.
+    void* meta_stage = nullptr;
+    std::size_t meta_stage_cap = 0;
+    /// Pinned staging for the async Engram preupload, two slots (rows, valid) per trunk block.
+    std::vector<void*> async_engram_stage;
+    std::vector<std::size_t> async_engram_stage_cap;
     ~Work() {
+        if (meta_stage) cudaFreeHost(meta_stage);
+        for (void* p : async_engram_stage) if (p) cudaFreeHost(p);
         slices.stop_window();
         slices.stop_async();
         invalidate_window_graphs();
@@ -3924,7 +3934,28 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     std::vector<int32_t> pos((std::size_t) nt);
     for (int i = 0; i < nt; ++i) pos[(std::size_t) i] = base_pos + i;
     S d_pos = sc_pool.get(Scratch::kPos, (std::size_t) nt * 4);
-    cudaMemcpy(d_pos.p, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice);
+    // Pinned staging + one async upload: a pageable memcpy per pass was a host-blocking call
+    // right in front of the layer loop.
+    const std::size_t meta_ints = pos.size() + (opt.cache != nullptr ? 2 : 0);
+    if (wk.meta_stage_cap < meta_ints * sizeof(int32_t)) {
+        if (wk.meta_stage != nullptr) cudaFreeHost(wk.meta_stage);
+        wk.meta_stage = nullptr;
+        wk.meta_stage_cap = 0;
+        if (cudaHostAlloc(&wk.meta_stage, meta_ints * sizeof(int32_t),
+                          strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) !=
+            cudaSuccess) {
+            err = "forward_prefill: pinned metadata staging allocation failed";
+            return false;
+        }
+        wk.meta_stage_cap = meta_ints * sizeof(int32_t);
+    }
+    int32_t* const meta_stage = static_cast<int32_t*>(wk.meta_stage);
+    std::memcpy(meta_stage, pos.data(), pos.size() * 4);
+    if (cudaMemcpyAsync(d_pos.p, meta_stage, pos.size() * 4, cudaMemcpyHostToDevice, stream) !=
+        cudaSuccess) {
+        err = "forward_prefill: position upload failed";
+        return false;
+    }
 
     // Cached positions are absolute. Initialize the position table once to capacity.
     const int n_kv = opt.cache != nullptr ? opt.cache->len + nt : nt;
@@ -3945,9 +3976,14 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         // The two counts the attention half needs that change every token: where to append, and how many
         // keys there now are. On the device so a captured graph can read them instead of baking them.
-        const int32_t meta[2] = {(int32_t) opt.cache->len, (int32_t) (opt.cache->len + nt)};
         d_len = sc_pool.get(Scratch::kLen, 2 * sizeof(int32_t));
-        cudaMemcpy(d_len.p, meta, sizeof meta, cudaMemcpyHostToDevice);
+        meta_stage[pos.size()] = (int32_t) opt.cache->len;
+        meta_stage[pos.size() + 1] = (int32_t) (opt.cache->len + nt);
+        if (cudaMemcpyAsync(d_len.p, meta_stage + pos.size(), 2 * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            err = "forward_prefill: metadata upload failed";
+            return false;
+        }
     }
 
     const float rms_eps = g.rms_norm_eps, hc_eps = g.hc_eps, magnitude = g.hc_magnitude;
@@ -4248,8 +4284,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             return false;
         }
         embed_tokens(te.p, te.type, tokens.data(), n_embd, hc, nt, state.as<float>(), sc.p, stream);
-        if (opt.picture) opt.picture->embed(state.as<float>(), base_pos, nt, stream);
-        cudaStreamSynchronize(stream);
+        if (opt.picture) {
+            opt.picture->embed(state.as<float>(), base_pos, nt, stream);
+            // The text path has no host reader of `state`: the next kernels are stream-ordered.
+            cudaStreamSynchronize(stream);
+        }
     }
 
     // ---- the Engram token map, for the blocks that have a table
@@ -4446,6 +4485,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if(wk.async_engram_rows.size()!=(std::size_t)n_blocks) {
             wk.async_engram_rows.resize(n_blocks);wk.async_engram_valid.resize(n_blocks);
             wk.async_engram_rows_cap.resize(n_blocks);wk.async_engram_valid_cap.resize(n_blocks);
+            wk.async_engram_stage.assign((std::size_t) 2 * n_blocks, nullptr);
+            wk.async_engram_stage_cap.assign((std::size_t) 2 * n_blocks, 0);
         }
         for(int ei=0;ei<n_blocks;++ei)if(!engram_rows[ei].empty()) {
             const std::size_t rb=engram_rows[ei].size()*sizeof(float),vb=engram_valid[ei].size()*sizeof(float);
@@ -4458,9 +4499,30 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 if(wk.async_engram_rows_cap[ei]<rb){wk.async_engram_rows[ei]=Buf(rb);wk.async_engram_rows_cap[ei]=rb;}
                 if(wk.async_engram_valid_cap[ei]<vb){wk.async_engram_valid[ei]=Buf(vb);wk.async_engram_valid_cap[ei]=vb;}
             }
-            if(!wk.async_engram_rows[ei].p || !wk.async_engram_valid[ei].p ||
-               cudaMemcpy(wk.async_engram_rows[ei].p,engram_rows[ei].data(),rb,cudaMemcpyHostToDevice)!=cudaSuccess ||
-               cudaMemcpy(wk.async_engram_valid[ei].p,engram_valid[ei].data(),vb,cudaMemcpyHostToDevice)!=cudaSuccess){
+            for(int part=0;part<2;++part) {
+                const std::size_t bytes=part==0?rb:vb;
+                const std::size_t slot=(std::size_t)2*ei+part;
+                if(wk.async_engram_stage_cap[slot]<bytes) {
+                    if(wk.async_engram_stage[slot])cudaFreeHost(wk.async_engram_stage[slot]);
+                    wk.async_engram_stage[slot]=nullptr;wk.async_engram_stage_cap[slot]=0;
+                    if(cudaHostAlloc(&wk.async_engram_stage[slot],bytes,
+                        strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault))!=cudaSuccess){
+                        err="async Engram pinned staging allocation failed";return false;
+                    }
+                    wk.async_engram_stage_cap[slot]=bytes;
+                }
+            }
+            if(!wk.async_engram_rows[ei].p || !wk.async_engram_valid[ei].p){
+                err="async Engram preupload failed";return false;
+            }
+            // One pinned stage per layer: two async uploads on the compute stream, no host drain.
+            // The end-of-pass drain keeps this staging's reuse safe; a failure recreates the session.
+            std::memcpy(wk.async_engram_stage[(std::size_t)2*ei],engram_rows[ei].data(),rb);
+            std::memcpy(wk.async_engram_stage[(std::size_t)2*ei+1],engram_valid[ei].data(),vb);
+            if(cudaMemcpyAsync(wk.async_engram_rows[ei].p,wk.async_engram_stage[(std::size_t)2*ei],rb,
+                               cudaMemcpyHostToDevice,stream)!=cudaSuccess ||
+               cudaMemcpyAsync(wk.async_engram_valid[ei].p,wk.async_engram_stage[(std::size_t)2*ei+1],vb,
+                               cudaMemcpyHostToDevice,stream)!=cudaSuccess){
                 err="async Engram preupload failed";return false;
             }
         }
@@ -5853,7 +5915,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     opt.dfly != nullptr ? (float*) opt.dfly->hidden : nullptr,
                     opt.dfly == nullptr ? 0
                         : (opt.dfly->mode == DflyCapture::Mode::prefill_tail ? 1 : nt));
-        if (!token_capturing) cudaStreamSynchronize(stream);
+        // No drain here: the logits download and the end-of-pass sync below already bound the head's
+        // completion, so a second per-pass drain at this point was pure pipeline bubble.
     }
     }
     } // !token_replay: recording includes the original head and original shared-stream joins
