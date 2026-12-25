@@ -104,3 +104,74 @@ it copies and publishes the output only after the last check. It assumes
 gate, up, down expert triples and preserves their quantized bytes. Vision
 and drafter sections are excluded. Full-file conversion and numerical
 parity require independent validation against the source model.
+
+## CUDA routing and teacher data
+
+For the Ampere expert kernels configure with `-DSTRATA_HY41_SM86_MOE=ON`.
+To compare the 96-wide CUDA Engram lookup to the CPU formula, build
+`hy41_engram_lookup_test` and run the following on a free GPU.
+
+```sh
+python3 tools/hy4_flash/check_engram_scale.py build/hy41_engram_lookup_test
+```
+
+The test varies both row magnitude and BF16 scale. It checks the relative
+L2 error against a limit of 1e-6 and checks that deliberately applying
+scales after normalization fails on the same inputs.
+
+Set `TRUNK`, `TABLE` and `SCALES` for Maya as above. Use a 5,120-ID
+whitespace-delimited file, its first 16 IDs in `first16.ids`, and the
+matching CPU reference directory in `REF`. For the original sequential
+scorer, supply the first 17 IDs and use `--prefix-tokens 1` in place of
+`--hy41-all-logits`. The extra ID is the label for the last logit row.
+
+```sh
+export STRATA_HY41_ENGRAM_SHARD="$TABLE" STRATA_HY41_ENGRAM_SCALES="$SCALES"
+export STRATA_HY4_FLASH_PREFILL_OFFLOAD_MMQ=128
+build/strata --model "$TRUNK" --hy41-direct --expert-vram 4 \
+  --tokens-file first16.ids --hy41-all-logits --dump-logits batch.f32
+python3 tools/hy4_flash/check_teacher.py --reference "$REF" \
+  --ids engine-5120.ids --logits batch.f32
+```
+
+Check the exit code before exporting training data. The comparison uses
+all 120,832 logits for every position, computes KL from the CPU
+distribution to the GPU distribution and requires mean KL below 1e-4.
+It also prints maximum KL and both sets of top-1 IDs.
+
+```sh
+STRATA_HY4_FLASH_PREFILL_EXPERT_MAJOR=1 STRATA_HY4_FLASH_PREFILL_CHUNK=1024 \
+  STRATA_HY4_FLASH_PREFILL_SUPERCHUNK=5120 STRATA_HY41_TRACE_DIR="$TRACE" \
+  build/strata --model "$TRUNK" --hy41-direct --expert-vram 4 \
+    --tokens-file engine-5120.ids --prefix-tokens 4096
+python3 tools/hy4_flash/check_teacher.py --trace "$TRACE" --ids engine-5120.ids
+```
+
+`--dump-router-trace DIR` also sets the destination. Choose a new or empty
+directory. The phase boundary defaults to position 4,096. Both phases use
+causal teacher forcing. The engine skips the output head. The tap converts
+the normalized pre-router input to FP16 before copying it to the host and
+captures the actual top-16 selections. `trace.json` is published last.
+
+- `router_trace.jsonl` has one row per position and MoE block, with fields
+  `pos`, `token_id`, `phase`, `block_id` (1 to 41) and `true_top16`.
+- `hidden.f16` is little-endian **token-major** `[N, 41, 3072]`. The CPU
+  exporter uses **block-major** `[41, N, 3072]`. Transpose axes 0 and 1
+  when comparing them.
+
+## Two-turn DFly2.1 check
+
+Use the same target setup for both runs. Add `--dfly "$DRAFT"` to the
+second command for the Q8_0 proposal graph with a fixed maximum of 7.
+Compare the recorded output IDs on both turns before interpreting the
+additional code prompt's acceptance and decode rate.
+
+```sh
+export STRATA_HY4_FLASH_WINDOW=1 STRATA_HY4_FLASH_ASYNC_MOE=1 STRATA_DF_PDL=0
+python3 tools/hy4_flash/hy41_smoke.py --model "$TRUNK" --engram-shard "$TABLE" \
+    --scales "$SCALES" --gpu-experts --expert-vram 4 --measure
+```
+
+The engine includes the first sampled token in prompt time. The script
+counts the remaining output IDs over the reported decode time. This is a
+short diagnostic with one code prompt, separate from a throughput suite.
