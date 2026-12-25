@@ -149,6 +149,20 @@ namespace {
 /// Set from ForwardOptions for the duration of one call; read by Buf.
 bool g_poison = false;
 
+/// The compute stream of the forward pass in flight on this thread, so allocation zeroing can be
+/// stream-ordered instead of host-blocking. Null outside a pass (then zeroing stays synchronous).
+thread_local cudaStream_t g_forward_stream_tls = nullptr;
+
+/// Zero a fresh device allocation. On the pass stream when there is one: every handoff to the
+/// other streams in this engine is already event- or mailbox-ordered, and the end-of-pass drain
+/// bounds reuse across passes.
+inline void zero_device_buffer(void* p, std::size_t bytes) {
+    if (g_forward_stream_tls != nullptr)
+        (void) cudaMemsetAsync(p, 0, bytes, g_forward_stream_tls);
+    else
+        (void) cudaMemset(p, 0, bytes);
+}
+
 struct Buf {
     void* p = nullptr;
     bool owns = true;
@@ -159,7 +173,7 @@ struct Buf {
         if (bytes != 0 && cudaMalloc(&p, bytes) != cudaSuccess) p = nullptr;
         if (p == nullptr) return;
         if (!g_poison) {
-            cudaMemset(p, 0, bytes);
+            zero_device_buffer(p, bytes);
             return;
         }
         // 0x7fc00000 is a quiet NaN as float32; written byte-wise so it covers any element type.
@@ -3066,7 +3080,10 @@ struct Scratch {
         if(borrowed_layout && bytes<=cap[slot] && bytes>borrowed_used[slot]){
             // Ordinary growth allocates a zeroed Buf. A preplanned maximum capacity must not skip
             // that initialization when a later layer first requests a larger logical shape.
-            if(cudaMemset(buf[slot].p,0,bytes)!=cudaSuccess)throw std::runtime_error("prefill loan: scratch initialization failed");
+            const cudaError_t zero_rc = g_forward_stream_tls != nullptr
+                ? cudaMemsetAsync(buf[slot].p, 0, bytes, g_forward_stream_tls)
+                : cudaMemset(buf[slot].p, 0, bytes);
+            if(zero_rc!=cudaSuccess)throw std::runtime_error("prefill loan: scratch initialization failed");
             borrowed_used[slot]=bytes;
         }
         // Re-made when it is too small, and also when poisoning is on - or the NaN diagnostic would only
@@ -3299,9 +3316,19 @@ struct DenseResidency::Work {
     /// Pinned staging for the async Engram preupload, two slots (rows, valid) per trunk block.
     std::vector<void*> async_engram_stage;
     std::vector<std::size_t> async_engram_stage_cap;
+    /// The persistent compute stream of this residency. Creating and destroying a stream per
+    /// forward pass costs tens of microseconds and a driver context lock on every decode token;
+    /// every pass ends with a full drain, so one long-lived stream is safe to reuse. Owned here,
+    /// destroyed after the services and graphs below are torn down.
+    cudaStream_t forward_stream = nullptr;
     ~Work() {
         if (meta_stage) cudaFreeHost(meta_stage);
         for (void* p : async_engram_stage) if (p) cudaFreeHost(p);
+        if (forward_stream) {
+            cudaStreamSynchronize(forward_stream);
+            cudaStreamDestroy(forward_stream);
+            forward_stream = nullptr;
+        }
         slices.stop_window();
         slices.stop_async();
         invalidate_window_graphs();
@@ -4106,16 +4133,34 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     auto tick = [](double& into, const std::chrono::steady_clock::time_point& from) {
         into += std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
     };
+    // The pass runs on the residency's persistent stream when there is one; only the stateless
+    // per-call path still makes and destroys its own.
     cudaStream_t stream{};
-    if (cudaStreamCreate(&stream) != cudaSuccess) {
-        err = "forward_prefill: no CUDA stream";
-        return false;
+    bool stream_owned_pass = false;
+    if (opt.dense != nullptr && opt.dense->work != nullptr) {
+        if (opt.dense->work->forward_stream == nullptr &&
+            cudaStreamCreate(&opt.dense->work->forward_stream) != cudaSuccess) {
+            err = "forward_prefill: no CUDA stream";
+            return false;
+        }
+        stream = opt.dense->work->forward_stream;
+    } else {
+        if (cudaStreamCreate(&stream) != cudaSuccess) {
+            err = "forward_prefill: no CUDA stream";
+            return false;
+        }
+        stream_owned_pass = true;
     }
+    struct ForwardStreamScope {
+        cudaStream_t previous;
+        explicit ForwardStreamScope(cudaStream_t s) : previous(g_forward_stream_tls) { g_forward_stream_tls = s; }
+        ~ForwardStreamScope() { g_forward_stream_tls = previous; }
+    } stream_scope(stream);
     struct StreamGuard {
         cudaStream_t s;
         DenseResidency* packed_owner = nullptr;
         int exceptions = std::uncaught_exceptions();
-        bool verify_barrier = false, completed = false;
+        bool verify_barrier = false, completed = false, destroy_stream = true;
         ~StreamGuard() {
             // Only the opt-in packed path arms this. Reuse the existing async abort protocol:
             // publish error first so already-enqueued GPU waiters can retire before any sync.
@@ -4134,9 +4179,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             // An exception can interrupt the shared-expert branch before its join. A failed verify
             // must drain that stream too, before the caller resets or releases captured buffers.
             if (verify_barrier && !completed) strata::hy4_flash::own::device_sync();
-            cudaStreamDestroy(s);
+            if (destroy_stream) cudaStreamDestroy(s);
         }
     } guard{stream};
+    guard.destroy_stream = stream_owned_pass;
     guard.verify_barrier = opt.exact_columns || opt.dfly != nullptr;
 
     // Enable programmatic dependent launch only on supported devices.
