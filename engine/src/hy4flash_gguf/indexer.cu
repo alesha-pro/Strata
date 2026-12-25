@@ -12,11 +12,14 @@
 
 
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 namespace strata::hy4_flash {
@@ -144,9 +147,9 @@ __global__ void pool_pos(int32_t* __restrict__ pos, int kpool, int max_new, int 
     pos[g] = g < idx_nnew(cnt, n_tok, kpool) ? (int32_t) (kpool * (idx_npool(cnt) + g)) : 0;
 }
 
-/// Append completed keys after the previously pooled keys.
-__global__ void commit_pooled_k(const float* __restrict__ stage, float* __restrict__ pooled, int key_dim,
-                                int max_new, int n_tok, int kpool, const int32_t* __restrict__ cnt) {
+/// Append completed keys after the previously pooled keys in F32, F16, BF16, or Q8_0 (per-32 scale).
+__global__ void commit_pooled_f32_k(const float* __restrict__ stage, float* __restrict__ pooled, int key_dim,
+                                    int max_new, int n_tok, int kpool, const int32_t* __restrict__ cnt) {
     const int n_new = idx_nnew(cnt, n_tok, kpool);
     const long long total = (long long) key_dim * max_new;
     const long long base = (long long) idx_npool(cnt) * key_dim;
@@ -155,6 +158,73 @@ __global__ void commit_pooled_k(const float* __restrict__ stage, float* __restri
         if (i >= (long long) key_dim * n_new) return;
         pooled[base + i] = stage[i];
     }
+}
+
+__global__ void commit_pooled_f16_k(const float* __restrict__ stage, __half* __restrict__ pooled, int key_dim,
+                                    int max_new, int n_tok, int kpool, const int32_t* __restrict__ cnt) {
+    const int n_new = idx_nnew(cnt, n_tok, kpool);
+    const long long total = (long long) key_dim * max_new;
+    const long long base = (long long) idx_npool(cnt) * key_dim;
+    for (long long i = (long long) blockIdx.x * kBlock + threadIdx.x; i < total;
+         i += (long long) gridDim.x * kBlock) {
+        if (i >= (long long) key_dim * n_new) return;
+        pooled[base + i] = __float2half_rn(stage[i]);
+    }
+}
+
+__global__ void commit_pooled_bf16_k(const float* __restrict__ stage, __nv_bfloat16* __restrict__ pooled,
+                                     int key_dim, int max_new, int n_tok, int kpool,
+                                     const int32_t* __restrict__ cnt) {
+    const int n_new = idx_nnew(cnt, n_tok, kpool);
+    const long long total = (long long) key_dim * max_new;
+    const long long base = (long long) idx_npool(cnt) * key_dim;
+    for (long long i = (long long) blockIdx.x * kBlock + threadIdx.x; i < total;
+         i += (long long) gridDim.x * kBlock) {
+        if (i >= (long long) key_dim * n_new) return;
+        pooled[base + i] = __float2bfloat16_rn(stage[i]);
+    }
+}
+
+/// One warp per 32-element sub-block: layout is [int8_t q[key_dim] | __half scale[key_dim/32]].
+__global__ void commit_pooled_q8_k(const float* __restrict__ stage, unsigned char* __restrict__ pooled,
+                                   int key_dim, int max_new, int n_tok, int kpool,
+                                   const int32_t* __restrict__ cnt) {
+    const int n_new = cnt != nullptr ? idx_nnew(cnt, n_tok, kpool) : max_new;
+    const int base_pool = cnt != nullptr ? idx_npool(cnt) : 0;
+    const int n_sb = key_dim >> 5;
+    const int total_sb = n_new * n_sb;
+    const int lane = (int) (threadIdx.x & 31);
+    const int warp = (int) ((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    const int n_warps = (int) ((gridDim.x * blockDim.x) >> 5);
+    const std::size_t row_bytes = (std::size_t) key_dim + (std::size_t) n_sb * 2;
+    for (int g = warp; g < total_sb; g += n_warps) {
+        const int r = g / n_sb;
+        const int sb = g % n_sb;
+        const float v = stage[(std::size_t) r * key_dim + sb * 32 + lane];
+        float amax = fabsf(v);
+#pragma unroll
+        for (int m = 16; m; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
+        const float scale = amax / 127.0f;
+        const float inv = scale > 0.0f ? (127.0f / amax) : 0.0f;
+        const int qi = __float2int_rn(v * inv);
+        const int8_t q = (int8_t) (qi < -127 ? -127 : (qi > 127 ? 127 : qi));
+        unsigned char* dst = pooled + (std::size_t) (base_pool + r) * row_bytes;
+        reinterpret_cast<int8_t*>(dst)[sb * 32 + lane] = q;
+        if (lane == 0) reinterpret_cast<__half*>(dst + key_dim)[sb] = __float2half_rn(scale);
+    }
+}
+
+__global__ void quantize_pooled_f16_k(const float* __restrict__ src, __half* __restrict__ dst, long long n) {
+    for (long long i = (long long) blockIdx.x * kBlock + threadIdx.x; i < n;
+         i += (long long) gridDim.x * kBlock)
+        dst[i] = __float2half_rn(src[i]);
+}
+
+__global__ void quantize_pooled_bf16_k(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst,
+                                       long long n) {
+    for (long long i = (long long) blockIdx.x * kBlock + threadIdx.x; i < n;
+         i += (long long) gridDim.x * kBlock)
+        dst[i] = __float2bfloat16_rn(src[i]);
 }
 
 /// What is left of the group still being filled, back into the layer's store.
@@ -364,7 +434,438 @@ __global__ __launch_bounds__(kBlock) void select_k(const float* __restrict__ sco
     }
 }
 
+/// Fast sm_86 Tensor-Core indexer scorer for 16 heads x 128 dims (FP16, BF16, or Q8_0 pooled keys).
+/// Each warp holds the entire 16x128 query in 32 registers (zero barriers, zero shared memory) and scores
+/// 8 pools simultaneously via 8 mma.sync.m16n8k16 instructions.
+template <int kFmt>
+__global__ __launch_bounds__(256) void score_tc_16x128_k(const float* __restrict__ iq,
+                                                         const float* __restrict__ wgt,
+                                                         const void* __restrict__ pooled,
+                                                         float* __restrict__ score, int pool_stride,
+                                                         int n_tok, int kpool,
+                                                         const int32_t* __restrict__ cnt,
+                                                         int n_live_override) {
+    const int t = (int) blockIdx.y;
+    if (t >= n_tok) return;
+    const int n_live = cnt != nullptr ? (idx_npool(cnt) + idx_nnew(cnt, n_tok, kpool)) : n_live_override;
+    if (n_live <= 0) return;
+
+    const int lane = (int) (threadIdx.x & 31);
+    const int warp = (int) (threadIdx.x >> 5);
+    constexpr int kWarpsPerBlock = 8;
+    const int grp = lane >> 2;   // 0..7
+    const int tid = lane & 3;    // 0..3
+
+    const float w0 = wgt[(std::size_t) t * 16 + grp];
+    const float w1 = wgt[(std::size_t) t * 16 + grp + 8];
+    const float* iq_t = iq + (std::size_t) t * 16 * 128;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    auto pack2 = [](float x0, float x1) -> uint32_t {
+        if constexpr (kFmt == kIdxBF16) {
+            const __nv_bfloat162 b = __floats2bfloat162_rn(x0, x1);
+            return *reinterpret_cast<const uint32_t*>(&b);
+        } else {
+            const __half2 h = __floats2half2_rn(x0, x1);
+            return *reinterpret_cast<const uint32_t*>(&h);
+        }
+    };
+
+    uint32_t a0[8], a1[8], a2[8], a3[8];
+#pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+        const int c0 = ks * 16 + 2 * tid;
+        const int c1 = c0 + 8;
+        const float* r0 = iq_t + (std::size_t) grp * 128;
+        const float* r1 = iq_t + (std::size_t) (grp + 8) * 128;
+        a0[ks] = pack2(r0[c0], r0[c0 + 1]);
+        a1[ks] = pack2(r1[c0], r1[c0 + 1]);
+        a2[ks] = pack2(r0[c1], r0[c1 + 1]);
+        a3[ks] = pack2(r1[c1], r1[c1 + 1]);
+    }
+
+    const int stride_pools = (int) gridDim.x * kWarpsPerBlock * 8;
+    const int start_pool = ((int) blockIdx.x * kWarpsPerBlock + warp) * 8;
+    float* sc_out = score + (std::size_t) t * pool_stride;
+
+    for (int j0 = start_pool; j0 < n_live; j0 += stride_pools) {
+        const int j = j0 + grp;
+        const bool valid = j < n_live;
+        float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+
+        if constexpr (kFmt == kIdxF16 || kFmt == kIdxBF16) {
+            const uint32_t* row = valid ? (reinterpret_cast<const uint32_t*>(pooled) + (std::size_t) j * 64)
+                                        : nullptr;
+#pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                const uint32_t b0 = valid ? row[ks * 8 + tid] : 0u;
+                const uint32_t b1 = valid ? row[ks * 8 + 4 + tid] : 0u;
+                if constexpr (kFmt == kIdxBF16) {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                        : "r"(a0[ks]), "r"(a1[ks]), "r"(a2[ks]), "r"(a3[ks]), "r"(b0), "r"(b1),
+                          "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+                } else {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                        : "r"(a0[ks]), "r"(a1[ks]), "r"(a2[ks]), "r"(a3[ks]), "r"(b0), "r"(b1),
+                          "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+                }
+            }
+        } else {
+            // kIdxQ8: [int8_t q[128] | __half scale[4]] = 136 bytes per pool.
+            constexpr std::size_t kQ8Row = 136;
+            const unsigned char* row_b =
+                valid ? (static_cast<const unsigned char*>(pooled) + (std::size_t) j * kQ8Row) : nullptr;
+            const int8_t* q_ptr = reinterpret_cast<const int8_t*>(row_b);
+            const __half* sc_ptr = valid ? reinterpret_cast<const __half*>(row_b + 128) : nullptr;
+#pragma unroll
+            for (int sb = 0; sb < 4; ++sb) {
+                const float sc = valid ? __half2float(sc_ptr[sb]) : 0.f;
+#pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int ks = sb * 2 + sub;
+                    const int c0 = ks * 16 + 2 * tid;
+                    const int c1 = c0 + 8;
+                    uint32_t b0 = 0u, b1 = 0u;
+                    if (valid) {
+                        const __half2 h0 = __floats2half2_rn((float) q_ptr[c0] * sc, (float) q_ptr[c0 + 1] * sc);
+                        const __half2 h1 = __floats2half2_rn((float) q_ptr[c1] * sc, (float) q_ptr[c1 + 1] * sc);
+                        b0 = *reinterpret_cast<const uint32_t*>(&h0);
+                        b1 = *reinterpret_cast<const uint32_t*>(&h1);
+                    }
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                        : "r"(a0[ks]), "r"(a1[ks]), "r"(a2[ks]), "r"(a3[ks]), "r"(b0), "r"(b1),
+                          "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+                }
+            }
+        }
+
+        float s_even = __fmaf_rn(fmaxf(d0, 0.f), w0, fmaxf(d2, 0.f) * w1);
+        float s_odd  = __fmaf_rn(fmaxf(d1, 0.f), w0, fmaxf(d3, 0.f) * w1);
+        s_even += __shfl_xor_sync(0xffffffffu, s_even, 4);
+        s_even += __shfl_xor_sync(0xffffffffu, s_even, 8);
+        s_even += __shfl_xor_sync(0xffffffffu, s_even, 16);
+        s_odd  += __shfl_xor_sync(0xffffffffu, s_odd, 4);
+        s_odd  += __shfl_xor_sync(0xffffffffu, s_odd, 8);
+        s_odd  += __shfl_xor_sync(0xffffffffu, s_odd, 16);
+        if (grp == 0) {
+            const int je = j0 + 2 * tid;
+            if (je < n_live) sc_out[je] = s_even;
+            if (je + 1 < n_live) sc_out[je + 1] = s_odd;
+        }
+    }
+#else
+    // SIMT fallback for architectures < sm_80.
+    const int warp_id = (int) blockIdx.x * kWarpsPerBlock + warp;
+    const int n_warps = (int) gridDim.x * kWarpsPerBlock;
+    for (int j = warp_id; j < n_live; j += n_warps) {
+        float k4[4];
+        if constexpr (kFmt == kIdxF16) {
+            const __half* row = reinterpret_cast<const __half*>(pooled) + (std::size_t) j * 128 + 4 * lane;
+            for (int r = 0; r < 4; ++r) k4[r] = __half2float(row[r]);
+        } else if constexpr (kFmt == kIdxBF16) {
+            const __nv_bfloat16* row =
+                reinterpret_cast<const __nv_bfloat16*>(pooled) + (std::size_t) j * 128 + 4 * lane;
+            for (int r = 0; r < 4; ++r) k4[r] = __bfloat162float(row[r]);
+        } else {
+            const unsigned char* row = static_cast<const unsigned char*>(pooled) + (std::size_t) j * 136;
+            const float sc = __half2float(reinterpret_cast<const __half*>(row + 128)[lane >> 3]);
+            const int8_t* qp = reinterpret_cast<const int8_t*>(row) + 4 * lane;
+            for (int r = 0; r < 4; ++r) k4[r] = (float) qp[r] * sc;
+        }
+        float total = 0.f;
+        for (int h = 0; h < 16; ++h) {
+            const float* q = iq_t + (std::size_t) h * 128 + 4 * lane;
+            float dot = 0.f;
+            for (int r = 0; r < 4; ++r) dot = __fmaf_rn(q[r], k4[r], dot);
+            for (int m = 16; m; m >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, m);
+            if (lane == 0) total = __fmaf_rn(fmaxf(dot, 0.f), wgt[(std::size_t) t * 16 + h], total);
+        }
+        if (lane == 0) score[(std::size_t) t * pool_stride + j] = total;
+    }
+#endif
+}
+
+/// Fast warp-per-pool FP32 scorer keeping all 16x128 queries in 8 KB shared memory (zero loop barriers).
+__global__ __launch_bounds__(256) void score_fast_f32_16x128_k(const float* __restrict__ iq,
+                                                               const float* __restrict__ wgt,
+                                                               const float* __restrict__ pooled,
+                                                               float* __restrict__ score, int pool_stride,
+                                                               int n_tok, int kpool,
+                                                               const int32_t* __restrict__ cnt,
+                                                               int n_live_override) {
+    const int t = (int) blockIdx.y;
+    if (t >= n_tok) return;
+    const int n_live = cnt != nullptr ? (idx_npool(cnt) + idx_nnew(cnt, n_tok, kpool)) : n_live_override;
+    if (n_live <= 0) return;
+
+    __shared__ float iq_s[16 * 128];
+    __shared__ float w_s[16];
+    const float* iq_t = iq + (std::size_t) t * 16 * 128;
+    for (int i = (int) threadIdx.x; i < 16 * 128; i += 256) iq_s[i] = iq_t[i];
+    if (threadIdx.x < 16) w_s[threadIdx.x] = wgt[(std::size_t) t * 16 + threadIdx.x];
+    __syncthreads();
+
+    const int lane = (int) (threadIdx.x & 31);
+    const int warp = (int) (threadIdx.x >> 5);
+    constexpr int kWarpsPerBlock = 8;
+    const int start = (int) blockIdx.x * kWarpsPerBlock + warp;
+    const int step = (int) gridDim.x * kWarpsPerBlock;
+    float* sc_out = score + (std::size_t) t * pool_stride;
+
+    for (int j = start; j < n_live; j += step) {
+        const float4 kv = reinterpret_cast<const float4*>(pooled + (std::size_t) j * 128)[lane];
+        float total = 0.f;
+#pragma unroll
+        for (int h = 0; h < 16; ++h) {
+            const float4 qv = reinterpret_cast<const float4*>(iq_s + h * 128)[lane];
+            float dot = qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+#pragma unroll
+            for (int m = 16; m; m >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, m);
+            if (lane == 0) total = __fmaf_rn(fmaxf(dot, 0.f), w_s[h], total);
+        }
+        if (lane == 0) sc_out[j] = total;
+    }
+}
+
+/// 3-pass radix histogram top-k select (11 + 11 + 10 bits) with exact index-order tie-breaking
+/// matching `select_k`, replacing 32 binary-search passes with at most 3 scans.
+constexpr int kSelectBlock = 512;
+__global__ __launch_bounds__(kSelectBlock) void select_radix_k(const float* __restrict__ score,
+                                                               int32_t* __restrict__ sel, int pool_stride,
+                                                               int n_sel, int kpool, int n_keep,
+                                                               const int32_t* __restrict__ q_pos,
+                                                               bool select_tail) {
+    const int t = (int) blockIdx.x;
+    const float* sc = score + (std::size_t) t * pool_stride;
+    int32_t* out = sel + (std::size_t) t * n_sel;
+    const int pos = (int) q_pos[t];
+    const int nv = select_tail ? pos / kpool : (pos + 1) / kpool;
+    const int keep = nv < n_keep ? nv : n_keep;
+
+    if (nv <= n_keep) {
+        for (int j = (int) threadIdx.x; j < n_keep * kpool; j += kSelectBlock)
+            out[j] = j < nv * kpool ? j : -1;
+        if (select_tail) {
+            const int n_tail = pos % kpool + 1;
+            const int tail_start = kpool * (pos / kpool);
+            for (int k = (int) threadIdx.x; k < kpool; k += kSelectBlock)
+                out[n_keep * kpool + k] = k < n_tail ? (int32_t) (tail_start + k) : -1;
+        }
+        return;
+    }
+
+    auto key = [](float f) -> uint32_t {
+        const uint32_t u = __float_as_uint(f);
+        return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    };
+
+    __shared__ uint32_t hist[2048];
+    __shared__ uint32_t chunk[64];
+    __shared__ int s_rem;
+    __shared__ int s_shift;
+    __shared__ uint32_t s_cut;
+
+    if (threadIdx.x == 0) {
+        s_rem = keep;
+        s_shift = 0;
+        s_cut = 0u;
+    }
+    __syncthreads();
+
+    // Pick highest bucket with suffix sum >= rem, using 64 chunks of 32 buckets.
+    auto find_bucket = [&](int n_buckets) {
+        const int n_chunks = n_buckets >> 5;
+        if ((int) threadIdx.x < n_chunks) {
+            uint32_t s = 0u;
+            const int base = (int) threadIdx.x * 32;
+#pragma unroll
+            for (int i = 0; i < 32; ++i) s += hist[base + i];
+            chunk[threadIdx.x] = s;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            uint32_t acc = 0u;
+            int hit_chunk = 0;
+            for (int c = n_chunks - 1; c >= 0; --c) {
+                if (acc + chunk[c] >= (uint32_t) s_rem) {
+                    hit_chunk = c;
+                    break;
+                }
+                acc += chunk[c];
+            }
+            int hit_b = hit_chunk * 32;
+            for (int i = 31; i >= 0; --i) {
+                const int b = hit_chunk * 32 + i;
+                if (acc + hist[b] >= (uint32_t) s_rem) {
+                    hit_b = b;
+                    break;
+                }
+                acc += hist[b];
+            }
+            s_rem -= (int) acc;
+            s_cut = (uint32_t) hit_b;
+        }
+        __syncthreads();
+    };
+
+    const int nv4 = nv >> 2;
+    const float4* sc4 = reinterpret_cast<const float4*>(sc);
+
+    // Pass 1: bits 31..21 (2048 buckets)
+    for (int i = (int) threadIdx.x; i < 2048; i += kSelectBlock) hist[i] = 0u;
+    __syncthreads();
+    for (int j4 = (int) threadIdx.x; j4 < nv4; j4 += kSelectBlock) {
+        const float4 v = sc4[j4];
+        atomicAdd(&hist[key(v.x) >> 21], 1u);
+        atomicAdd(&hist[key(v.y) >> 21], 1u);
+        atomicAdd(&hist[key(v.z) >> 21], 1u);
+        atomicAdd(&hist[key(v.w) >> 21], 1u);
+    }
+    for (int j = (nv4 << 2) + (int) threadIdx.x; j < nv; j += kSelectBlock)
+        atomicAdd(&hist[key(sc[j]) >> 21], 1u);
+    __syncthreads();
+    find_bucket(2048);
+    const uint32_t b1 = s_cut;
+    if (hist[b1] == 1u) {
+        if (threadIdx.x == 0) { s_shift = 21; s_cut = b1; }
+        __syncthreads();
+    } else {
+        // Pass 2: bits 20..10 (2048 buckets)
+        for (int i = (int) threadIdx.x; i < 2048; i += kSelectBlock) hist[i] = 0u;
+        __syncthreads();
+        for (int j4 = (int) threadIdx.x; j4 < nv4; j4 += kSelectBlock) {
+            const float4 v = sc4[j4];
+            const uint32_t k0 = key(v.x), k1 = key(v.y), k2 = key(v.z), k3 = key(v.w);
+            if ((k0 >> 21) == b1) atomicAdd(&hist[(k0 >> 10) & 0x7FFu], 1u);
+            if ((k1 >> 21) == b1) atomicAdd(&hist[(k1 >> 10) & 0x7FFu], 1u);
+            if ((k2 >> 21) == b1) atomicAdd(&hist[(k2 >> 10) & 0x7FFu], 1u);
+            if ((k3 >> 21) == b1) atomicAdd(&hist[(k3 >> 10) & 0x7FFu], 1u);
+        }
+        for (int j = (nv4 << 2) + (int) threadIdx.x; j < nv; j += kSelectBlock) {
+            const uint32_t k = key(sc[j]);
+            if ((k >> 21) == b1) atomicAdd(&hist[(k >> 10) & 0x7FFu], 1u);
+        }
+        __syncthreads();
+        find_bucket(2048);
+        const uint32_t b2 = s_cut;
+        const uint32_t p2 = (b1 << 11) | b2;
+        if (hist[b2] == 1u) {
+            if (threadIdx.x == 0) { s_shift = 10; s_cut = p2; }
+            __syncthreads();
+        } else {
+            // Pass 3: bits 9..0 (1024 buckets)
+            for (int i = (int) threadIdx.x; i < 1024; i += kSelectBlock) hist[i] = 0u;
+            __syncthreads();
+            for (int j4 = (int) threadIdx.x; j4 < nv4; j4 += kSelectBlock) {
+                const float4 v = sc4[j4];
+                const uint32_t k0 = key(v.x), k1 = key(v.y), k2 = key(v.z), k3 = key(v.w);
+                if ((k0 >> 10) == p2) atomicAdd(&hist[k0 & 0x3FFu], 1u);
+                if ((k1 >> 10) == p2) atomicAdd(&hist[k1 & 0x3FFu], 1u);
+                if ((k2 >> 10) == p2) atomicAdd(&hist[k2 & 0x3FFu], 1u);
+                if ((k3 >> 10) == p2) atomicAdd(&hist[k3 & 0x3FFu], 1u);
+            }
+            for (int j = (nv4 << 2) + (int) threadIdx.x; j < nv; j += kSelectBlock) {
+                const uint32_t k = key(sc[j]);
+                if ((k >> 10) == p2) atomicAdd(&hist[k & 0x3FFu], 1u);
+            }
+            __syncthreads();
+            find_bucket(1024);
+            if (threadIdx.x == 0) { s_shift = 0; s_cut = (p2 << 10) | s_cut; }
+            __syncthreads();
+        }
+    }
+
+    const int shift = s_shift;
+    const uint32_t cut = s_cut;
+
+    __shared__ int ab[kSelectBlock], eq[kSelectBlock];
+    __shared__ int cnt_s;
+    const int span = (nv + kSelectBlock - 1) / kSelectBlock;
+    const int jlo = (int) threadIdx.x * span;
+    const int jhi = min(nv, jlo + span);
+    {
+        int na = 0, ne = 0;
+        for (int j = jlo; j < jhi; ++j) {
+            const uint32_t k = key(sc[j]) >> shift;
+            if (k > cut) ++na;
+            else if (k == cut) ++ne;
+        }
+        ab[threadIdx.x] = na;
+        eq[threadIdx.x] = ne;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int sa = 0, se = 0;
+        for (int i = 0; i < kSelectBlock; ++i) {
+            const int na = ab[i], ne = eq[i];
+            ab[i] = sa;
+            eq[i] = se;
+            sa += na;
+            se += ne;
+        }
+        cnt_s = sa;
+    }
+    __syncthreads();
+    {
+        const int need_eq = keep - cnt_s;
+        int at = ab[threadIdx.x] + min(eq[threadIdx.x], need_eq > 0 ? need_eq : 0);
+        int erank = eq[threadIdx.x];
+        for (int j = jlo; j < jhi; ++j) {
+            const uint32_t k = key(sc[j]) >> shift;
+            bool take = false;
+            if (k > cut) take = true;
+            else if (k == cut) {
+                take = erank < need_eq;
+                ++erank;
+            }
+            if (take && at < keep) {
+                for (int kk = 0; kk < kpool; ++kk) out[at * kpool + kk] = (int32_t) (kpool * j + kk);
+                ++at;
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int s = keep * kpool + (int) threadIdx.x; s < n_keep * kpool; s += kSelectBlock) out[s] = -1;
+    if (select_tail) {
+        const int n_tail = pos % kpool + 1;
+        const int tail_start = kpool * (pos / kpool);
+        for (int k = (int) threadIdx.x; k < kpool; k += kSelectBlock)
+            out[n_keep * kpool + k] = k < n_tail ? (int32_t) (tail_start + k) : -1;
+    }
+}
+
+bool fast_indexer_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_FAST_INDEXER");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 }  // namespace
+
+int indexer_format_default() {
+    static const int fmt = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_INDEXER_FMT");
+        if (v == nullptr || v[0] == '\0') return (int) kIdxF16;
+        if (std::strcmp(v, "f32") == 0 || std::strcmp(v, "fp32") == 0) return (int) kIdxF32;
+        if (std::strcmp(v, "f16") == 0 || std::strcmp(v, "fp16") == 0) return (int) kIdxF16;
+        if (std::strcmp(v, "bf16") == 0) return (int) kIdxBF16;
+        if (std::strcmp(v, "q8") == 0 || std::strcmp(v, "q8_0") == 0) return (int) kIdxQ8;
+        return (int) kIdxF16;
+    }();
+    return fmt;
+}
 
 IndexerCache::~IndexerCache() {
     for (void* p : pooled) cudaFree(p);
@@ -373,17 +874,26 @@ IndexerCache::~IndexerCache() {
     if (counters != nullptr) cudaFree(counters);
 }
 
-std::size_t indexer_cache_bytes(int n_layers, int key_dim, int kpool, int max_tokens) {
+std::size_t indexer_cache_bytes(int n_layers, int key_dim, int kpool, int max_tokens, int format) {
     const std::size_t max_pool = (std::size_t) ((max_tokens + kpool - 1) / kpool) + 1;
     return (std::size_t) n_layers *
-           (max_pool * (std::size_t) key_dim * sizeof(float) +
+           (max_pool * indexer_pool_row_bytes(key_dim, format) +
             (std::size_t) 2 * key_dim * kpool * sizeof(float));
 }
 
 bool indexer_cache_init(IndexerCache& c, const std::vector<int32_t>& block_has_indexer, int key_dim,
                         int kpool, int max_tokens, std::string& err) {
+    return indexer_cache_init(c, block_has_indexer, key_dim, kpool, max_tokens, indexer_format_default(), err);
+}
+
+bool indexer_cache_init(IndexerCache& c, const std::vector<int32_t>& block_has_indexer, int key_dim,
+                        int kpool, int max_tokens, int format, std::string& err) {
     if (key_dim <= 0 || kpool <= 0 || max_tokens <= 0) {
         err = "indexer_cache_init: positive extents";
+        return false;
+    }
+    if (format == kIdxQ8 && (key_dim % 32) != 0) {
+        err = "indexer_cache_init: Q8_0 requires key_dim divisible by 32";
         return false;
     }
     c.ids.assign(block_has_indexer.size(), -1);
@@ -393,11 +903,13 @@ bool indexer_cache_init(IndexerCache& c, const std::vector<int32_t>& block_has_i
     c.n_layers = n;
     c.key_dim = key_dim;
     c.kpool = kpool;
+    c.format = format;
     c.max_pool = (max_tokens + kpool - 1) / kpool + 1;
     c.n_pool = 0;
     c.carry = 0;
     c.pooled.assign((std::size_t) n, nullptr);
     c.vg.assign((std::size_t) n, nullptr);
+    const std::size_t row_bytes = indexer_pool_row_bytes(key_dim, format);
     // Allocated and ZEROED before anything captures, like the epoch arena in patch 03: a counter a graph
     // reads has to exist and be sane at capture time, not just at replay time.
     if (cudaMalloc(&c.counters, 2 * sizeof(int32_t)) != cudaSuccess ||
@@ -407,18 +919,77 @@ bool indexer_cache_init(IndexerCache& c, const std::vector<int32_t>& block_has_i
         return false;
     }
     for (int i = 0; i < n; ++i) {
-        if (cudaMalloc(&c.pooled[(std::size_t) i],
-                       (std::size_t) c.max_pool * key_dim * sizeof(float)) != cudaSuccess ||
+        if (cudaMalloc(&c.pooled[(std::size_t) i], (std::size_t) c.max_pool * row_bytes) != cudaSuccess ||
             cudaMalloc(&c.vg[(std::size_t) i],
                        (std::size_t) 2 * key_dim * kpool * sizeof(float)) != cudaSuccess) {
             cudaGetLastError();
             err = "indexer_cache_init: no room for the pooled keys (" +
-                  std::to_string(indexer_cache_bytes(n, key_dim, kpool, max_tokens) / (1024 * 1024)) +
+                  std::to_string(indexer_cache_bytes(n, key_dim, kpool, max_tokens, format) / (1024 * 1024)) +
                   " MiB for " + std::to_string(n) + " sparse blocks)";
             return false;
         }
     }
     return true;
+}
+
+void indexer_quantize_pooled(const float* src_f32, void* dst_pooled, int key_dim, int n_pools,
+                             int format, void* stream) {
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const long long total = (long long) key_dim * n_pools;
+    if (format == kIdxF32) {
+        cudaMemcpyAsync(dst_pooled, src_f32, (std::size_t) total * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    } else if (format == kIdxF16) {
+        quantize_pooled_f16_k<<<grid_for(total), kBlock, 0, s>>>(src_f32, static_cast<__half*>(dst_pooled), total);
+    } else if (format == kIdxBF16) {
+        quantize_pooled_bf16_k<<<grid_for(total), kBlock, 0, s>>>(src_f32, static_cast<__nv_bfloat16*>(dst_pooled), total);
+    } else if (format == kIdxQ8) {
+        const int total_sb = n_pools * (key_dim >> 5);
+        const int blocks = std::max(1, std::min(4096, (total_sb + 7) / 8));
+        commit_pooled_q8_k<<<blocks, 256, 0, s>>>(src_f32, static_cast<unsigned char*>(dst_pooled), key_dim,
+                                                  n_pools, 0, 1, nullptr);
+    }
+}
+
+void indexer_score_and_select(const float* iqr, const float* wgt, const void* pooled, int format,
+                              float* score, int32_t* sel_cells, int pool_stride, int n_live, int n_tok,
+                              int kpool, int n_top, int n_sel, const int32_t* q_pos, bool select_tail,
+                              bool use_fast, void* stream) {
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const int sms = std::max(1, idx_sm_count());
+    const int target_blocks = std::max(4 * sms, n_tok);
+    const int score_blocks = std::max(1, std::min((pool_stride + 63) / 64, (target_blocks + n_tok - 1) / n_tok));
+    dim3 g((unsigned) score_blocks, (unsigned) n_tok);
+    if (use_fast) {
+        if (format == kIdxF16) {
+            score_tc_16x128_k<kIdxF16><<<g, 256, 0, s>>>(iqr, wgt, pooled, score, pool_stride, n_tok, kpool,
+                                                         nullptr, n_live);
+        } else if (format == kIdxBF16) {
+            score_tc_16x128_k<kIdxBF16><<<g, 256, 0, s>>>(iqr, wgt, pooled, score, pool_stride, n_tok, kpool,
+                                                          nullptr, n_live);
+        } else if (format == kIdxQ8) {
+            score_tc_16x128_k<kIdxQ8><<<g, 256, 0, s>>>(iqr, wgt, pooled, score, pool_stride, n_tok, kpool,
+                                                        nullptr, n_live);
+        } else {
+            score_fast_f32_16x128_k<<<g, 256, 0, s>>>(iqr, wgt, static_cast<const float*>(pooled), score,
+                                                      pool_stride, n_tok, kpool, nullptr, n_live);
+        }
+        select_radix_k<<<n_tok, kSelectBlock, 0, s>>>(score, sel_cells, pool_stride, n_sel, kpool, n_top, q_pos,
+                                                      select_tail);
+    } else {
+        // Legacy F32 baseline path (uses a temporary counters pair if needed, here we use score_k via device cnt).
+        int32_t* d_cnt = nullptr;
+        cudaMalloc(&d_cnt, 2 * sizeof(int32_t));
+        const int32_t pair[2] = {0, n_live};
+        cudaMemcpyAsync(d_cnt, pair, sizeof pair, cudaMemcpyHostToDevice, s);
+        const int old_blocks = std::max(1, std::min(2 * sms, pool_stride));
+        dim3 g_old((unsigned) old_blocks, (unsigned) n_tok);
+        score_k<16, 128><<<g_old, 128, 0, s>>>(iqr, wgt, static_cast<const float*>(pooled), score, pool_stride,
+                                               n_tok, kpool, d_cnt);
+        select_k<<<n_tok, kBlock, 0, s>>>(score, sel_cells, pool_stride, n_sel, kpool, n_top, q_pos,
+                                          select_tail, false);
+        cudaStreamSynchronize(s);
+        cudaFree(d_cnt);
+    }
 }
 
 void indexer_commit_device(IndexerCache& c,const RoundVerdict* verdict,void* stream) {
@@ -578,8 +1149,21 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     pool_pos<<<grid_for(max_new), kBlock, 0, s>>>(ppos, kp, max_new, n_tok, cnt);
     // Rotate only the tail of the 128-channel head.
     rope_norm_head_tail(praw, pstage, kd, n_rot, 1, max_new, ppos, freq_base, stream, image);
-    commit_pooled_k<<<grid_for((long long)kd * max_new), kBlock, 0, s>>>(
-        pstage, (float*)c.pooled[(std::size_t)layer], kd, max_new, n_tok, kp, cnt);
+    if (c.format == kIdxF16) {
+        commit_pooled_f16_k<<<grid_for((long long) kd * max_new), kBlock, 0, s>>>(
+            pstage, static_cast<__half*>(c.pooled[(std::size_t) layer]), kd, max_new, n_tok, kp, cnt);
+    } else if (c.format == kIdxBF16) {
+        commit_pooled_bf16_k<<<grid_for((long long) kd * max_new), kBlock, 0, s>>>(
+            pstage, static_cast<__nv_bfloat16*>(c.pooled[(std::size_t) layer]), kd, max_new, n_tok, kp, cnt);
+    } else if (c.format == kIdxQ8) {
+        const int total_sb = max_new * (kd >> 5);
+        const int blocks = std::max(1, std::min(4096, (total_sb + 7) / 8));
+        commit_pooled_q8_k<<<blocks, 256, 0, s>>>(
+            pstage, static_cast<unsigned char*>(c.pooled[(std::size_t) layer]), kd, max_new, n_tok, kp, cnt);
+    } else {
+        commit_pooled_f32_k<<<grid_for((long long) kd * max_new), kBlock, 0, s>>>(
+            pstage, static_cast<float*>(c.pooled[(std::size_t) layer]), kd, max_new, n_tok, kp, cnt);
+    }
     carry_store_k<<<grid_for((long long) 2 * kd * kp), kBlock, 0, s>>>(vgs, (float*) c.vg[(std::size_t) layer],
                                                                       kd, kp, n_tok, cnt);
     // The caller advances both counters once for all layers; this one only writes its own rows.
@@ -599,17 +1183,44 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
 
     if (heads != 16 || kd != 128)
         throw std::invalid_argument("indexer_select: the score kernel is specialised for 16 heads of 128");
-    // Grid-stride over the live pool count read on device.
-    const int score_blocks = std::min(2 * idx_sm_count(), c.max_pool);
-    dim3 g((unsigned) (score_blocks > 0 ? score_blocks : 1), (unsigned) n_tok);
-    if (reference)
-        reference_score_k<16, 128><<<g, 128, 0, s>>>(iqr, wgt, (const float*)c.pooled[layer], score, c.max_pool,
-                                                     kp, q_pos, plan.n_top, plan.select_tail);
-    else
-        score_k<16, 128><<<g, 128, 0, s>>>(iqr, wgt, (const float*)c.pooled[(std::size_t)layer], score,
-                                           c.max_pool, n_tok, kp, cnt);
-    select_k<<<n_tok, kBlock, 0, s>>>(score, sel_cells, c.max_pool, plan.n_sel, kp, plan.n_top, q_pos,
-                                      plan.select_tail, reference);
+    // Grid-stride over the live pool count read on device (fixed grid for CUDA Graph replay).
+    const int sms = std::max(1, idx_sm_count());
+    const bool fast_idx = fast_indexer_enabled() && !reference;
+    if (fast_idx) {
+        const int target_blocks = std::max(4 * sms, n_tok);
+        const int score_blocks =
+            std::max(1, std::min((c.max_pool + 63) / 64, (target_blocks + n_tok - 1) / n_tok));
+        dim3 g((unsigned) score_blocks, (unsigned) n_tok);
+        if (c.format == kIdxF16) {
+            score_tc_16x128_k<kIdxF16><<<g, 256, 0, s>>>(iqr, wgt, c.pooled[(std::size_t) layer], score,
+                                                         c.max_pool, n_tok, kp, cnt, 0);
+        } else if (c.format == kIdxBF16) {
+            score_tc_16x128_k<kIdxBF16><<<g, 256, 0, s>>>(iqr, wgt, c.pooled[(std::size_t) layer], score,
+                                                          c.max_pool, n_tok, kp, cnt, 0);
+        } else if (c.format == kIdxQ8) {
+            score_tc_16x128_k<kIdxQ8><<<g, 256, 0, s>>>(iqr, wgt, c.pooled[(std::size_t) layer], score,
+                                                        c.max_pool, n_tok, kp, cnt, 0);
+        } else {
+            score_fast_f32_16x128_k<<<g, 256, 0, s>>>(
+                iqr, wgt, static_cast<const float*>(c.pooled[(std::size_t) layer]), score, c.max_pool,
+                n_tok, kp, cnt, 0);
+        }
+        select_radix_k<<<n_tok, kSelectBlock, 0, s>>>(score, sel_cells, c.max_pool, plan.n_sel, kp, plan.n_top,
+                                                      q_pos, plan.select_tail);
+    } else {
+        if (c.format != kIdxF32)
+            throw std::invalid_argument("indexer_select: legacy scorer requires STRATA_HY4_FLASH_INDEXER_FMT=f32");
+        const int score_blocks = std::min(2 * sms, c.max_pool);
+        dim3 g((unsigned) (score_blocks > 0 ? score_blocks : 1), (unsigned) n_tok);
+        if (reference)
+            reference_score_k<16, 128><<<g, 128, 0, s>>>(iqr, wgt, (const float*) c.pooled[layer], score, c.max_pool,
+                                                         kp, q_pos, plan.n_top, plan.select_tail);
+        else
+            score_k<16, 128><<<g, 128, 0, s>>>(iqr, wgt, (const float*) c.pooled[(std::size_t) layer], score,
+                                               c.max_pool, n_tok, kp, cnt);
+        select_k<<<n_tok, kBlock, 0, s>>>(score, sel_cells, c.max_pool, plan.n_sel, kp, plan.n_top, q_pos,
+                                          plan.select_tail, reference);
+    }
 }
 
 bool indexer_restore_window(IndexerCache& c, const std::vector<void*>& windows, int win_start, int end_pos,

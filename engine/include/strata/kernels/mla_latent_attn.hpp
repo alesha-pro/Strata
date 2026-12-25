@@ -76,6 +76,8 @@ struct MlaLatentArgs {
     const int* kv_pos = nullptr;          // [slot] absolute position of each slot (device)
     const int* q_pos = nullptr;           // [token] absolute position of each query (device)
     int window = 0;                       // sliding window (0 = off)
+    int ring_mask = 0;                    // >0: power-of-2 ring mask (ring_cap - 1); physical slot = logical & ring_mask
+    bool kv_pos_linear = false;           // true when kv_pos[j] == j: enables O(window) direct SWA start without O(ctx) scan
     bool n_kv_cap_by_qpos = false;        // n_kv(t) = min(n_kv(t), q_pos[t] + 1)   (verify windows that must equal one-token calls; needs q_pos)
     const uint32_t* sel_mask = nullptr;   // optional per-token bitmask over slots [token][mask_words] (bit set = selectable); combines with every other rule
     int mask_words = 0;
@@ -118,7 +120,7 @@ struct MlaLatentPlan {
 cudaError_t mla_latent_plan(const MlaLatentArgs& a, MlaLatentPlan* plan);
 
 // The chunk count the planner picks for a 512 + 64 geometry (callers that size their own scratch, like the Hy4 adapter, use it).
-int mla_latent_suggest_splits(int n_head, int n_tok, int max_kv, MlaCacheType type, MlaPrecision precision, bool bit_exact_per_query);
+int mla_latent_suggest_splits(int n_head, int n_tok, int max_kv, MlaCacheType type, MlaPrecision precision, bool bit_exact_per_query, int window = 0);
 
 // Full attention: partial kernel + merge (for n_split == 1 the partial kernel writes the final result directly).  `out` required.
 cudaError_t mla_latent_attn(const MlaLatentArgs& a, cudaStream_t stream);

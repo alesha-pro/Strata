@@ -26,16 +26,35 @@ struct IndexerWeights {
     const float* ape = nullptr;            ///< [key_dim, kpool]
 };
 
+/// Storage format for cached pooled indexer keys (`IndexerCache::pooled`).
+enum IndexerFormat : int {
+    kIdxF32 = 0,   ///< FP32 (512 bytes/pool at key_dim=128)
+    kIdxF16 = 1,   ///< FP16 (256 bytes/pool, native sm_86 m16n8k16 TC)
+    kIdxBF16 = 2,  ///< BF16 (256 bytes/pool, native sm_86 m16n8k16 TC)
+    kIdxQ8 = 3,    ///< Q8_0 per-32 scaled (136 bytes/pool at key_dim=128)
+};
+
+/// Bytes per pooled key row for `key_dim` and `format`.
+inline std::size_t indexer_pool_row_bytes(int key_dim, int format) {
+    if (format == kIdxF16 || format == kIdxBF16) return (std::size_t) key_dim * 2;
+    if (format == kIdxQ8) return (std::size_t) key_dim + (std::size_t) (key_dim / 32) * 2;
+    return (std::size_t) key_dim * sizeof(float);
+}
+
+/// STRATA_HY4_FLASH_INDEXER_FMT=f16|bf16|q8|f32 (default f16).
+int indexer_format_default();
+
 /// Cache completed pooled keys and the rows of the incomplete group.
 struct IndexerCache {
     int n_layers = 0, key_dim = 0, kpool = 0, max_pool = 0;
+    int format = kIdxF16;  ///< IndexerFormat of `pooled` rows
     int n_pool = 0;   ///< complete pools, all layers in step
     int carry = 0;    ///< rows of the in-flight group in `vg`, 0..kpool-1
     /// Absolute position of the next token expected by the indexer.
     int valid_pos = 0;
     /// Keep carry and pooled-key count on device for CUDA graph replay.
     void* counters = nullptr;   ///< device int2, {carry, n_pool}
-    std::vector<void*> pooled;  ///< per layer, device [key_dim, max_pool] f32
+    std::vector<void*> pooled;  ///< per layer, device [max_pool] rows of indexer_pool_row_bytes(key_dim, format)
     std::vector<void*> vg;      ///< per layer, device [2 * key_dim, kpool] f32, value then gate
     // Last speculative window's unpooled rows, including its incoming carry.
     // Small per-layer buffers make any accepted prefix reversible across pool boundaries.
@@ -51,6 +70,8 @@ struct IndexerCache {
 
 bool indexer_cache_init(IndexerCache& c, const std::vector<int32_t>& block_has_indexer, int key_dim,
                         int kpool, int max_tokens, std::string& err);
+bool indexer_cache_init(IndexerCache& c, const std::vector<int32_t>& block_has_indexer, int key_dim,
+                        int kpool, int max_tokens, int format, std::string& err);
 
 /// Restore the indexer to the requested sequence position.
 bool indexer_cache_rewind(IndexerCache& c, int pos);
@@ -60,7 +81,16 @@ bool indexer_cache_rewind(IndexerCache& c, int pos);
 void indexer_commit_device(IndexerCache& c,const struct RoundVerdict* verdict,void* stream);
 void indexer_commit_loop(IndexerCache& c,const struct RoundVerdict* verdict,const struct DeviceLoopState* state,int rows,void* stream);
 
-std::size_t indexer_cache_bytes(int n_layers, int key_dim, int kpool, int max_tokens);
+std::size_t indexer_cache_bytes(int n_layers, int key_dim, int kpool, int max_tokens,
+                                int format = kIdxF32);
+
+/// Direct helpers for benchmarking and quality-gate testing of pooled-key formats, TC scoring, and radix select.
+void indexer_quantize_pooled(const float* src_f32, void* dst_pooled, int key_dim, int n_pools,
+                             int format, void* stream);
+void indexer_score_and_select(const float* iqr, const float* wgt, const void* pooled, int format,
+                              float* score, int32_t* sel_cells, int pool_stride, int n_live, int n_tok,
+                              int kpool, int n_top, int n_sel, const int32_t* q_pos, bool select_tail,
+                              bool use_fast, void* stream);
 
 /// Describe the sparse selection for the token range starting at base_pos.
 struct IndexerPlan {

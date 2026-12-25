@@ -70,7 +70,7 @@ std::size_t mla_absorb_scratch_bytes(int nope, int n_tok, int n_head);
 
 /// Score visible keys with the per-head sink, reduce the latent values and apply the value projection.
 std::size_t mla_attention_scratch_bytes(int kv_lora, int v_head, int n_head, int n_tok, int n_kv,
-                                       int max_sel = 0, bool per_query = false);
+                                       int max_sel = 0, bool per_query = false, int causal_window = 0);
 
 /// `kv_cmpr` and `k_pe` are the cache's rows in `kv_format` (a KvFormat, kv_cache.hpp): F32, F16, or a Q8_0
 /// latent with an F16 rope key. A `bool` still means F32 / F16 (KvCache::fp16).
@@ -86,7 +86,13 @@ void mla_attention(const float* q_absorbed, const float* q_pe, const void* kv_cm
                    const int32_t* sel = nullptr, int n_sel = 0, int max_sel = 0,
                    /// See `MlaPerQuery`. Then `n_kv` is only the largest of the per-query counts and
                    /// `d_n_kv` is unused; the scratch must come from the `per_query` sizing.
-                   const MlaPerQuery* per_query = nullptr);
+                   const MlaPerQuery* per_query = nullptr,
+                   /// Circular SWA ring mask (`ring_cap - 1`, power of 2 - 1), or 0 for linear addressing.
+                   int ring_mask = 0,
+                   /// True when `kv_pos[j] == j` (enables O(W) direct SWA start without O(ctx) scan).
+                   bool kv_pos_linear = false,
+                   /// True when `sel` already contains direct cache slot indices (e.g. gathered tiered DSA staging).
+                   bool sel_is_slots = false);
 
 /// Apply the attention gate, output projection and post-attention normalization.
 std::size_t mla_output_scratch_bytes(int n_embd, int attn_width, int n_tok);

@@ -2783,7 +2783,8 @@ std::array<std::size_t,Scratch::kCount> prefill_workspace_plan(Gguf& gg, const G
         take(Scratch::kProjSc,mla_project_scratch_bytes(d,qr,kr,qh,rot,h,nt));
         take(Scratch::kAbsorbSc,mla_absorb_scratch_bytes(qh-rot,nt,h));
         take(Scratch::kAbsorbed,4ull*kr*nt*h);
-        take(Scratch::kAttnSc,mla_attention_scratch_bytes(kr,vh,h,nt,kv_stride,sel));
+        const int win=l.attention==Attention::Sliding?g.sliding_window:0;
+        take(Scratch::kAttnSc,mla_attention_scratch_bytes(kr,vh,h,nt,kv_stride,sel,false,win));
         take(Scratch::kKqv,4ull*vh*h*nt);take(Scratch::kOutSc,mla_output_scratch_bytes(d,vh*h,nt));
         if(sel>0 && g.idx_kpool>0){
             const int max_nsel=g.idx_top_k+g.idx_kpool;
@@ -4124,7 +4125,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             if(!wk.slices.complete)need+=layer_major_on()?layer_bytes:layer_bytes/8; // whole layer or <=64-expert ring
             if(!wk.idx && g.idx_kpool>0){
                 int sparse=0;for(const auto& l:g.layers)if(l.attention!=Attention::Sliding)++sparse;
-                need+=(std::size_t)sparse*g.idx_key_dim*4*((kv_stride+g.idx_kpool-1)/g.idx_kpool+1+2*g.idx_kpool);
+                need+=indexer_cache_bytes(sparse,g.idx_key_dim,g.idx_kpool,(int)kv_stride,indexer_format_default());
             }
             if(async_option)for(int il=0;il<n_blocks;++il)if(g.layers[il].engram_table>=0){
                 const std::size_t rows=(std::size_t)g.engram_heads*g.engram_head_dim*ct*4,valid=(std::size_t)g.engram_heads*ct*4;
@@ -5015,11 +5016,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // token is a buffer that moves, and a captured graph holds the pointer it saw.
         S at_sc = sc_pool.get(Scratch::kAttnSc,
                               std::max(mla_attention_scratch_bytes(kv_lora, v_head, n_head, nt, kv_stride,
-                                                                   max_sel),
+                                                                   max_sel, false, window),
                                        pq_merged ? mla_attention_scratch_bytes(kv_lora, v_head, n_head, nt,
-                                                                               kv_stride, max_sel, true)
+                                                                               kv_stride, max_sel, true, window)
                                        : per_query ? mla_attention_scratch_bytes(kv_lora, v_head, n_head, 1,
-                                                                                 kv_stride, max_sel)
+                                                                                 kv_stride, max_sel, false, window)
                                                    : (std::size_t) 0));
         S kqv = sc_pool.get(Scratch::kKqv, (std::size_t) v_head * n_head * nt * 4);
         S o_sc = sc_pool.get(Scratch::kOutSc, mla_output_scratch_bytes(n_embd, v_head * n_head, nt));
@@ -5188,12 +5189,40 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             }
         }
         probe("the indexer");
+        int attn_ring_mask = 0;
+        bool attn_kv_pos_linear = false;
+        bool attn_sel_is_slots = false;
+        int attn_kv_stride = kv_stride;
+        int attn_n_kv = n_kv;
+        const int32_t* attn_d_n_kv = opt.cache != nullptr ? d_len.as<int32_t>() + 1 : nullptr;
+        const int32_t* attn_sel = sel;
+        const int32_t* attn_kv_pos = kv_pos;
+        if (opt.cache != nullptr) {
+            KvAttnView kv_view{};
+            if (!kv_cache_prepare_attn(*opt.cache, il, nt, pq_merged ? (base_pos + nt) : n_kv,
+                                       (pq_merged || per_query) ? nullptr : attn_d_n_kv,
+                                       sel, n_sel, kv_view, err, stream))
+                return false;
+            keys = kv_view.kv_cmpr;
+            keys_pe = kv_view.k_pe;
+            attn_sel = kv_view.sel;
+            attn_ring_mask = kv_view.ring_mask;
+            attn_kv_pos_linear = kv_view.kv_pos_linear || (window > 0);
+            attn_sel_is_slots = kv_view.gathered;
+            if (kv_view.gathered) {
+                attn_kv_stride = kv_view.kv_stride;
+                attn_n_kv = kv_view.n_kv;
+                attn_d_n_kv = nullptr;
+                attn_kv_pos = nullptr;
+            }
+        }
         if (pq_merged) {
             // Every query's own count comes from pq_meta; n_kv is the largest of them.
             mla_attention(absorbed.as<float>(), pj.q_pe, keys, keys_pe, keys_format, sinks.as<float>(), vb.p,
-                          vb.type, kv_lora, n_rot, v_head, n_head, nt, base_pos + nt, d_pos.as<int32_t>(), kv_pos,
-                          window, 1.0f / std::sqrt((float) qk_head), kqv.as<float>(), at_sc.p, stream, kv_stride,
-                          nullptr, sel, n_sel, max_sel, &pq_meta);
+                          vb.type, kv_lora, n_rot, v_head, n_head, nt, attn_sel_is_slots ? attn_n_kv : (base_pos + nt),
+                          d_pos.as<int32_t>(), attn_kv_pos, window, 1.0f / std::sqrt((float) qk_head),
+                          kqv.as<float>(), at_sc.p, stream, attn_kv_stride, nullptr, attn_sel, n_sel, max_sel,
+                          &pq_meta, attn_ring_mask, attn_kv_pos_linear, attn_sel_is_slots);
         } else if (per_query) {
             // Query j as the decode step at base_pos + j: the host n_kv is what that step's device count
             // holds (len + 1), so passing it with no device count gives the kernel the same partition.
@@ -5201,15 +5230,18 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 mla_attention(absorbed.as<float>() + (std::size_t) j * kv_lora * n_head,
                               pj.q_pe + (std::size_t) j * n_rot * n_head, keys, keys_pe, keys_format,
                               sinks.as<float>(), vb.p, vb.type, kv_lora, n_rot, v_head, n_head, 1,
-                              base_pos + j + 1, d_pos.as<int32_t>() + j, kv_pos, window,
-                              1.0f / std::sqrt((float) qk_head),
-                              kqv.as<float>() + (std::size_t) j * v_head * n_head, at_sc.p, stream, kv_stride,
-                              nullptr, sel != nullptr ? sel + (std::size_t) j * n_sel : nullptr, n_sel, max_sel);
+                              attn_sel_is_slots ? attn_n_kv : (base_pos + j + 1), d_pos.as<int32_t>() + j,
+                              attn_kv_pos, window, 1.0f / std::sqrt((float) qk_head),
+                              kqv.as<float>() + (std::size_t) j * v_head * n_head, at_sc.p, stream,
+                              attn_kv_stride, nullptr,
+                              attn_sel != nullptr ? attn_sel + (std::size_t) j * n_sel : nullptr, n_sel,
+                              max_sel, nullptr, attn_ring_mask, attn_kv_pos_linear, attn_sel_is_slots);
         } else {
-        mla_attention(absorbed.as<float>(), pj.q_pe, keys, keys_pe, keys_format, sinks.as<float>(), vb.p, vb.type, kv_lora,
-                      n_rot, v_head, n_head, nt, n_kv, d_pos.as<int32_t>(), kv_pos, window,
-                      1.0f / std::sqrt((float) qk_head), kqv.as<float>(), at_sc.p, stream, kv_stride,
-                      opt.cache != nullptr ? d_len.as<int32_t>() + 1 : nullptr, sel, n_sel, max_sel);
+            mla_attention(absorbed.as<float>(), pj.q_pe, keys, keys_pe, keys_format, sinks.as<float>(), vb.p,
+                          vb.type, kv_lora, n_rot, v_head, n_head, nt, attn_n_kv, d_pos.as<int32_t>(),
+                          attn_kv_pos, window, 1.0f / std::sqrt((float) qk_head), kqv.as<float>(), at_sc.p,
+                          stream, attn_kv_stride, attn_d_n_kv, attn_sel, n_sel, max_sel, nullptr,
+                          attn_ring_mask, attn_kv_pos_linear, attn_sel_is_slots);
         }
         probe("mla_attention");
         // Optionally compare per-query intermediate attention values against a reference.
@@ -6167,8 +6199,9 @@ bool dfly_indexer_snapshot(const DenseResidency& res, std::vector<unsigned char>
     }
     put(dev, sizeof dev);
     std::vector<unsigned char> tmp;
+    const std::size_t pool_row_bytes = indexer_pool_row_bytes(c.key_dim, c.format);
     for (int l = 0; l < c.n_layers; ++l) {
-        const std::size_t pb = (std::size_t) c.n_pool * c.key_dim * 4, vb = (std::size_t) c.carry * 2 * c.key_dim * 4;
+        const std::size_t pb = (std::size_t) c.n_pool * pool_row_bytes, vb = (std::size_t) c.carry * 2 * c.key_dim * 4;
         tmp.resize(std::max(pb, vb));
         if (pb && cudaMemcpy(tmp.data(), c.pooled[(std::size_t) l], pb, cudaMemcpyDeviceToHost) != cudaSuccess) {
             cudaGetLastError(); err = "dfly_indexer_snapshot: pooled read failed"; return false;

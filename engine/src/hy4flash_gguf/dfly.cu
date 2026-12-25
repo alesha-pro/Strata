@@ -741,7 +741,10 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
     // Copy the changing capture row before launching the graph. Neither the
     // selected row nor its owner is stable across a rollback or a new turn.
     const char* option = std::getenv("STRATA_HY4_FLASH_DFLY_PROPOSAL_GRAPH");
-    const bool graph = v21 && option && std::atoi(option) != 0;
+    bool tiered_tap = false;
+    for (int i = 0; i < 5; ++i)
+        if (cache->is_dsa_tiered(layers[(std::size_t) i])) tiered_tap = true;
+    const bool graph = v21 && option && std::atoi(option) != 0 && !tiered_tap;
     if (graph && !pq_ok) throw std::runtime_error("DFly proposal graph needs per-query attention");
     const int selections = ctx.engaged ? ctx.n_sel : 0;
     if (graph) {
@@ -783,25 +786,33 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
             if (ctx.engaged)
                 sel_rows_k<<<w, kThreads, 0, s>>>(graph ? source_sel + i * max_sel : ctx.sel[i], selections, d_pos, w, d_sel);
             const int width = ctx.engaged ? ctx.n_sel + w : 0;
+            KvAttnView kv_view{};
+            if (!kv_cache_prepare_attn(*cache, blk, w, graph ? max_tokens : (a + w), nullptr,
+                                       ctx.engaged ? d_sel : nullptr, width, kv_view, e, s))
+                throw std::runtime_error(e);
             // Every query as a decode step at its position would run it: in one call a stage (MlaPerQuery), the
             // same arithmetic as the call-a-query loop below, which is kept for a geometry that has no such call.
             if (pq_ok) {
                 mla_absorb(pj.q, L[L_K_B].p, L[L_K_B].type, qk, nope, kv_lora, n_head, w, absorbed, abs_sc, s, &pq);
-                mla_attention(absorbed, pj.q_pe, cache->kv_cmpr[(std::size_t) blk], cache->k_pe[(std::size_t) blk],
-                              kv_format(*cache), (const float*) L[L_SINKS].p, L[L_V_B].p, L[L_V_B].type, kv_lora, n_rot, v_head,
-                              n_head, w, graph ? max_tokens : a + w, d_pos, d_kv_pos, /*causal_window=*/0, kq_scale, kqv, att_sc, s,
-                              max_tokens, nullptr, ctx.engaged ? d_sel : nullptr, width, max_sel, &pq);
+                mla_attention(absorbed, pj.q_pe, kv_view.kv_cmpr, kv_view.k_pe, kv_format(*cache),
+                              (const float*) L[L_SINKS].p, L[L_V_B].p, L[L_V_B].type, kv_lora, n_rot, v_head,
+                              n_head, w, kv_view.n_kv, d_pos, kv_view.gathered ? nullptr : d_kv_pos,
+                              /*causal_window=*/0, kq_scale, kqv, att_sc, s,
+                              kv_view.gathered ? kv_view.kv_stride : max_tokens, nullptr, kv_view.sel, width,
+                              max_sel, kv_view.gathered ? nullptr : &pq, 0, false, kv_view.gathered);
             } else
             for (int j = 0; j < w; ++j) {
                 float* abs_j = absorbed + (std::size_t) j * kv_lora * n_head;
                 mla_absorb(pj.q + (std::size_t) j * qk * n_head, L[L_K_B].p, L[L_K_B].type, qk, nope, kv_lora, n_head,
                            1, abs_j, abs_sc, s);
-                mla_attention(abs_j, pj.q_pe + (std::size_t) j * n_rot * n_head, cache->kv_cmpr[(std::size_t) blk],
-                              cache->k_pe[(std::size_t) blk], kv_format(*cache), (const float*) L[L_SINKS].p, L[L_V_B].p,
-                              L[L_V_B].type, kv_lora, n_rot, v_head, n_head, 1, a + j + 1, d_pos + j, d_kv_pos,
-                              /*causal_window=*/0, kq_scale, kqv + (std::size_t) j * v_head * n_head, att_sc, s,
-                              max_tokens, nullptr, ctx.engaged ? d_sel + (std::size_t) j * width : nullptr, width,
-                              max_sel);
+                mla_attention(abs_j, pj.q_pe + (std::size_t) j * n_rot * n_head, kv_view.kv_cmpr, kv_view.k_pe,
+                              kv_format(*cache), (const float*) L[L_SINKS].p, L[L_V_B].p, L[L_V_B].type, kv_lora,
+                              n_rot, v_head, n_head, 1, kv_view.gathered ? kv_view.n_kv : (a + j + 1), d_pos + j,
+                              kv_view.gathered ? nullptr : d_kv_pos, /*causal_window=*/0, kq_scale,
+                              kqv + (std::size_t) j * v_head * n_head, att_sc, s,
+                              kv_view.gathered ? kv_view.kv_stride : max_tokens, nullptr,
+                              kv_view.sel != nullptr ? kv_view.sel + (std::size_t) j * width : nullptr, width,
+                              max_sel, nullptr, 0, false, kv_view.gathered);
             }
             // gate(u) on the head-wide value, wo, then the DRAFTER's post_attention_norm
             mla_output(kqv, u, L[L_GATE].p, L[L_GATE].type, L[L_WO].p, L[L_WO].type, (const float*) L[L_POST_NORM].p, n,

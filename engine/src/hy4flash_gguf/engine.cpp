@@ -262,18 +262,38 @@ int dfly_check(int argc, char** argv, const char* draft_path, const char* path, 
     std::fflush(stdout);
     const auto is_drafter_block = [&](int b) { return std::find(L.begin(), L.end(), b) != L.end(); };
 
-    // Raw KV bytes of rows [lo, hi) of one block.
+    // Raw KV bytes of rows [lo, hi) of one block (handles linear, SWA ring, and tiered DSA).
     const auto kv_rows = [&](int b, int lo, int hi, std::vector<unsigned char>& v) {
         for (int part = 0; part < 2; ++part) {
             const auto row_bytes = part == 0 ? kv_cache_lat_row_bytes(cache.kv_lora, kv_format(cache))
                                              : kv_cache_pe_row_bytes(cache.n_rot, kv_format(cache));
             const std::size_t bytes = (std::size_t) (hi - lo) * row_bytes, at = v.size();
             v.resize(at + bytes);
-            const unsigned char* base = (const unsigned char*) (part == 0 ? cache.kv_cmpr[(std::size_t) b]
-                                                                         : cache.k_pe[(std::size_t) b]);
-            if (bytes && cudaMemcpy(v.data() + at, base + (std::size_t) lo * row_bytes, bytes, cudaMemcpyDeviceToHost) !=
-                             cudaSuccess)
-                return false;
+            if (!bytes) continue;
+            if (cache.is_dsa_tiered(b)) {
+                const unsigned char* base = (const unsigned char*) (part == 0 ? cache.host_kv_cmpr[(std::size_t) b]
+                                                                              : cache.host_k_pe[(std::size_t) b]);
+                std::memcpy(v.data() + at, base + (std::size_t) lo * row_bytes, bytes);
+            } else if (cache.is_swa_ring(b)) {
+                const int cap = cache.cap_of(b), mask = cap - 1;
+                const unsigned char* base = (const unsigned char*) (part == 0 ? cache.kv_cmpr[(std::size_t) b]
+                                                                              : cache.k_pe[(std::size_t) b]);
+                for (int r = lo; r < hi; ) {
+                    const int slot = r & mask;
+                    const int run = std::min(hi - r, cap - slot);
+                    if (cudaMemcpy(v.data() + at + (std::size_t) (r - lo) * row_bytes,
+                                   base + (std::size_t) slot * row_bytes,
+                                   (std::size_t) run * row_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+                        return false;
+                    r += run;
+                }
+            } else {
+                const unsigned char* base = (const unsigned char*) (part == 0 ? cache.kv_cmpr[(std::size_t) b]
+                                                                              : cache.k_pe[(std::size_t) b]);
+                if (cudaMemcpy(v.data() + at, base + (std::size_t) lo * row_bytes, bytes, cudaMemcpyDeviceToHost) !=
+                    cudaSuccess)
+                    return false;
+            }
         }
         return true;
     };
@@ -808,13 +828,22 @@ int run_impl(int argc, char** argv) {
         return 2;
     }
     KvCache cache;
-    if (!kv_cache_init(cache, n_blocks, g.kv_lora_rank, g.rope_dim, reserve, err)) {
+    int prefill_chunk = 2048;
+    if (const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_CHUNK")) {
+        const int c = std::atoi(v);
+        if (c > 0) prefill_chunk = c;
+    }
+    if (!kv_cache_init(cache, g, reserve, prefill_chunk, err)) {
         std::fprintf(stderr, "\nhy4_flash: %s\n", err.c_str());
         return 2;
     }
-    std::printf("  kv cache       %d positions x %d blocks x %d latent = %.1f MiB%s\n", reserve, n_blocks,
-                g.kv_lora_rank + g.rope_dim,
-                (double) kv_cache_bytes(n_blocks, g.kv_lora_rank, g.rope_dim, reserve, kv_format(cache)) / (1024.0 * 1024.0),
+    const double kv_vram_mib = (double) kv_cache_vram_bytes(cache) / (1024.0 * 1024.0);
+    const double kv_host_mib = (double) kv_cache_host_bytes(cache) / (1024.0 * 1024.0);
+    std::printf("  kv cache       %d positions x %d blocks x %d latent = %.1f MiB VRAM", reserve, n_blocks,
+                g.kv_lora_rank + g.rope_dim, kv_vram_mib);
+    if (kv_host_mib > 0.0) std::printf(" + %.1f MiB pinned DDR4 (DSA tiered)", kv_host_mib);
+    if (cache.swa_ring_cap > 0) std::printf(" [SWA ring=%d]", cache.swa_ring_cap);
+    std::printf("%s\n",
                 kv_format(cache) == kKvQ8 ? " (Q8_0 latent, F16 rope)" : kv_format(cache) == kKvF16 ? " (F16)" : " (F32)");
 
 
@@ -1143,8 +1172,25 @@ int run_impl(int argc, char** argv) {
                         const std::size_t bytes = (std::size_t) (hi - lo) * row_bytes;
                         const std::size_t at = v.size();
                         v.resize(at + bytes);
-                        const unsigned char* base = (const unsigned char*) (part == 0 ? cache.kv_cmpr[b] : cache.k_pe[b]);
-                        cudaMemcpy(v.data() + at, base + (std::size_t) lo * row_bytes, bytes, cudaMemcpyDeviceToHost);
+                        if (!bytes) continue;
+                        if (cache.is_dsa_tiered((int) b)) {
+                            const unsigned char* base = (const unsigned char*) (part == 0 ? cache.host_kv_cmpr[b] : cache.host_k_pe[b]);
+                            std::memcpy(v.data() + at, base + (std::size_t) lo * row_bytes, bytes);
+                        } else if (cache.is_swa_ring((int) b)) {
+                            const int cap = cache.cap_of((int) b), mask = cap - 1;
+                            const unsigned char* base = (const unsigned char*) (part == 0 ? cache.kv_cmpr[b] : cache.k_pe[b]);
+                            for (int r = lo; r < hi; ) {
+                                const int slot = r & mask;
+                                const int run = std::min(hi - r, cap - slot);
+                                cudaMemcpy(v.data() + at + (std::size_t) (r - lo) * row_bytes,
+                                           base + (std::size_t) slot * row_bytes,
+                                           (std::size_t) run * row_bytes, cudaMemcpyDeviceToHost);
+                                r += run;
+                            }
+                        } else {
+                            const unsigned char* base = (const unsigned char*) (part == 0 ? cache.kv_cmpr[b] : cache.k_pe[b]);
+                            cudaMemcpy(v.data() + at, base + (std::size_t) lo * row_bytes, bytes, cudaMemcpyDeviceToHost);
+                        }
                     }
                 return v;
             };
@@ -1461,13 +1507,24 @@ int run_impl(int argc, char** argv) {
                 for (std::size_t b = 0; b < cache.kv_cmpr.size(); ++b) {
                     out[b].assign(row * (std::size_t) W, 0.f);
                     for (int j = 0; j < W; ++j) {
-                        const std::size_t at = (std::size_t) (depth + j);
-                        cudaMemcpy(h.data(),
-                                   (const std::uint16_t*) cache.kv_cmpr[b] + at * (std::size_t) cache.kv_lora,
-                                   h.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
-                        cudaMemcpy(hp.data(),
-                                   (const std::uint16_t*) cache.k_pe[b] + at * (std::size_t) cache.n_rot,
-                                   hp.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
+                        const int pos = depth + j;
+                        const std::size_t at = cache.is_swa_ring((int) b) ? (std::size_t) (pos & cache.ring_mask_of((int) b))
+                                                                          : (std::size_t) pos;
+                        if (cache.is_dsa_tiered((int) b)) {
+                            std::memcpy(h.data(),
+                                        (const std::uint16_t*) cache.host_kv_cmpr[b] + at * (std::size_t) cache.kv_lora,
+                                        h.size() * sizeof(std::uint16_t));
+                            std::memcpy(hp.data(),
+                                        (const std::uint16_t*) cache.host_k_pe[b] + at * (std::size_t) cache.n_rot,
+                                        hp.size() * sizeof(std::uint16_t));
+                        } else {
+                            cudaMemcpy(h.data(),
+                                       (const std::uint16_t*) cache.kv_cmpr[b] + at * (std::size_t) cache.kv_lora,
+                                       h.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
+                            cudaMemcpy(hp.data(),
+                                       (const std::uint16_t*) cache.k_pe[b] + at * (std::size_t) cache.n_rot,
+                                       hp.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
+                        }
                         for (std::size_t i = 0; i < h.size(); ++i)
                             out[b][(std::size_t) j * row + i] = half_to_float(h[i]);
                         for (std::size_t i = 0; i < hp.size(); ++i)

@@ -90,17 +90,21 @@ __global__ void __launch_bounds__(kThreads, (SPLIT || MT > 1 ? 1 : 2)) mla_tc_ke
     const int h0 = hb * RO;
     const int nkv = n_kv_of(a, t);
     const int qpos = a.q_pos ? __ldg(a.q_pos + t) : 0;
-    const int end = a.sel ? min(a.n_sel, a.max_idx) : min(nkv, a.max_idx);
-    auto tile_start = [&](int tau) { return (s + (tau / (kUnit / kBN)) * a.nsplit) * kUnit + (tau % (kUnit / kBN)) * kBN; };
+    const int end = swa_direct(a) ? min(swa_win_len(a, nkv, qpos), a.max_idx)
+                                  : (a.sel ? min(a.n_sel, a.max_idx) : min(nkv, a.max_idx));
+    const int ut_shift = a.unit_shift - 4;
+    const int ut_mask = (1 << ut_shift) - 1;
+    const int u_mask = a.unit_size - 1;
+    auto tile_start = [&](int tau) { return ((s + (tau >> ut_shift) * a.nsplit) << a.unit_shift) + ((tau & ut_mask) << 4); };
     const bool nonempty = tile_start(0) < end;
     // rows of every tile of this block, resolved once up front when that needs global loads and the table fits
-    const int units_total = (end + kUnit - 1) / kUnit;
+    const int units_total = (end + a.unit_size - 1) >> a.unit_shift;
     const int n_blk_units = units_total > s ? (units_total - s + a.nsplit - 1) / a.nsplit : 0;
-    const bool pre_ok = (a.kv_pos || a.sel || a.sel_mask || a.page_table) && n_blk_units * kUnit <= kPreCap;
+    const bool pre_ok = !swa_direct(a) && (a.kv_pos || a.sel || a.sel_mask || a.page_table) && n_blk_units * a.unit_size <= kPreCap;
     auto rowv = [&](int idx) -> int {
         if (idx >= end) return -1;
         if (!pre_ok) return resolve_row(a, t, nkv, qpos, idx, end);
-        return PreRow[(((idx >> 6) - s) / a.nsplit) * kUnit + (idx & (kUnit - 1))];
+        return PreRow[(((idx >> a.unit_shift) - s) / a.nsplit) * a.unit_size + (idx & u_mask)];
     };
 
     float acc[MT][8][4];
@@ -140,13 +144,13 @@ __global__ void __launch_bounds__(kThreads, (SPLIT || MT > 1 ? 1 : 2)) mla_tc_ke
             }
         if (QLS) __syncthreads();
         if (pre_ok) {
-            for (int e = tid; e < n_blk_units * kUnit; e += kThreads)
-                PreRow[e] = resolve_row(a, t, nkv, qpos, (s + (e >> 6) * a.nsplit) * kUnit + (e & (kUnit - 1)), end);
+            for (int e = tid; e < n_blk_units * a.unit_size; e += kThreads)
+                PreRow[e] = resolve_row(a, t, nkv, qpos, ((s + (e >> a.unit_shift) * a.nsplit) << a.unit_shift) + (e & u_mask), end);
             __syncthreads();
         }
         if (tid < 32) {
             int tau0 = 0;
-            while ((tau0 & 3) == 0 && tile_start(tau0) < end && !unit_any_f(a, rowv, tile_start(tau0), tid)) tau0 += 4;
+            while ((tau0 & ut_mask) == 0 && tile_start(tau0) < end && !unit_any_f(a, rowv, tile_start(tau0), tid)) tau0 += (1 << ut_shift);
             const int pr = tid < kBN ? rowv(tile_start(tau0) + tid) : -1;
             if (tid < kBN) Prow[tid] = pr;
             const unsigned any = __ballot_sync(0xffffffffu, pr >= 0);
@@ -162,7 +166,7 @@ __global__ void __launch_bounds__(kThreads, (SPLIT || MT > 1 ? 1 : 2)) mla_tc_ke
     for (int tau = tau_first; tile_start(tau) < end; buf ^= 1) {
         if (tid < 32) {   // warp 0 finds the next tile that has a visible slot (jumping over invisible units) and resolves its rows
             int tn = tau + 1;
-            while ((tn & 3) == 0 && tile_start(tn) < end && !unit_any_f(a, rowv, tile_start(tn), tid)) tn += 4;
+            while ((tn & ut_mask) == 0 && tile_start(tn) < end && !unit_any_f(a, rowv, tile_start(tn), tid)) tn += (1 << ut_shift);
             const int jn = tile_start(tn);
             if (jn < end) {
                 const int pr = tid < kBN ? rowv(jn + tid) : -1;

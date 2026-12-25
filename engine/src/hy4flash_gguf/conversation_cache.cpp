@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 
 namespace strata::hy4_flash {
@@ -23,19 +24,75 @@ int shared_prefix(const std::vector<int32_t>& ids, const std::vector<int32_t>& p
 }
 
 struct Region {
-    void* device;
-    size_t bytes_per_group;
+    void* ptr = nullptr;
+    size_t bytes_per_group = 0;
+    bool host_backed = false;     ///< true for DsaTiered host_kv_cmpr / host_k_pe
+    int ring_cap_groups = 0;      ///< >0 for SwaRingVram: circular ring of `ring_cap_groups` groups
+    int block_id = -1;            ///< block index for DsaTiered VRAM refresh on restore
+    bool is_pe = false;           ///< false=latent, true=k_pe
 };
 
 void append_regions(std::vector<Region>& out, KvCache& kv, IndexerCache* idx, int group) {
-    // A token's rows are contiguous in every format, the Q8_0 latent's scales included, so a group of
-    // tokens is `group` rows.
     const int format = kv_format(kv);
-    for (void* p : kv.kv_cmpr) out.push_back({p, size_t(group) * kv_cache_lat_row_bytes(kv.kv_lora, format)});
-    for (void* p : kv.k_pe) out.push_back({p, size_t(group) * kv_cache_pe_row_bytes(kv.n_rot, format)});
+    const size_t lat_g = size_t(group) * kv_cache_lat_row_bytes(kv.kv_lora, format);
+    const size_t pe_g = size_t(group) * kv_cache_pe_row_bytes(kv.n_rot, format);
+    for (int b = 0; b < kv.n_blocks; ++b) {
+        if (kv.is_swa_ring(b)) {
+            const int rcap = kv.cap_of(b) / group;
+            out.push_back({kv.kv_cmpr[(size_t) b], lat_g, false, rcap, b, false});
+            out.push_back({kv.k_pe[(size_t) b], pe_g, false, rcap, b, true});
+        } else if (kv.is_dsa_tiered(b)) {
+            out.push_back({kv.host_kv_cmpr[(size_t) b], lat_g, true, 0, b, false});
+            out.push_back({kv.host_k_pe[(size_t) b], pe_g, true, 0, b, true});
+        } else {
+            out.push_back({kv.kv_cmpr[(size_t) b], lat_g, false, 0, b, false});
+            out.push_back({kv.k_pe[(size_t) b], pe_g, false, 0, b, true});
+        }
+    }
     if (idx) {
         if (group != idx->kpool) throw std::logic_error("incompatible hy4-flash indexer pool size");
-        for (void* p : idx->pooled) out.push_back({p, size_t(idx->key_dim) * sizeof(float)});
+        const size_t pool_bytes = indexer_pool_row_bytes(idx->key_dim, idx->format);
+        for (void* p : idx->pooled) out.push_back({p, pool_bytes, false, 0, -1, false});
+    }
+}
+
+size_t region_park_bytes(const Region& r, size_t groups) {
+    if (r.ring_cap_groups > 0) {
+        const size_t keep = std::min(groups, (size_t) r.ring_cap_groups);
+        return keep * r.bytes_per_group;
+    }
+    return groups * r.bytes_per_group;
+}
+
+void refresh_tiered_vram(KvCache& kv, int b, int restored_tokens) {
+    if (!kv.is_dsa_tiered(b) || restored_tokens <= 0) return;
+    const int format = kv_format(kv);
+    const size_t lat_row = kv_cache_lat_row_bytes(kv.kv_lora, format);
+    const size_t pe_row = kv_cache_pe_row_bytes(kv.n_rot, format);
+    // Refresh pinned prefix [0, min(restored_tokens, dsa_prefix_slots)).
+    const int pref = std::min(restored_tokens, kv.dsa_prefix_slots);
+    if (pref > 0) {
+        checked(cudaMemcpy(kv.dsa_prefix_cmpr[(size_t) b], kv.host_kv_cmpr[(size_t) b],
+                           (size_t) pref * lat_row, cudaMemcpyHostToDevice));
+        checked(cudaMemcpy(kv.dsa_prefix_pe[(size_t) b], kv.host_k_pe[(size_t) b],
+                           (size_t) pref * pe_row, cudaMemcpyHostToDevice));
+    }
+    // Refresh recent circular ring in VRAM with the tail [start, restored_tokens).
+    const int rcap = kv.dsa_recent_slots;
+    if (rcap > 0) {
+        const int start = std::max(0, restored_tokens - rcap);
+        const int mask = rcap - 1;
+        for (int p = start; p < restored_tokens; ) {
+            const int slot = p & mask;
+            const int run = std::min(restored_tokens - p, rcap - slot);
+            checked(cudaMemcpy(static_cast<unsigned char*>(kv.kv_cmpr[(size_t) b]) + (size_t) slot * lat_row,
+                               static_cast<const unsigned char*>(kv.host_kv_cmpr[(size_t) b]) + (size_t) p * lat_row,
+                               (size_t) run * lat_row, cudaMemcpyHostToDevice));
+            checked(cudaMemcpy(static_cast<unsigned char*>(kv.k_pe[(size_t) b]) + (size_t) slot * pe_row,
+                               static_cast<const unsigned char*>(kv.host_k_pe[(size_t) b]) + (size_t) p * pe_row,
+                               (size_t) run * pe_row, cudaMemcpyHostToDevice));
+            p += run;
+        }
     }
 }
 
@@ -72,12 +129,20 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
     const int available = std::min(int(live.size()), s.cache->len);
     const int common = shared_prefix(live, prompt, available);
     const int last = int(prompt.size()) - 1; // replay last prompt token for logits
+    // For SWA circular ring caches, a live prefix shorter than available - (ring_cap - swa_window)
+    // has already had its sliding window overwritten in the ring buffer.
+    const int swa_safe_rollback =
+        (s.cache->swa_ring_cap > 0 && s.cache->swa_window > 0)
+            ? std::max(0, s.cache->swa_ring_cap - s.cache->swa_window)
+            : 0;
     int best = aligned(std::min(common, last));
+    if (swa_safe_rollback > 0 && available - best > swa_safe_rollback) best = 0;
     if (!slots_ || !budget_) return best;
 
     auto donor = entries_.end();
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
         const int n = aligned(shared_prefix(it->ids, prompt, last));
+        if (swa_safe_rollback > 0 && (int) it->ids.size() - n > swa_safe_rollback) continue;
         if (n > best) {
             best = n;
             donor = it;
@@ -95,12 +160,13 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
         capture = std::min(capture, aligned(s.mtp->position()));
         append_regions(regions, s.mtp->kv_cache(), &s.mtp->indexer_cache(), group);
         // Row zero is always zero. Hidden row n conditions the draft at n.
-        regions.push_back({hidden + s.g->hidden_dim, size_t(group) * s.g->hidden_dim * sizeof(float)});
+        regions.push_back({hidden + s.g->hidden_dim, size_t(group) * s.g->hidden_dim * sizeof(float),
+                           false, 0, -1, false});
     }
-    size_t group_bytes = 0;
-    for (const auto& region : regions) group_bytes += region.bytes_per_group;
-    const size_t groups = capture / group;
-    const size_t need = groups * group_bytes + size_t(capture) * sizeof(int32_t);
+    const size_t groups = (size_t) (capture / group);
+    size_t payload_bytes = 0;
+    for (const auto& region : regions) payload_bytes += region_park_bytes(region, groups);
+    const size_t need = payload_bytes + size_t(capture) * sizeof(int32_t);
     // Detach the incoming image so eviction cannot invalidate it. Charge its
     // bytes until the transfer finishes, including when there is only one slot.
     std::list<Image> incoming;
@@ -125,11 +191,12 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
             Image image;
             image.bytes = need;
             image.ids.assign(live.begin(), live.begin() + capture);
-            image.rows.reset(new unsigned char[groups * group_bytes]);
+            image.rows.reset(new unsigned char[payload_bytes]);
             auto* dst = image.rows.get();
             for (const auto& region : regions) {
-                const size_t n = groups * region.bytes_per_group;
-                checked(cudaMemcpy(dst, region.device, n, cudaMemcpyDeviceToHost));
+                const size_t n = region_park_bytes(region, groups);
+                if (region.host_backed) std::memcpy(dst, region.ptr, n);
+                else checked(cudaMemcpy(dst, region.ptr, n, cudaMemcpyDeviceToHost));
                 dst += n;
             }
             entries_.push_back(std::move(image));
@@ -145,12 +212,20 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
     if (!incoming.empty()) {
         const Image& image = incoming.front();
         const size_t stored_groups = image.ids.size() / group;
+        const size_t restore_groups = (size_t) (best / group);
         const auto* src = image.rows.get();
         for (const auto& region : regions) {
-            checked(cudaMemcpy(region.device, src, size_t(best / group) * region.bytes_per_group,
-                               cudaMemcpyHostToDevice));
-            src += stored_groups * region.bytes_per_group;
+            const size_t stored_n = region_park_bytes(region, stored_groups);
+            const size_t restore_n =
+                region.ring_cap_groups > 0
+                    ? stored_n
+                    : restore_groups * region.bytes_per_group;
+            if (region.host_backed) std::memcpy(region.ptr, src, restore_n);
+            else checked(cudaMemcpy(region.ptr, src, restore_n, cudaMemcpyHostToDevice));
+            src += stored_n;
         }
+        for (int b = 0; b < s.cache->n_blocks; ++b)
+            if (s.cache->is_dsa_tiered(b)) refresh_tiered_vram(*s.cache, b, best);
         set_position(*s.cache, target_idx, best);
         if (s.mtp) {
             set_position(s.mtp->kv_cache(), &s.mtp->indexer_cache(), best);
