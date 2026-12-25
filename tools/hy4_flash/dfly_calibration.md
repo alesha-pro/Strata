@@ -114,3 +114,44 @@ and 64.86% respectively for no history, current IDs and preceding IDs
 on the device. CUDA Graph time in microseconds per layer for T=1/4/8 was
 10.665/16.082/23.922 for v1 and 11.459/16.731/24.372 for v2, including
 the synthetic tree update once per graph. Only T=1 met 12 microseconds.
+
+## Frozen routing on one RTX 3090
+
+Maya-S with a 12.5 GiB expert budget, SMART_FREEZE=1, DFly K=7 and
+suffix copy disabled produced the same 344 greedy IDs with prediction
+off, v1 and v2. This includes all 256 IDs for code, the first turn,
+rollback and the restored second turn, plus 24 distractor and 64 Chinese
+tokens. Rollback and the second turn both reused 152 tokens. All three
+arms recorded 166,655 hits in 296,512 picks (56.21%). Each predictor
+issued 2,379 hints. With moves frozen, both recorded zero matched moves,
+zero commits and zero evictions. This checks parity under a fixed cache.
+It cannot measure whether hints improve cache admission.
+
+The 16-thread, spread-bound STREAM Triad before and after the repeat
+measured 22.15/22.66 GB/s with prediction off, 22.55/21.38 with v1 and
+21.43/8.78 with v2. All missed the 50 GB/s minimum for host throughput
+comparisons. The partially resident two-card Maya-S attempt stopped at
+prompt growth after the first 64 IDs on 20e658749. There is no valid
+two-card router throughput comparison.
+
+## Two-card resident head verification
+
+The [paired CUDA test](dfly_replay.md#paired-cuda-graph-timings) used the
+engine at aa4094589 with the prompt growth fix 9595bb8b0, plus the isolated
+timing hook from 14b1064ca. Both RTX 3090s together held all 20,992 expert
+slots for Maya-XS. There were zero CPU expert picks and zero draft fallbacks.
+Each of six prompts generated 24 IDs, followed by an interruption and
+24 more IDs after restoring the prefix. The two heads made identical
+acceptance decisions at all 82 anchors. Each matched greedy decoding on
+144/144 IDs in turn one and 144/144 IDs in turn two.
+
+| Head | Accepted / offered | Decode tokens / pass | Proposal ms | Verify ms |
+|---|---:|---:|---:|---:|
+| Full | 194 / 485 | 276 / 82 = 3.366 | 3.638 | 36.976 |
+| Two-bit + 512 | 194 / 485 | 276 / 82 = 3.366 | 3.252 | 37.302 |
+
+Times are mean CUDA event intervals for the same 45 paired K=7, W=8
+graph replays per head. Acceptance includes short final windows. The
+screen reduced mean proposal time by 0.386 ms in this run. Verifier time
+also varied between processes. Host STREAM measured 20.53/16.45 GB/s
+before and after, so these measurements give no end-to-end speed claim.
