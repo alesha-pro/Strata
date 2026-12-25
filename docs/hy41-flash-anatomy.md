@@ -362,16 +362,21 @@ production engine for full-context testing.
 python3 -B tools/test_hy41_parity_ref.py -v
 python3 -B tools/hy41_parity_ref.py --headers-only "$trunk_prefix" "$table_prefix"
 python3 -B tools/hy41_parity_ref.py "$trunk" "$table" --inventory inventory.json
-OPENBLAS_NUM_THREADS=12 python3 -B tools/hy41_parity_ref.py "$trunk" "$table" \
+head -n 1 engine-5120.ids | cut -d ' ' -f 1-16 > engine-16.ids
+OPENBLAS_NUM_THREADS=4 python3 -B tools/hy41_parity_ref.py "$trunk" "$table" \
+  --scales "$maya_scales" --ggml "$ggml_base" --ids engine-16.ids --out parity-16
+OPENBLAS_NUM_THREADS=32 python3 -B tools/hy41_parity_ref.py "$trunk" "$table" \
   --scales "$maya_scales" --ggml "$ggml_base" --ids engine-5120.ids \
-  --decode-start 4096 --hidden --out teacher-5120
+  --decode-start 4096 --workers 32 --batch-only --hidden --out teacher-5120
 ```
 
 Omit `--scales` for standard AngelSlim and omit the second shard for SPARK.
 Never substitute a prefix or partial transfer for complete inference inputs.
-The reference runs fresh 1-, 16- and full-length passes, FP32 dequantized
-weights and arithmetic, no speculative decoding, no KV quantization.
-The small runs store each stage. The long run saves logits for its first
+The separate commands publish fresh 1- and 16-token passes before the
+full-length pass. They use FP32 dequantized weights and arithmetic, no
+speculative decoding, no KV quantization. The small runs store each
+stage, including the four-stream state after each block, plus a file-level
+`SHA256SUMS` in each subdirectory. The long run saves logits for its first
 16 positions, selected groups expanded to token IDs at the last position,
 and all router choices. Compare the following in order:
 
@@ -405,13 +410,24 @@ The output contract is 209,920 JSONL records in token then block order,
 `{pos,token_id,phase,block_id,true_top16}`, plus optional little-endian
 `hidden.f16` [41,5120,3072] in block-major order. `coverage.json` computes
 per-phase, per-layer exp(entropy) and held-out top-N coverage (80/20 time
-split). Check `run.json` and the worker log before using an output. A
-directory by itself does not mean the job completed.
+split). With `--hidden` the tool validates every JSONL record against the
+in-memory choices, checks the size and finiteness of the hidden inputs
+and the per-phase coverage totals, then renames a temporary marker to
+`READY`. A directory by itself does not mean the job completed.
+
+Tokens using the same expert share one dequantization of each of its
+three projections per layer, not one per token. `--workers N` for N > 1
+requires threadpoolctl. It runs long-batch heads and groups of routed
+tokens in a thread pool, limits BLAS to one thread inside these jobs,
+and reduces expert outputs in ascending expert order. Dense projections
+outside the pool can still use threaded BLAS. The short runs retain the
+serial schedule. `--batch-only` skips the two short passes during a
+separate long run. Use fresh output directories.
 
 ### What was exercised
 
-All six unit tests passed on the EPYC host with Python 3.10 and NumPy
-2.2.6. The two stdlib tests also passed on the Mac; four numerical tests
+All eight unit tests passed on the EPYC host with Python 3.10, NumPy
+2.2.6 and threadpoolctl 3.6.0. The two stdlib tests also passed on the Mac; six numerical tests
 were skipped there without NumPy. On the rig, a separate **partial** smoke
 test used an available Maya-S prefix, the 16 actual table rows for token
 653 fetched by range, and the SHA-verified scale file. With four BLAS
@@ -420,8 +436,70 @@ threads, blocks 0..2 produced finite states. The first sparse FFN picked
 The block-0 residual at token zero differed by at most 3.66e-7 between
 one-token and 16-token inputs. Sampled Q8_0, Q6_K and IQ2_XXS values
 matched between libggml-base and gguf-py. See `partial-smoke.json` for
-the block norms and selected rows. This is not a full-model test and
-does not compare two engines. No GPU was used.
+the block norms and selected rows. This earlier smoke test was not an
+end-to-end comparison.
+
+### Verified Maya S run
+
+The SSD2 trunk and NVMe2 table resumed at 7,109,243,994 and 8,921,001,945
+bytes after checking contiguous extents and comparing the last 64 KiB
+to the pinned remote ranges. Two 16-connection aria2c transfers completed
+the remaining 100,301,126,349 bytes in 1,884 seconds (53.2 MB/s combined,
+decimal). Both SHA checks and final renames completed 1,958 seconds after
+start. This is a transfer measurement on this rig, not inference speed.
+
+| File | Verified SHA-256 |
+|---|---|
+| Maya-S trunk | `2735a8f7fcb677122e5724da64f1b05392de485030a4930e67e165931157fa60` |
+| Engram | `c05b98537a3753f2084b158a028435f0df41edf52452a21344790a17868def88` |
+| BF16 scales | `93d1419ee6328e04dcbcc9e1a68028022c5336d3dd9336c6f7f8aac376ba503d` |
+| 1/logits.npy | `d9d654b91dfc746e63d17207b8768ef890f1260283b023b85f5938ed8c4e8059` |
+| 16/logits.npy | `95eb54dc3c3f624944c48f4d3e4fa43cccb22430b79962d20bb37312dde7eb96` |
+
+After verification, the 1- and 16-token CPU passes together took 214.11 s
+on the EPYC 7642 with four BLAS threads. Both sets of 272 files passed
+their checksums, including all 42 post-FFN states. Position zero had top-1
+20739 in both runs, KL 9.38e-13 and maximum absolute logit delta 9.30e-6.
+
+An independent W02 run on GPU1 (RTX 3090, CUDA 13.3.33, engine 44307362c)
+compared all 120,832 logits at these 16 positions. In
+`--hy41-teacher-fp32`, 16/16 top tokens matched; mean KL(ref||GPU)
+was 1.3652e-11, maximum 3.5899e-11. The default fast batch also matched
+16/16 top tokens, but its mean KL 0.00493046 and maximum 0.01229677
+**failed** the 1e-4 gate. This does not validate fast decoding. The
+FP32 measurement is in the rig project under
+`runs/20261225T115055Z-1c7f8ca0/fp32.metrics`; the fast comparison is
+recorded in the W02 12:23 UTC entry of `SWARM_BOARD.md`.
+
+### Teacher-forced trace
+
+The 32-worker, 32-thread BLAS run on the same EPYC host finished in
+557.36 s, including serialization and validation. The first 16 logits
+rows matched the short CPU run on 16/16 top tokens with mean KL 3.60e-12,
+maximum KL 1.25e-11 and maximum absolute logit difference 2.17e-5. All
+656 ordered top-16 lists in those positions matched. This tests the
+parallel schedule against the serial reference, not free generation.
+
+| Output | Bytes | SHA-256 |
+|---|---:|---|
+| router_trace.jsonl | 28,447,297 | `93c1ed0cbcfe3de163fac8c7abab77436f31bf19e13ff36538fdf825f617e700` |
+| hidden.f16 | 1,289,748,480 | `39fb16f58f73d49b122e942f5ffd7b072af316c149cad947f3e20d795146fc75` |
+| coverage.json | 22,931 | `b16b1a28710abb6a911846918a259067f94fb31dd537702324023e177e0f5878` |
+
+The marker covers 167,936 prefill and 41,984 forced continuation records.
+Use the `teacher-5120` directory itself, not `teacher-5120/16`, as the
+trace source. The following means give each of the 41 blocks equal weight.
+The fixed top-N sets are fitted within each phase, not across phases.
+
+| Phase (train/test tokens) | Effective experts | Top 32 | Top 64 | Top 128 | Top 256 |
+|---|---:|---:|---:|---:|---:|
+| Prefix (3276/820) | 249.01 | 37.75% | 53.35% | 70.76% | 88.49% |
+| Continuation (819/205) | 233.96 | 35.57% | 50.64% | 66.60% | 84.96% |
+
+For example, 128 slots per block on the held-out continuation miss 219.10
+of the 656 picks per token on average. The fitted model would be
+`a + 219.10 * cost` for that workload only. Neither parameter was measured
+by this reference run. This is one code sequence, not an application mix.
 
 ## Rig handoff
 
@@ -439,8 +517,9 @@ does not compare two engines. No GPU was used.
   SPARK transfer was cancelled; only its header sample is retained.
   No second Maya trunk or additional IQ2_AH download.
 - **Verification:** `/mnt/nvme/projects/model-downloads/runs/20261225T111943Z-cd0564e9/w01.log`.
-  Only a `verified` entry means full SHA-256 passed. For the first
-  verified set, a single bounded CPU run writes `parity.log` in the run
-  and `/mnt/nvme2/scratch/hy41-strata-opt/w01/teacher-5120/` on NVMe2.
-  The transfer may still be in progress. No 42-block logits, router-trace
-  completion, measured VRAM, GPU performance or 256K pass is claimed here.
+  Only a `verified` entry means full SHA-256 passed. The staged CPU job
+  writes `stages.log` in the run and two output directories under
+  `/mnt/nvme2/scratch/hy41-strata-opt/w01/`: `parity-16/` for the short
+  runs and `teacher-5120/` for the full trace. The rig wrapper publishes
+  the short-run marker after checking the 42 states and checksums for
+  each prefix. No GPU performance, measured VRAM or 256K pass is implied.

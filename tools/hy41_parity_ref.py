@@ -6,6 +6,8 @@ Use --headers-only for HTTP range prefixes, never for an inference run.
 """
 import argparse
 import collections
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import ctypes
 import hashlib
 import json
@@ -327,7 +329,40 @@ def sparse_mask(w, x, qr):
     return mask
 
 
-def attention(w, x, sparse, save):
+def parallel_heads(pool, q, kv, kb, vb, sink, mask):
+    """One head per job; keep the full head projections out of the tile loop."""
+    from threadpoolctl import threadpool_limits
+
+    n = len(q)
+    result = np.empty_like(q)
+
+    def compute(h):
+        query = np.concatenate((q[:, h, :192] @ kb[h].T, q[:, h, 192:]), axis=1)
+        latent = np.empty((n, 512), dtype="f")
+        for start in range(0, n, 256):
+            end = min(n, start + 256)
+            lo = 0 if mask is not None else max(0, start - 511)
+            scores = query[start:end] @ kv[lo:end].T
+            scores *= 1 / 16
+            if mask is None:
+                delta = np.arange(start, end)[:, None] - np.arange(lo, end)
+                keep = (delta >= 0) & (delta < 512)
+            else:
+                keep = mask[start:end, :end]
+            scores[~keep] = -np.inf
+            peak = np.maximum(scores.max(1, keepdims=True), sink[0, h, 0])
+            scores -= peak
+            np.exp(scores, out=scores)
+            scores /= scores.sum(1, keepdims=True) + np.exp(sink[0, h, 0] - peak)
+            latent[start:end] = scores @ kv[lo:end, :512]
+        result[:, h] = latent @ vb[h].T
+
+    with threadpool_limits(limits=1, user_api="blas"):
+        list(pool.map(compute, range(q.shape[1])))
+    return result
+
+
+def attention(w, x, sparse, save, pool=None):
     n, heads, theta = len(x), 32 if sparse else 64, 1e7 if sparse else 1e4
     qr = rms(x @ w("attn_q_a").T, w("attn_q_a_norm"))
     q = (qr @ w("attn_q_b").T).reshape(n, heads, 256)
@@ -341,6 +376,17 @@ def attention(w, x, sparse, save):
         save("selected_last", np.flatnonzero(mask[-1]).astype("i"))
     kb, vb = w("attn_k_b"), w("attn_v_b")
     sink = w("attn_sinks")[None, :, None]
+    if pool is not None:
+        result = parallel_heads(pool, q, kv, kb, vb, sink, mask)
+    else:
+        result = serial_heads(q, kv, kb, vb, sink, mask)
+    gated = result.reshape(n, -1) * sigmoid(x @ w("attn_gate").T)
+    return rms(gated @ w("attn_output").T, w("post_attention_norm"))
+
+
+def serial_heads(q, kv, kb, vb, sink, mask):
+    n, heads, _ = q.shape
+    sparse = mask is not None
     result = np.empty_like(q)
     for start in range(0, n, 128):
         end, lo = min(start + 128, n), 0 if sparse else max(0, start - 511)
@@ -359,8 +405,7 @@ def attention(w, x, sparse, save):
         probs /= probs.sum(-1, keepdims=True) + np.exp(sink - peak)
         latent = (probs.reshape(-1, end - lo) @ kv[lo:end, :512]).reshape(len(chunk), heads, 512)
         result[start:end] = (latent.transpose(1, 0, 2) @ vb.transpose(0, 2, 1)).transpose(1, 0, 2)
-    gated = result.reshape(n, -1) * sigmoid(x @ w("attn_gate").T)
-    return rms(gated @ w("attn_output").T, w("post_attention_norm"))
+    return result
 
 
 def route(logits, bias):
@@ -370,7 +415,7 @@ def route(logits, bias):
     return top, coeff * (3.998 / coeff.sum(axis=1, keepdims=True))
 
 
-def ffn(w, x, layer, save, routes, hidden):
+def ffn(w, x, layer, save, routes, hidden, pool=None):
     def mlp(inp, suffix="", expert=None):
         gate = inp @ w("ffn_gate" + suffix, expert).T
         up = inp @ w("ffn_up" + suffix, expert).T
@@ -391,17 +436,27 @@ def ffn(w, x, layer, save, routes, hidden):
     # Stable ordering within each expert. The reduction across experts is by ID.
     order = np.argsort(ids.ravel(), kind="stable")
     counts = np.bincount(ids.ravel(), minlength=512)
-    offset = 0
-    for expert in np.flatnonzero(counts):
-        stop = offset + counts[expert]
-        tok, rank = np.divmod(order[offset:stop], 16)
-        out[tok] += coeff[tok, rank, None] * mlp(z[tok], "_exps", expert)
-        offset = stop
+    offsets = np.cumsum(np.r_[0, counts])
+
+    def compute(expert):
+        tok, rank = np.divmod(order[offsets[expert]:offsets[expert + 1]], 16)
+        return tok, coeff[tok, rank, None] * mlp(z[tok], "_exps", expert)
+
+    # Each active expert is expanded once for the entire teacher-forced batch.
+    # Workers do not write a shared accumulator. map yields results in expert order.
+    limits = nullcontext()
+    if pool is not None:
+        from threadpoolctl import threadpool_limits
+        limits = threadpool_limits(limits=1, user_api="blas")
+    with limits:
+        apply = map if pool is None else pool.map
+        for tok, weighted in apply(compute, np.flatnonzero(counts)):
+            out[tok] += weighted
     save("moe", out)
     return rms(out @ w("ffn_routed_up").T + mlp(x, "_shexp"), w("post_ffw_norm"))
 
 
-def forward(model, cfg, ids, folder, routes, hidden):
+def forward(model, cfg, ids, folder, routes, hidden, pool=None):
     state = np.repeat(model("token_embd.weight", ids)[:, None], 4, axis=1)
     for i in range(42):
         def w(name, rows=None):
@@ -421,11 +476,12 @@ def forward(model, cfg, ids, folder, routes, hidden):
         for part in ("attn", "ffn"):
             cur, post = hc(state, *(w(f"hc_{part}_{name}") for name in ("fn", "scale", "base")))
             x = rms(cur, w(part + "_norm"))
-            y = (attention(w, x, i in DSA, save) if part == "attn" else
-                 ffn(w, x, i, save, routes, hidden))
+            y = (attention(w, x, i in DSA, save, pool) if part == "attn" else
+                 ffn(w, x, i, save, routes, hidden, pool))
             save(part, y)
             state += post * y[:, None]
         require(np.isfinite(state).all(), f"nonfinite state in layer {i}")
+        save("state", state)
         print(f"{len(ids)} tokens: layer {i} complete", flush=True)
     head = hc(state[:16], *(model(f"output_hc_{key}.weight") for key in ("fn", "scale", "base")))
     norm = rms(head, model("output_norm.weight"))
@@ -437,6 +493,8 @@ def forward(model, cfg, ids, folder, routes, hidden):
 
 
 def write_trace(folder, ids, routes, decode_start):
+    require(routes.shape == (len(ids), 41, 16) and routes.min() >= 0 and routes.max() < 512
+            and np.all(np.diff(np.sort(routes, axis=2), axis=2) > 0), "invalid route IDs")
     with (folder / "router_trace.jsonl").open("x") as f:
         for pos, token in enumerate(ids):
             phase = "decode" if decode_start is not None and pos >= decode_start else "prefill"
@@ -464,6 +522,34 @@ def write_trace(folder, ids, routes, decode_start):
     (folder / "coverage.json").write_text(json.dumps(stats, indent=2) + "\n")
 
 
+def seal_trace(folder, ids, routes, decode_start):
+    """Check the on-disk handoff, not just the in-memory routing arrays."""
+    hidden = folder / "hidden.f16"
+    require(hidden.stat().st_size == 41 * len(ids) * 3072 * 2, "truncated hidden.f16")
+    x = np.memmap(hidden, dtype="<f2", mode="r", shape=(41, len(ids), 3072))
+    require(all(np.isfinite(layer).all() for layer in x), "nonfinite router inputs")
+    counts = collections.Counter()
+    with (folder / "router_trace.jsonl").open() as stream:
+        for pos, token in enumerate(ids):
+            phase = "decode" if decode_start is not None and pos >= decode_start else "prefill"
+            for block, top in enumerate(routes[pos], 1):
+                record = json.loads(stream.readline())
+                require(record == dict(pos=pos, token_id=int(token), phase=phase, block_id=block,
+                                       true_top16=top.tolist()), f"bad trace record at {pos}/{block}")
+                counts[phase] += 1
+        require(not stream.read(1), "extra trace records")
+    coverage = json.loads((folder / "coverage.json").read_text())
+    for phase, count in counts.items():
+        if count >= 82:
+            group = coverage[phase]
+            require(len(group["layers"]) == 41 and (group["train"] + group["test"]) * 41 == count,
+                    "incomplete coverage")
+    marker = folder / ".ready.tmp"
+    marker.write_text(json.dumps(dict(records=sum(counts.values()), phases=counts,
+                                      hidden_shape=list(x.shape), mode="teacher-forced")) + "\n")
+    marker.rename(folder / "READY")
+
+
 def compare(ref, other):
     require(ref.shape == other.shape and np.isfinite(other).all(), "invalid comparison logits")
 
@@ -481,13 +567,15 @@ def compare(ref, other):
 def run(args, cfg, tensors, locations):
     global np
     import numpy as np
-    from contextlib import nullcontext
 
     raw = args.ids.read_bytes()
     ids = np.array([int(v) for v in raw.split()], dtype=np.int64)
     require(1 <= len(ids) <= 10000 and ids.min() >= 0 and ids.max() < 120832, "bad token IDs")
     require(args.decode_start is None or 0 < args.decode_start < len(ids), "bad answer boundary")
     require(args.scales or cfg.get("nextn_predict_layers"), "Maya needs --scales")
+    require(1 <= args.workers <= 128, "invalid CPU worker count")
+    if args.workers > 1:
+        import threadpoolctl  # noqa: F401  fail before creating output if unavailable
     model = Weights(tensors, locations, args.ggml, args.scales)
     args.out.mkdir(parents=True, exist_ok=False)
     routes = np.empty((len(ids), 41, 16), dtype="<u2")
@@ -495,20 +583,29 @@ def run(args, cfg, tensors, locations):
     with (args.out / "run.json").open("x") as f:
         json.dump(dict(files=[str(p) for p in args.files], scales=str(args.scales),
                        ggml=str(args.ggml), ids_sha256=hashlib.sha256(raw).hexdigest(),
-                       numpy=np.__version__, decode_start=args.decode_start,
+                       numpy=np.__version__, decode_start=args.decode_start, workers=args.workers,
                        mode="teacher-forced", **summary(tensors)), f, indent=2)
     with (args.out / "hidden.f16").open("xb") if args.hidden else nullcontext() as hidden:
         short = None
-        for n in sorted({1, min(16, len(ids)), len(ids)}):
+        for n in ([len(ids)] if args.batch_only else sorted({1, min(16, len(ids)), len(ids)})):
             folder = args.out / str(n)
             folder.mkdir()
-            logits = forward(model, cfg, ids[:n], folder, routes[:n], hidden if n == len(ids) else None)
+            # Keep the short reference serial even when parallelizing a long batch.
+            with (ThreadPoolExecutor(args.workers) if n > 16 and args.workers > 1 else nullcontext()) as pool:
+                logits = forward(model, cfg, ids[:n], folder, routes[:n],
+                                 hidden if n == len(ids) else None, pool)
+            if n <= 16:
+                with (folder / "SHA256SUMS").open("x") as hashes:
+                    for stage in sorted(folder.glob("*.npy")):
+                        print(hashlib.sha256(stage.read_bytes()).hexdigest(), stage.name, sep="  ", file=hashes)
             print("top1", n, logits.argmax(1).tolist(), flush=True)
             if short is not None:
                 metrics = compare(short, logits[:len(short)])
                 (folder / "prefix.json").write_text(json.dumps(metrics, indent=2) + "\n")
             short = logits
     write_trace(args.out, ids, routes, args.decode_start)
+    if args.hidden:
+        seal_trace(args.out, ids, routes, args.decode_start)
 
 
 def main():
@@ -522,6 +619,9 @@ def main():
     parser.add_argument("--ggml", type=Path, help="trusted libggml-base with dequantize_row_*")
     parser.add_argument("--decode-start", type=int, help="first position of recorded answer tokens")
     parser.add_argument("--hidden", action="store_true", help="save router inputs [41,T,3072] FP16")
+    parser.add_argument("--batch-only", action="store_true", help="do not rerun short prefixes")
+    parser.add_argument("--workers", type=int, default=1,
+                        help="parallel expert/head jobs for >16 tokens; >1 requires threadpoolctl")
     args = parser.parse_args()
     cfg, tensors, locations = audit(args.files, args.headers_only)
     print(json.dumps(dict(headers_only=args.headers_only, **summary(tensors))), flush=True)

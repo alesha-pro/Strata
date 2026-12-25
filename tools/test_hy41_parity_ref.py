@@ -1,5 +1,6 @@
 """No network, model or GPU required. Run with unittest discovery in tools/."""
 import json
+import importlib.util
 from pathlib import Path
 import struct
 import tempfile
@@ -86,8 +87,61 @@ class NumericalTests(unittest.TestCase):
             summary = json.loads((out / "coverage.json").read_text())
             self.assertEqual(summary["prefill"]["layers"]["1"]["held_out_hit_rate"]["32"], 0)
             self.assertEqual(summary["decode"]["layers"]["1"]["held_out_hit_rate"]["32"], 1)
+            with (out / "hidden.f16").open("wb") as f:
+                f.truncate(41 * len(ids) * 3072 * 2 - 2)
+            with self.assertRaisesRegex(ValueError, "truncated"):
+                ref.seal_trace(out, ids, picks, 5)
+            self.assertFalse((out / "READY").exists())
+            np.ones((41, len(ids), 3072), dtype="<f2").tofile(out / "hidden.f16")
+            ref.seal_trace(out, ids, picks, 5)
+            self.assertEqual(json.loads((out / "READY").read_text())["records"], 410)
         x = np.array([[1.0, -5.0]], dtype="f")
         self.assertAlmostEqual(ref.compare(x, x + 3)["kl_mean"], 0)
+
+    @unittest.skipUnless(importlib.util.find_spec("threadpoolctl"), "requires optional threadpoolctl")
+    def test_parallel_heads_and_causal_tail(self):
+        rng = np.random.default_rng(9)
+        q = rng.standard_normal((520, 2, 256), dtype="f") / 8
+        kv = rng.standard_normal((520, 576), dtype="f") / 8
+        kb = rng.standard_normal((2, 512, 192), dtype="f") / 8
+        vb = rng.standard_normal((2, 256, 512), dtype="f") / 8
+        sink = np.ones((1, 2, 1), dtype="f")
+        with ref.ThreadPoolExecutor(2) as pool:
+            for mask in (np.tri(520, dtype=bool), None):
+                serial = ref.serial_heads(q, kv, kb, vb, sink, mask)
+                parallel = ref.parallel_heads(pool, q, kv, kb, vb, sink, mask)
+                np.testing.assert_allclose(parallel, serial, atol=1e-6, rtol=2e-5)
+
+    @unittest.skipUnless(importlib.util.find_spec("threadpoolctl"), "requires optional threadpoolctl")
+    def test_each_selected_expert_expanded_once(self):
+        rng = np.random.default_rng(2)
+        x = rng.standard_normal((80, 8), dtype="f")
+        router = rng.standard_normal((512, 8), dtype="f")
+        calls = []
+
+        def weight(name, expert=None):
+            if name == "ffn_gate_inp":
+                return router
+            if name == "exp_probs_b.bias":
+                return np.zeros(512, dtype="f")
+            if name == "post_ffw_norm":
+                return np.ones(8, dtype="f")
+            if expert is not None:
+                calls.append((name, int(expert)))
+                return np.eye(8, dtype="f") * (1 + int(expert) / 512)
+            return np.eye(8, dtype="f")
+
+        inputs = (weight, x, 1, lambda *_: None)
+        a = np.empty((80, 1, 16), dtype="<u2")
+        b = np.empty_like(a)
+        ref_out = ref.ffn(*inputs, a, None)
+        calls.clear()
+        with ref.ThreadPoolExecutor(3) as pool:
+            parallel = ref.ffn(*inputs, b, None, pool)
+        np.testing.assert_array_equal(a, b)
+        np.testing.assert_allclose(ref_out, parallel, atol=1e-6)
+        self.assertEqual(len(calls), 3 * len(np.unique(b)))
+        self.assertEqual(len(calls), len(set(calls)))
 
 
 if __name__ == "__main__":
