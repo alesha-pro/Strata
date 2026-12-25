@@ -9,6 +9,7 @@
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
+#include "strata/hy4flash_gguf/sampler.hpp"
 
 #include "../../src/hy4flash_gguf/sharded_head.hpp"
 #include "../../src/hy4flash_gguf/peer_reduce.cuh"
@@ -304,10 +305,18 @@ void test_sharded_head(cudaStream_t s, int ranks) {
                 } else {
                     for (int t = 0; t < m; ++t) {
                         auto a = ref.begin() + t * V, b = got.begin() + t * V;
+                        int excluded = -1;
                         for (int i = 0; i < k; ++i) {
-                            auto u = std::max_element(a, a + V), v = std::max_element(b, b + V);
-                            REQUIRE(u - a == v - b && *u == *v, "TP top%d row=%d M=%d pass=%d", i+1, t, m, pass);
-                            *u = *v = -std::numeric_limits<float>::infinity();
+                            auto u = std::max_element(a, a + V);
+                            REQUIRE(*u == b[u - a], "TP top%d row=%d M=%d pass=%d", i+1, t, m, pass);
+                            SamplerConfig config{};
+                            config.temperature = 0.f;
+                            config.excluded_token = excluded;
+                            Sampler sampler(config);
+                            REQUIRE(sampler.pick(got.data() + t * V, V, {}) == u - a,
+                                    "TP sampler rejected or misranked row=%d M=%d K=%d pass=%d", t, m, k, pass);
+                            excluded = int(u - a);
+                            *u = std::numeric_limits<float>::lowest();
                         }
                     }
                 }

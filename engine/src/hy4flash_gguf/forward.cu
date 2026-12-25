@@ -6311,9 +6311,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                  wk.sharded_head.prepare(res->peer_ranks, full.p, full.type, n_embd, vocab, stream))
             active_tp = &wk.sharded_head;
     }
-    const int tp_candidates = active_tp && !opt.prompt_rows && opt.greedy_candidates > 0 &&
-                              head_screen_mode != own::HeadScreenMode::Off ? head_screen_topk : 0;
-    if (!active_tp && !tp_team && opt.greedy_candidates && head_screen_mode != own::HeadScreenMode::Off && res && opt.want_logits &&
+    // A caller consuming complete logit rows must never see a candidate mask.
+    const bool screen_greedy = !teacher_fp32 && !opt.prompt_rows && opt.greedy_candidates > 0 &&
+                               head_screen_mode != own::HeadScreenMode::Off;
+    const int tp_candidates = active_tp && screen_greedy ? head_screen_topk : 0;
+    if (!active_tp && !tp_team && screen_greedy && res && opt.want_logits &&
         logit_rows >= 1 && logit_rows <= DenseResidency::Work::kPersistentMaxM) {
         W ow_pre = take(gg, head_slot, budget, "output.weight");
         if (ow_pre.p != nullptr &&
