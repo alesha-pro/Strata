@@ -3760,16 +3760,53 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
             }
             if(!wk.slices.tier.p){err="prefill borrow: tier allocation failed";return false;}
             if(had_heat)wk.slices.heat=std::move(heat);
-            // Kept slot numbers do not change. Move the retained prefixes between planar layouts,
-            // using a bounded temporary because cudaMemcpy does not permit overlapping ranges.
+            // Keep the physical slot number of every surviving key. Never
+            // rewarm evicted GPU-only prompt slots from the host on return.
+            // Placement-sensitive and frozen modes still restore their keys.
             auto& es=wk.slices;std::size_t restored=0,moved=0;int count=0,kept=0;
+            const char* admit = std::getenv("STRATA_HY4_FLASH_PREFILL_ADMIT");
+            const char* cpu = std::getenv("STRATA_HY4_FLASH_CPU_MISS_MAX");
+            const bool gpu_only = phase && collecting_experts() && opt.hy41_direct &&
+                (!admit || std::atoi(admit)) && (!cpu || !std::atoi(cpu)) &&
+                !es.expert_net && !es.hot_cache && !wk.team && !smart::enabled() && !hy41_split_enabled() &&
+                !opt.resident_experts && !opt.host_reference && !opt.speculative &&
+                !(opt.hooks && opt.hooks->observes_routes());
+            int evicted = 0;
+            if (gpu_only) {
+                for (std::size_t key = 0; key < wk.decode_slot_of.size(); ++key) {
+                    auto& slot = wk.decode_slot_of[key];
+                    if (slot < 0) continue;
+                    const int pi = es.pool_of[key / experts];
+                    if (pi < 0) continue;
+                    const auto& pool = es.pools[pi];
+                    if (slot >= pool.n - pool.overflow) {
+                        slot = -1;
+                        ++evicted;
+                    }
+                }
+            }
             const auto relayout_start=std::chrono::steady_clock::now();
             if(!old_pools.empty() && !es.pools_full && !live.empty()){
                 struct Move {std::size_t from,to,bytes;};std::vector<Move> moves;
+                // Copy only the live prefix of each plane. Large shifts can
+                // move in non-overlapping pieces directly in stream order.
+                int high[ExpertSlices::kMaxPools] = {};
+                for (int key : live) {
+                    const int pi = old_pool_of[key / experts];
+                    if (pi < 0) continue;
+                    if (pi >= es.n_pools || pi >= (int)old_pools.size() || es.pool_of[key / experts] != pi) {
+                        err = "prefill borrow: pool assignment changed"; return false;
+                    }
+                    const int slot = old_slot_of[key];
+                    const auto& old = old_pools[pi];
+                    const auto& now = es.pools[pi];
+                    if (slot < std::min(old.n - old.overflow, now.n - now.overflow))
+                        high[pi] = std::max(high[pi], slot + 1);
+                }
                 for(int pi=0;pi<es.n_pools;++pi){
                     if(pi>=(int)old_pools.size()){err="prefill borrow: pool topology changed";return false;}
                     const auto& old=old_pools[pi];const auto& now=es.pools[pi];
-                    const int rows=std::min(old.n-old.overflow,now.n-now.overflow);
+                    const int rows=high[pi];
                     for(int r=0;r<3;++r){
                         if(old.stride_r[r]!=now.stride_r[r]){err="prefill borrow: stride changed";return false;}
                         if(rows>0 && old.plane[r]!=now.plane[r])moves.push_back({old.plane[r],now.plane[r],(std::size_t)rows*now.stride_r[r]});
@@ -3777,16 +3814,23 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
                 }
                 const bool grows=!moves.empty() && moves.front().to>moves.front().from;
                 if(grows)std::reverse(moves.begin(),moves.end());
-                constexpr std::size_t tile=4ull<<20;Buf temp(moves.empty()?0:tile);
-                if(!moves.empty() && !temp.p){err="prefill borrow: relayout temporary failed";return false;}
+                constexpr std::size_t tile=4ull<<20;
+                Buf temp;
                 for(const auto& mv:moves){
                     if((mv.to>mv.from)!=grows){err="prefill borrow: non-monotonic planar move";return false;}
+                    const auto gap = grows ? mv.to - mv.from : mv.from - mv.to;
+                    const bool direct = gap >= std::min(tile, mv.bytes);
+                    if (!direct && !temp.p) {
+                        temp = Buf(tile);
+                        if (!temp.p) {err="prefill borrow: relayout temporary failed";return false;}
+                    }
                     for(std::size_t done=0;done<mv.bytes;){
-                        const std::size_t bytes=std::min(tile,mv.bytes-done);
+                        const std::size_t bytes=std::min(direct ? gap : tile,mv.bytes-done);
                         const std::size_t off=grows?mv.bytes-done-bytes:done;
                         char* base=static_cast<char*>(es.tier.p);
-                        if(cudaMemcpyAsync(temp.p,base+mv.from+off,bytes,cudaMemcpyDeviceToDevice,stream)!=cudaSuccess ||
-                           cudaMemcpyAsync(base+mv.to+off,temp.p,bytes,cudaMemcpyDeviceToDevice,stream)!=cudaSuccess){
+                        const void* src = base + mv.from + off;
+                        if ((!direct && cudaMemcpyAsync(temp.p,src,bytes,cudaMemcpyDeviceToDevice,stream)!=cudaSuccess) ||
+                           cudaMemcpyAsync(base+mv.to+off,direct ? src : temp.p,bytes,cudaMemcpyDeviceToDevice,stream)!=cudaSuccess){
                             err="prefill borrow: relayout copy failed";return false;}
                         done+=bytes;moved+=bytes;
                     }
@@ -3805,8 +3849,7 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
             if(!es.pools_full){
                 if(!es.ensure_copy()){err="prefill borrow: copy stream failed";return false;}
 
-                // Restore the original permanent keys to their original slots. New prompt admissions
-                // may use previously empty slots, but cannot displace the saved decode working set.
+                // Restore any protected keys displaced by the loan.
                 const auto& desired=phase?old_slot_of:wk.decode_slot_of;
                 for(std::size_t key=0;key<desired.size();++key){
                     const int il=(int)key/experts,e=(int)key%experts;
@@ -3858,6 +3901,8 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
                 if(restored && cudaStreamSynchronize(es.copy)!=cudaSuccess){err="prefill borrow: restore DMA failed";return false;}
             }
             const auto refill_end=std::chrono::steady_clock::now();
+            if (evicted)
+                std::fprintf(stderr, "HY4_FLASH_PREFILL_LOAN evicted=%d policy=gpu_only\n", evicted);
             if (restored && collecting_experts() && g_layer_major->super.profile)
                 g_layer_major->super.profile->refill_ms +=
                     std::chrono::duration<double,std::milli>(refill_end - refill_start).count();

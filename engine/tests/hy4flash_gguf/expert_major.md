@@ -65,8 +65,12 @@ Each layer gets a share of its format pool's remaining free slots. Its
 most frequently routed cold experts enter those slots by device copy
 before their staging bank is reused. The last logit request returns the
 loan. Newly released slots stay free for decode. There is no host warmup
-of those slots. Restoring pre-existing keys displaced by a later loan can
-still require host transfers. `HY4_FLASH_PREFILL_LOAN` reports those bytes
+of those slots. On subsequent plain GPU-only direct prompts a larger loan
+can evict the keys that occupied the new scratch area. Decode reloads
+them on demand. Keys outside that area retain their physical slot.
+Placement-sensitive modes, hot caches and frozen comparisons can still
+require host transfers to restore displaced keys.
+`HY4_FLASH_PREFILL_LOAN` reports those bytes
 and the separate cost of moving the planes within the device. Disable
 admission with `STRATA_HY4_FLASH_PREFILL_ADMIT=0` for a frozen comparison.
 One eager decode rebuilds scratch before graph capture. Use
