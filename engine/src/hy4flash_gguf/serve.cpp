@@ -318,7 +318,21 @@ int serve_loop(const ServeState& s) {
         long drafts_offered = 0, drafts_accepted = 0, windows = 0;
         double draft_ms = 0, verify_ms = 0, catchup_ms = 0, device_loop_ms=0;
         static const bool offload_stats=[] {const char* e=std::getenv("STRATA_HY4_FLASH_OFFLOAD_STATS");return e&&std::atoi(e)!=0;}();
-        struct Cost {OffloadCounters c;uint64_t rows=0,passes=0;double wall_ms=0;};
+        struct Cost {
+            OffloadCounters c;
+            uint64_t rows=0,passes=0;
+            double wall_ms=0;
+            void record(const OffloadCounters& before, const OffloadCounters& after,
+                        uint64_t inputs, uint64_t calls, double ms) {
+                rows+=inputs;passes+=calls;wall_ms+=ms;
+                c.expert_bytes+=after.expert_bytes-before.expert_bytes;
+                c.transfers+=after.transfers-before.transfers;
+                c.hits+=after.hits-before.hits;c.misses+=after.misses-before.misses;
+                c.window_layers+=after.window_layers-before.window_layers;
+                c.window_entries+=after.window_entries-before.window_entries;
+                c.window_unique+=after.window_unique-before.window_unique;
+            }
+        };
         Cost prompt_cost,decode_cost;
         bool quit = false;
         auto control = [&] {
@@ -362,16 +376,9 @@ int serve_loop(const ServeState& s) {
                 co.decode_equivalent=produced>0 && (exact==nullptr || std::atoi(exact)!=0);
             }
             if(!forward_prefill(*s.gguf,*s.g,*s.pack,input,logits,err,co))throw std::runtime_error(err);
-            if(offload_stats){
-                auto& cost=produced?decode_cost:prompt_cost;const auto& after=s.fo->dense->offload;
-                cost.rows+=input.size();++cost.passes;cost.wall_ms+=ms_since(cost_start);
-                cost.c.expert_bytes+=after.expert_bytes-before.expert_bytes;
-                cost.c.transfers+=after.transfers-before.transfers;
-                cost.c.hits+=after.hits-before.hits;cost.c.misses+=after.misses-before.misses;
-                cost.c.window_layers+=after.window_layers-before.window_layers;
-                cost.c.window_entries+=after.window_entries-before.window_entries;
-                cost.c.window_unique+=after.window_unique-before.window_unique;
-            }
+            if (offload_stats)
+                (produced ? decode_cost : prompt_cost).record(before, s.fo->dense->offload,
+                                                             input.size(), 1, ms_since(cost_start));
         };
         long dfly_rounds = 0, dfly_one_row = 0, dfly_fallbacks = 0, dfly_kv0_chosen = 0;
         long dfly_drafted = 0, dfly_gated = 0;
@@ -398,8 +405,15 @@ int serve_loop(const ServeState& s) {
 #endif
                 return sampler.pick(row, s.vocab, h);
             };
+            // DFly runs its own forward loop, bypassing run_target. The
+            // first output separates prompt counters from verification.
+            const auto before_prompt = s.fo->dense->offload;
+            auto before_decode = before_prompt;
             req.emit = [&](std::int32_t id, const float*) {
-                if (produced == 0) prompt_ms = ms_since(t_prompt);
+                if (produced == 0) {
+                    prompt_ms = ms_since(t_prompt);
+                    if (offload_stats) before_decode = s.fo->dense->offload;
+                }
                 std::printf("T %d\n", (int) id);
                 std::fflush(stdout);
                 ++produced;
@@ -438,6 +452,12 @@ int serve_loop(const ServeState& s) {
             dfly_fallbacks = st.fallbacks;
             dfly_propose_ms = st.propose_ms;
             dfly_verify_ms = st.verify_ms;
+            if (offload_stats && produced) {
+                const auto fresh = ids.size() - reuse;
+                prompt_cost.record(before_prompt, before_decode, fresh, (fresh+chunk-1)/chunk, st.prefill_ms);
+                const auto steps = st.rounds + st.ar_steps;
+                decode_cost.record(before_decode, s.fo->dense->offload, steps + st.offered, steps, st.verify_ms);
+            }
             dfly_kv0_chosen = st.kv0_chosen;
             dfly_drafted = st.drafted;
             dfly_gated = st.gated;

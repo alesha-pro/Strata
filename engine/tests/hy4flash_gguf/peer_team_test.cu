@@ -81,6 +81,35 @@ int main() try {
     if (ranks == 2 && stats.slots == 376 && (stats.cpu_picks != 4*27 || stats.staged_experts != 136))
         throw std::runtime_error("partial placement counters");
     if (stats.slots == experts && (stats.cpu_picks || stats.staged_bytes)) throw std::runtime_error("resident miss");
+    if (stats.slots == experts) {
+        // Compare all eight rows with the final eager pass. A replay must
+        // read live inputs and account for the rows even though it bypasses moe().
+        const int bytes = 8*dim*sizeof(float);
+        const auto eager = output;
+        cudaGraph_t graph;
+        cudaGraphExec_t exec;
+        check(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "EP capture");
+        team->moe(1, dx, di, dr, dy, 8, s);
+        check(cudaStreamEndCapture(s, &graph), "EP end");
+        check(cudaGraphInstantiate(&exec, graph, 0), "EP instantiate");
+        check(cudaGraphDestroy(graph), "EP graph destroy");
+        for (int i = 0; i < 3; ++i) {
+            if (i == 1) check(cudaMemsetAsync(dx, 0, bytes, s), "EP clear input");
+            if (i == 2) check(cudaMemcpyAsync(dx, x.data(), bytes, cudaMemcpyHostToDevice, s), "EP restore input");
+            check(cudaMemsetAsync(dy, 0xff, bytes, s), "EP poison");
+            check(cudaGraphLaunch(exec, s), "EP whole pass");
+            check(cudaMemcpyAsync(output.data(), dy, bytes, cudaMemcpyDeviceToHost, s), "EP output");
+            check(cudaStreamSynchronize(s), "EP whole pass sync");
+            const auto counts = team->finish(i ? 8 : 0);
+            if (counts.gpu_picks != stats.gpu_picks + (i+1)*8*picks || counts.cpu_picks)
+                throw std::runtime_error("EP replay counters");
+            for (int j = 0; j < 8*dim; ++j)
+                if (output[j] != (i == 1 ? 0.f : eager[j]))
+                    throw std::runtime_error("EP replay mismatch");
+        }
+        check(cudaGraphExecDestroy(exec), "EP exec destroy");
+        std::puts("resident whole-pass replay T=8 passed");
+    }
     constexpr int cols = 3072;
     for (int i = 0; i < cols; ++i)
         std::memcpy(weights.data()+i*(stride/dim), weights.data()+(i%17+2)*stride, stride/dim);

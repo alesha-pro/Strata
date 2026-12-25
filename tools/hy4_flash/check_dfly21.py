@@ -106,6 +106,13 @@ def run(args, label, flags, extra, cases):
             raise RuntimeError(f"{label} missing stats or neural failure")
         if graph and graph not in stderr:
             raise RuntimeError(f"{label} graph inactive")
+        if kind == "DFLY" and args.require_verify_replay:
+            width = args.require_verify_replay
+            # Proposal graphs run on the drafter alone. Demand a launch of an
+            # already instantiated target graph at the requested width.
+            captured = stderr.find(f"HY4_FLASH_DFLY_GRAPH captured T={width} ")
+            if captured < 0 or f"HY4_FLASH_DFLY_GRAPH replay w={width} " not in stderr[captured:]:
+                raise RuntimeError(f"{label} missing target graph capture and replay at width {width}")
         if warmup:
             stats = stats[1:]
             # The graph may have been captured on warmup, but a suffix hit
@@ -135,6 +142,8 @@ def main():
     parser.add_argument("--tokens", type=int, default=400)
     parser.add_argument("--warmup", type=int, default=0, help="unmeasured tokens on the interrupt prompt")
     parser.add_argument("--arm", action="append", help="repeat to select contenders, always including the baseline")
+    parser.add_argument("--require-verify-replay", type=int, choices=range(1, 9), metavar="ROWS",
+                        help="require each DFly arm to capture and replay a target graph with ROWS inputs")
     parser.add_argument("--timeout", type=int, default=1200)
     parser.add_argument("--seed", type=int, default=41)
     parser.add_argument("command", nargs=argparse.REMAINDER)

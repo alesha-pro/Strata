@@ -323,10 +323,16 @@ template<int R> class Group final : public Team {
         const bool cpu = b.partial && !prompt;
         const int count = picks*m, n = count*dim;
         select(0);
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        if (!prompt && !cpu) check(cudaStreamIsCapturing(main, &capture), "EP capture status");
+        const bool whole_pass = capture == cudaStreamCaptureStatusActive;
         if (prompt) fork(main);
         else {
             publish<R><<<(m*dim/4+255)/256,256,0,main>>>(inputs,x,ids,weights,m);
-            check(cudaEventRecord(a[0].ready,main), "EP packed inputs");
+            // All ranks must participate in the same DAG. Capturing local
+            // graph launches would leave other devices outside the replay.
+            if (whole_pass) fork(main);
+            else check(cudaEventRecord(a[0].ready,main), "EP packed inputs");
         }
         if (cpu) {
             check(cudaMemcpyAsync(ids_host, ids, count*4, cudaMemcpyDeviceToHost, main), "CPU ids");
@@ -357,7 +363,7 @@ template<int R> class Group final : public Team {
                 own::moe_combine_multi(r.parts, r.weights, nullptr, dma[g].x, dim, picks, m, s);
                 if (!prompt) decode(box[g], g, dma[g].x, m*dim, s);
             };
-            if (prompt) product();
+            if (prompt || whole_pass) product();
             else {
                 // Only stable per-rank inputs, slots and workspaces are captured.
                 // Instantiate all ranks before any replay can wait on its peers.
@@ -380,7 +386,7 @@ template<int R> class Group final : public Team {
             }
         }
         if (prompt) prefill<R>(dma, m*dim);
-        else for (int g = R-1; g >= 0; --g) {
+        else if (!whole_pass) for (int g = R-1; g >= 0; --g) {
             select(g);
             if (g) check(cudaStreamWaitEvent(a[g].stream, a[0].ready, 0), "EP packed wait");
             check(cudaGraphLaunch(b.local[g].graph[m], g ? a[g].stream : main), "EP replay");
@@ -399,7 +405,7 @@ template<int R> class Group final : public Team {
         // In decode the primary's sum already consumes every peer's packet,
         // so all input reads have completed. Other ranks finish on their own
         // streams before reusing scratch. DMA prefill needs the explicit join.
-        if (prompt) join(main);
+        if (prompt || whole_pass) join(main);
         check(cudaMemcpyAsync(latent, dma[0].x, m*dim*4, cudaMemcpyDeviceToDevice, main), "EP result");
         if (add) add_cpu<<<(m*dim+255)/256,256,0,main>>>(latent, cpu_dev, m*dim);
     }
@@ -553,7 +559,7 @@ public:
         return true;
     }
 
-    Stats finish() override {
+    Stats finish(int replay_rows) override {
         Restore restore;
         for (int g = 0; g < R; ++g) {
             select(g);
@@ -563,6 +569,7 @@ public:
             if (error) throw std::runtime_error("EP collective failed on rank " + std::to_string(g) +
                                                 ", bits " + std::to_string(error));
         }
+        stats.gpu_picks += replay_rows * picks * long(blocks.size());
         return stats;
     }
 };

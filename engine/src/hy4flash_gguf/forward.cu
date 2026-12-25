@@ -4272,7 +4272,12 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         err = "Hy4.1 CPU reference requires eager full-host mode without async or layer-major prefill";
         return false;
     }
-    const bool verify_prepare = !wk.team && !observe_routes && dfly_graph_option && graphs_enabled() && opt.exact_columns &&
+    // Peer capture is safe only with a complete tier. A partial tier
+    // synchronizes its CPU miss join on each block. Require an explicit
+    // DFly graph request to opt in to cross-device stream capture.
+    const bool peer_verify = wk.team && res && res->peer_full &&
+                             std::getenv("STRATA_HY4_FLASH_DFLY_GRAPH") != nullptr;
+    const bool verify_prepare = (!wk.team || peer_verify) && !observe_routes && dfly_graph_option && graphs_enabled() && opt.exact_columns &&
         opt.dfly != nullptr && opt.dfly->mode == DflyCapture::Mode::verify_window && nt >= 1 && nt <= DflyDrafter::kMaxK + 1 &&
         res != nullptr && opt.cache != nullptr && kv_format(*opt.cache) != kKvF32 && !g_layer_major &&
         !opt.on_block && !opt.on_attn && !opt.on_routing && !opt.teacher_state && !pt && !opt.poison_scratch;
@@ -5154,8 +5159,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, base_pos, 1).engaged !=
             indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, base_pos, nt).engaged;
     const bool pq_window = opt.cache != nullptr && kv_format(*opt.cache) != kKvF32 && nt >= 2 &&
-        (opt.exact_columns || (nt <= 4 && opt.decode_equivalent && pq_merged_env && !pq_crosses));
-    if (opt.decode_equivalent && pq_merged_env && opt.cache != nullptr && kv_format(*opt.cache) != kKvF32 && nt >= 2 && nt <= 4) {
+        (opt.exact_columns || (nt <= kWindowTokens && opt.decode_equivalent && pq_merged_env && !pq_crosses));
+    if (opt.decode_equivalent && pq_merged_env && opt.cache != nullptr && kv_format(*opt.cache) != kKvF32 &&
+        nt >= 2 && nt <= kWindowTokens) {
         static int said = 0;
         if ((said & (pq_window ? 1 : 2)) == 0) {
             said |= pq_window ? 1 : 2;
@@ -5333,9 +5339,23 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // ASYNC_MOE enables offload when the tier is partial; a complete tier never
     // enters that executor. Admit graphs from the actual execution path, since
     // the serving environment also enables ASYNC_MOE on fully resident models.
-    const bool verify_path = verify_geometry && wk.warm && wk.slices.complete &&
-                             !async_decode && !window_decode &&
+    // The async window and SmartCache already provide graph-stable
+    // workspaces. Use DFly's capture buffers and rewind metadata, not
+    // the separate NextN output buffer.
+    const bool window_verify = window_graph_option && window_decode;
+    const bool verify_path = verify_geometry && wk.warm && (wk.slices.complete || peer_verify || window_verify) &&
+                             !async_decode &&
                              !opt.logits_last_only && opt.want_logits;
+    if (opt.dfly && opt.exact_columns && !verify_path && wk.warm && dfly_graph_option &&
+        std::getenv("STRATA_HY4_FLASH_DFLY_GRAPH")) {
+        static bool reported = false;
+        if (!reported) {
+            std::fprintf(stderr, "HY4_FLASH_DFLY_GRAPH declined T=%d prepare=%d geometry=%d full=%d "
+                         "peer_full=%d window_graph=%d async=%d observers=%d\n", nt, verify_prepare,
+                         verify_geometry, wk.slices.complete, peer_verify, window_verify, async_decode, observe_routes);
+            reported = true;
+        }
+    }
     DenseResidency::Work::VerifyGraph* verify_entry = nullptr;
     if (verify_path) {
         d_logits = sc_pool.get(Scratch::kLogits, (std::size_t)vocab * nt * 4);
@@ -5545,7 +5565,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }();
         static const int verify_graph_max_nt = [] {
             const char* v = std::getenv("STRATA_HY4_FLASH_VERIFY_GRAPH_MAX_NT");
-            const int n = v != nullptr ? std::atoi(v) : 4;
+            const int n = v != nullptr ? std::atoi(v) : 8;
             return n < 1 ? 1 : (n > kWindowTokens ? kWindowTokens : n);
         }();
         // Prompt chunks in a speculative request also set speculative. Only decode-equivalent
@@ -5556,7 +5576,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                   wk.slices.complete && !window_decode && !async_decode &&
                                   wk.spec_warm_nt == nt;
         // Report the first declined window to explain why capture was skipped.
-        if (verify_graph_option && opt.speculative && opt.decode_equivalent && !spec_capture && il == 0) {
+        if (verify_graph_option && !opt.dfly && opt.speculative && opt.decode_equivalent && !spec_capture && il == 0) {
             static int said = 0;
             if (said++ == 0)
                 std::fprintf(stderr,
@@ -6559,7 +6579,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         if (verify_capturing || smart_decode)
         std::fprintf(stderr, "%s captured T=%d carry=%d nodes=%zu scratch_generation=%llu capture_ms=%.3f instantiate_ms=%.3f\n",
-                     window_graph_path?"HY4_FLASH_WINDOW_GRAPH":"HY4_FLASH_TOKEN_GRAPH",nt,base_pos%4,nodes,(unsigned long long)sc_pool.generation,
+                     verify_capturing ? "HY4_FLASH_DFLY_GRAPH" : window_graph_path ? "HY4_FLASH_WINDOW_GRAPH" : "HY4_FLASH_TOKEN_GRAPH",
+                     nt,base_pos%4,nodes,(unsigned long long)sc_pool.generation,
                      std::chrono::duration<double, std::milli>(capture_end-capture_start).count(),
                      std::chrono::duration<double, std::milli>(instantiate_end-instantiate_start).count());
     }
@@ -6573,7 +6594,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                          (int)idx_engaged, base_pos);
             verify_entry->replay_reported = true;
         }
-        if(window_graph_path) {
+        if(window_graph_path || (verify_entry && window_verify)) {
             if(legacy_window && (window_last<0 || !slices.wait_window_layer(window_last,window_epoch) || !slices.drain_window())) {
                 slices.window_fail("graph completion");cudaStreamSynchronize(stream);
                 err="window graph expert service failed";return false;
@@ -6672,7 +6693,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // Advanced only now: a pass that failed half way leaves the cache as it was, so a caller can retry
     // rather than find the sequence half extended.
     if (wk.team) {
-        const auto s = wk.team->finish();
+        const auto s = wk.team->finish(verify_replay ? nt : 0);
         res->tier_slots = res->tier_filled = s.slots;
         res->tier_bytes = s.bytes;
         res->cpu_experts = s.cpu_picks;

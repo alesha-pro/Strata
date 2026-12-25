@@ -122,6 +122,10 @@ Use `--warmup 32` for a separate request with checkpointing disabled before each
 
 For a partial expert tier on one RTX 3090, remove `--hy41-cpu-experts` and supply a fixed `--expert-vram` budget. The SM86 build with `-DSTRATA_HY41_SM86_MOE=ON` can use `STRATA_HY41_HYBRID=1` to handle misses on the CPU for all eight rows. Leave `STRATA_HY4_FLASH_ASYNC_MOE` and `STRATA_HY4_FLASH_WINDOW` off in this mode. To test the asynchronous offload window separately, disable hybrid routing and set both switches to `1` with `STRATA_DF_PDL=0`.
 
+To test the target CUDA graph at K=7, set `STRATA_HY4_FLASH_DFLY_GRAPH=1` and pass `--arm k7 --require-verify-replay 8` to the checker. The eight rows include the anchor. This check requires a capture and a subsequent replay of the target in addition to the proposal graph. It needs repeated windows of the same width. A fully resident peer team can capture the whole pass across cards. Partial peer placement still needs synchronous CPU joins. On one card, set `STRATA_HY4_FLASH_WINDOW_GRAPH=1` with the asynchronous window to allow capture, including with SmartCache.
+
+Use `STRATA_HY4_FLASH_SMART_PROFILE` for SmartCache or `STRATA_HY4_FLASH_EP_PROFILE` for peer placement. Set `STRATA_HY4_FLASH_OFFLOAD_STATS=1` to log the actual hits and misses. The DFly decode counters include rejected rows. Keep the profile training prompts separate from the test dialogs.
+
 ## Launch options
 
 | Option | Default | Meaning |
