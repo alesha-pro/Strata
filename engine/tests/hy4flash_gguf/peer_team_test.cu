@@ -3,6 +3,9 @@
 #include "peer_team.hpp"
 #include "peer_plan.hpp"
 #include "peer_reduce.cuh"
+#include "peer_attention.hpp"
+#include "strata/hy4flash_gguf/attention.hpp"
+#include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/hy4flash_gguf/cpu_experts.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 
@@ -10,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <random>
 #include <vector>
 
 using namespace strata::hy4_flash;
@@ -20,6 +24,79 @@ template<class T> T* gpu(size_t n, const T* src = nullptr) {
     check(cudaMalloc(&p, n*sizeof(T)), "test buffer");
     if (src) check(cudaMemcpy(p, src, n*sizeof(T), cudaMemcpyHostToDevice), "upload");
     return p;
+}
+
+static void check_heads(Team& team, int heads, int window, cudaStream_t stream) {
+    // Compare a contiguous primary result to the peer slices with real Q8
+    // layouts, nonuniform values, per-query visibility and unequal sinks.
+    constexpr int stride = 256;
+    std::mt19937 gen(9217 + heads);
+    auto scalar = [&] { return (int(gen()%256)-128)/256.f; };
+    auto matrix = [&](int in, int out) {
+        std::vector<uint8_t> v(heads * own::mmvq_weight_bytes(8, in, out));
+        for (size_t i = 0; i < v.size(); i += 34) {
+            const auto scale = __float2half(1.f/4096);
+            std::memcpy(v.data()+i, &scale, 2);
+            for (int j = 2; j < 34; ++j) v[i+j] = uint8_t(gen());
+        }
+        return gpu(v.size(), v.data());
+    };
+    auto* k = matrix(192,512);
+    auto* v = matrix(512,256);
+    std::vector<uint8_t> lat(stride*544);
+    std::vector<__half> pe(stride*64);
+    std::vector<float> sink(heads);
+    for (int t = 0; t < stride; ++t) {
+        for (int j = 0; j < 512; ++j) lat[t*544+j] = uint8_t(gen());
+        for (int j = 0; j < 16; ++j) {
+            const auto d = __float2half((1.f+scalar())/256);
+            std::memcpy(lat.data()+t*544+512+2*j, &d, 2);
+        }
+    }
+    for (auto& f : pe) f = __float2half(scalar());
+    for (auto& f : sink) f = scalar();
+    auto* dl = gpu(lat.size(), lat.data());
+    auto* dp = gpu(pe.size(), pe.data());
+    auto* ds = gpu(sink.size(), sink.data());
+    for (int m : {128,8}) {
+        int ne = heads*m;
+        std::vector<float> q(ne*256), rope(ne*64), ref(ne*256), got(ne*256);
+        for (auto& f : q) f = scalar();
+        for (auto& f : rope) f = scalar();
+        auto* dq = gpu(q.size(), q.data());
+        auto* dr = gpu(rope.size(), rope.data());
+        auto* qa = gpu<float>(ne*512);
+        auto* out = gpu<float>(ne*256);
+        auto* sc = gpu<char>(std::max(mla_absorb_scratch_bytes(192,m,heads),
+            mla_attention_scratch_bytes(512,256,heads,m,stride,0,m==8,window)));
+        std::vector<int32_t> pos(m), len(m), groups(ne);
+        for (int i=0; i<m; ++i) { pos[i]=stride-m+i; len[i]=pos[i]+1; }
+        for (int i=0; i<ne; ++i) groups[i] = i/m;
+        auto* at = gpu(m, pos.data());
+        auto* ends = gpu(m, len.data());
+        auto* map = gpu(ne, groups.data());
+        MlaPerQuery meta{ends, map};
+        const auto* pq = m == 8 ? &meta : nullptr;
+        const int ring = window ? stride-1 : 0;
+        mla_absorb(dq,k,8,256,192,512,heads,m,qa,sc,stream,pq);
+        mla_attention(qa,dr,dl,dp,kKvQ8,ds,v,8,512,64,256,heads,m,stride,at,nullptr,
+                      window,1.f/16,out,sc,stream,stride,nullptr,nullptr,0,0,pq,ring,true,false);
+        check(cudaMemcpyAsync(ref.data(),out,ref.size()*4,cudaMemcpyDeviceToHost,stream), "heads reference");
+        check(cudaMemsetAsync(out,0xff,got.size()*4,stream), "heads poison");
+        team.attend({heads,heads,m,stride,stride,window,ring,dq,dr,ds,k,v,dl,dp,8,8,
+                     at,nullptr,nullptr,nullptr,0,0,true,false,pq,out},stream);
+        check(cudaMemcpyAsync(got.data(),out,got.size()*4,cudaMemcpyDeviceToHost,stream), "heads result");
+        check(cudaStreamSynchronize(stream), "heads join");
+        float delta = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            if (!std::isfinite(ref[i]) || !std::isfinite(got[i])) throw std::runtime_error("nonfinite head");
+            delta = std::max(delta,std::abs(ref[i]-got[i]));
+        }
+        std::printf("heads=%d T=%d window=%d max_abs=%g\n",heads,m,window,delta);
+        if (delta != 0) throw std::runtime_error("peer head mismatch with fixed split count");
+        for (void* p : std::vector<void*>{dq,dr,qa,out,sc,at,ends,map}) check(cudaFree(p), "free");
+    }
+    for (void* p : std::vector<void*>{k,v,dl,dp,ds}) check(cudaFree(p), "free");
 }
 
 int main() try {
@@ -157,6 +234,10 @@ int main() try {
         if (std::memcmp(expected.data(), output.data(), cols*8*4)) throw std::runtime_error("TP mismatch");
     }
     std::puts("TP attention/shared output projections: bit exact");
+    if (attention_mode() == 3) {
+        check_heads(*team,32,0,s);
+        check_heads(*team,64,128,s);
+    }
     const char* sequence = std::getenv("STRATA_HY4_FLASH_EP_WO");
     if (sequence && std::atoi(sequence) && !overlap) {
         // Uneven partitions and different values across the boundaries.
