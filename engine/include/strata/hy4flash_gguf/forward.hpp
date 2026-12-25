@@ -127,6 +127,7 @@ struct ForwardOptions {
     /// Exact 1–4-row verification requires a cache and one indexer plan for the entire window.
     bool exact_columns = false;
     const Hooks* hooks = nullptr;
+    bool host_reference = false;
 };
 
 /// Preload the ordinary host copy or seed the bounded GPU/RAM pools before the first request.

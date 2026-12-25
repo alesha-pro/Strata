@@ -645,6 +645,14 @@ int run_impl(int argc, char** argv) {
     }
 
     const bool direct = has_flag(argc, argv, "--hy41-direct");
+    fo.host_reference = has_flag(argc, argv, "--hy41-cpu-experts");
+    if (fo.host_reference) {
+        if (!direct || fo.resident_experts) {
+            std::fprintf(stderr, "hy4_flash: --hy41-cpu-experts requires --hy41-direct without --resident-experts\n");
+            return 2;
+        }
+        std::fprintf(stderr, "HY41_CPU_EXPERTS reference=1 activation=Q8_K\n");
+    }
     std::string guard, shape;
     Geometry g;
     try {

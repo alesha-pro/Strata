@@ -167,6 +167,8 @@ struct ExpertAsyncGroup {
 struct LatentMoeWeights {
     const Hooks* hooks = nullptr;
     int block = 0, position = 0;
+    void (*host_parts)(void*, const int32_t*, const float*, float*, int, void*) = nullptr;
+    void* host_user = nullptr;
     const struct WindowExperts* window = nullptr;
     /// CPU execution context for host-resident MTP experts.
     const struct DraftExperts* draft_cpu = nullptr;

@@ -2576,7 +2576,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     if (cur == nullptr || out == nullptr || scratch == nullptr || stream == nullptr || w.gate_inp == nullptr ||
         w.routed_down == nullptr || w.routed_up == nullptr || w.gate_shexp == nullptr ||
         w.up_shexp == nullptr || w.down_shexp == nullptr || w.post_norm == nullptr ||
-        (!windowed && !fetched && !resident && !asynchronous && (w.gate_exps == nullptr || w.up_exps == nullptr || w.down_exps == nullptr)))
+        (!w.host_parts && !windowed && !fetched && !resident && !asynchronous && (w.gate_exps == nullptr || w.up_exps == nullptr || w.down_exps == nullptr)))
         throw std::invalid_argument("latent_moe: a stream and every weight (the expert tensors unless "
                                     "fetch_experts or resident is given)");
     if (n_embd <= 0 || expert_dim <= 0 || expert_ff <= 0 || n_expert <= 0 || k <= 0 || n_tok <= 0)
@@ -2674,9 +2674,9 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
             w_inv = (int32_t*) take(g * sizeof(int32_t));
         }
     }
-    const std::size_t gu_b = own::mmvq_weight_bytes(w.gate_exps_type, expert_dim, expert_ff);
-    const std::size_t up_b = own::mmvq_weight_bytes(w.up_exps_type, expert_dim, expert_ff);
-    const std::size_t dn_b = own::mmvq_weight_bytes(w.down_exps_type, expert_ff, expert_dim);
+    const std::size_t gu_b = w.host_parts ? 0 : own::mmvq_weight_bytes(w.gate_exps_type, expert_dim, expert_ff);
+    const std::size_t up_b = w.host_parts ? 0 : own::mmvq_weight_bytes(w.up_exps_type, expert_dim, expert_ff);
+    const std::size_t dn_b = w.host_parts ? 0 : own::mmvq_weight_bytes(w.down_exps_type, expert_ff, expert_dim);
 
     // ---- the router scores the FULL-WIDTH cur. gate_inp is F32 here, so this is a plain GEMV, not a matvec
     // through the quantised path.
@@ -2800,10 +2800,19 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
                          resident ? 1 : 0, w.resident_base, w.resident_slot_of != nullptr ? 1 : 0,
                          w.fetch_experts != nullptr ? 1 : 0, asynchronous ? 1 : 0,
                          w.gate_exps != nullptr ? 1 : 0, n_tok, k,
-                         (resident && w.resident_base >= 0) ? "BATCHED-MMQ"
+                         w.host_parts ? "CPU reference"
+                         : (resident && w.resident_base >= 0) ? "BATCHED-MMQ"
                          : resident                        ? "per-token resident"
                          : w.fetch_experts != nullptr      ? "per-token fetch"
                                                            : "per-token direct");
+    }
+    if (w.host_parts) {
+        if (expert_dim != 1536 || expert_ff != 1536 || n_expert != 512 || k != 16 ||
+            windowed || asynchronous || resident || w.draft_cpu)
+            throw std::invalid_argument("invalid CPU reference execution mode");
+        w.host_parts(w.host_user, ids, routed_in, parts, n_tok, stream);
+        own::moe_combine_multi(parts, rw, nullptr, latent, expert_dim, k, n_tok, stream);
+        batched = true;
     }
     if(windowed) {
         window_experts(routed_in,parts,w,expert_dim,expert_ff,n_tok,swiglu_clamp,stream);

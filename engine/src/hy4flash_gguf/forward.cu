@@ -22,6 +22,7 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #include "strata/hy4flash_gguf/dfly.hpp"
 
 #include "strata/hy4flash_gguf/engram_io.hpp"
+#include "hy41_cpu.hpp"
 #include "strata/ngram/ple_reader.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
@@ -630,6 +631,29 @@ private:
     const std::function<void(int)>* fn_ = nullptr;
     int total_ = 0, next_ = 0, done_ = 0;
     bool stop_ = false;
+};
+
+struct HostPass {
+    Pool* workers;
+    Hy41CpuExpert expert;
+    static void run(void* user, const int32_t* device_ids, const float* input, float* output, int nt, void* stream) {
+        auto& pass = *static_cast<HostPass*>(user);
+        const auto st = static_cast<cudaStream_t>(stream);
+        std::vector<int32_t> ids(std::size_t(nt) * 16);
+        std::vector<float> rows(std::size_t(nt) * 1536), parts(ids.size() * 1536);
+        if (cudaMemcpyAsync(ids.data(), device_ids, ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            cudaMemcpyAsync(rows.data(), input, rows.size() * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess)
+            throw std::runtime_error("Hy4.1 host expert input transfer failed");
+        for (int id : ids)
+            if (id < 0 || id >= 512) throw std::runtime_error("invalid Hy4.1 expert id");
+        pass.workers->run(int(ids.size()), [&](int i) {
+            pass.expert.compute(ids[i], rows.data() + (i / 16) * 1536, parts.data() + std::size_t(i) * 1536);
+        });
+        if (cudaMemcpyAsync(output, parts.data(), parts.size() * sizeof(float), cudaMemcpyHostToDevice, st) != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess)
+            throw std::runtime_error("Hy4.1 host expert output transfer failed");
+    }
 };
 
 /// Leave enough device memory for forward scratch when admitting weights to the cache.
@@ -2831,7 +2855,7 @@ struct DenseResidency::Work {
     std::unique_ptr<EngramRows> engram;
     std::vector<uint8_t> engram_raw;   ///< the reader's destination, one step's rows, reused
     /// Keep row-reader threads alive across decode steps.
-    std::unique_ptr<Pool> engram_pool;
+    std::unique_ptr<Pool> engram_pool, host_workers;
     /// One captured attention half per trunk block, built on the first decode step and replayed after.
     std::vector<cudaGraphExec_t> attn_graph;
     /// Graphs embed scratch addresses. Invalidate them when the captured layout changes.
@@ -3685,7 +3709,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         return true;
     }();
-    const bool observe_routes = opt.hooks && opt.hooks->observes_routes();
+    const bool observe_routes = opt.host_reference || (opt.hooks && opt.hooks->observes_routes());
+    if (opt.host_reference && (async_option || opt.resident_experts || g_layer_major)) {
+        err = "Hy4.1 CPU reference requires eager full-host mode without async or layer-major prefill";
+        return false;
+    }
     const bool verify_prepare = !observe_routes && dfly_graph_option && graphs_enabled() && opt.exact_columns &&
         opt.dfly != nullptr && opt.dfly->mode == DflyCapture::Mode::verify_window && nt >= 1 && nt <= DflyDrafter::kMaxK + 1 &&
         res != nullptr && opt.cache != nullptr && kv_format(*opt.cache) != kKvF32 && !g_layer_major &&
@@ -3786,7 +3814,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     std::size_t* budget = res != nullptr ? &res->bytes : nullptr;
 
     // ---- the VRAM tier, opened once per residency, sized from the file's own strides.
-    if (wk.slices.slot_bytes == 0) open_expert_tier(wk.slices, gg, g, opt);
+    if (!opt.host_reference && wk.slices.slot_bytes == 0) open_expert_tier(wk.slices, gg, g, opt);
 
     // Use one timestamp across all layers so layer-major prefill does not age early layers faster.
     if (wk.slices.hot_cache && !(auto_chunk_on() && !g_auto_dispatch && nt>kGemmT) && (!g_layer_major || g_layer_major->layer==0)) wk.slices.heat.advance_tokens((uint64_t)nt);
@@ -5257,11 +5285,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             mw.gate_exps = nullptr; mw.gate_exps_type = t_ge;
             mw.up_exps = nullptr;   mw.up_exps_type = t_ue;
             mw.down_exps = nullptr; mw.down_exps_type = t_de;
-            if (!window_decode && !async_decode && !slices.open_block(gg, blk(il), il, expert_dim, expert_ff, stream)) {
+            if (!opt.host_reference && !window_decode && !async_decode && !slices.open_block(gg, blk(il), il, expert_dim, expert_ff, stream)) {
                 err = "forward_prefill: cannot open block " + std::to_string(il) + "'s expert slices";
                 return false;
             }
-            if (slices.n_slots <= 0) {
+            if (!opt.host_reference && slices.n_slots <= 0) {
                 err = "forward_prefill: block " + std::to_string(il) + " has nowhere to put its experts";
                 return false;
             }
@@ -5290,7 +5318,16 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     }
                 }
             }
-            if(window_decode) {
+            std::unique_ptr<HostPass> host;
+            if (opt.host_reference) {
+                if (!wk.host_workers) wk.host_workers = std::make_unique<Pool>(16);
+                const auto plane = [&](const TensorInfo* t) {
+                    return Hy41CpuPlane(gg.at(gg.data_start() + t->offset, tensor_payload_bytes(*t)), t->type);
+                };
+                host.reset(new HostPass{wk.host_workers.get(), {plane(ti_ge), plane(ti_ue), plane(ti_de), g.swiglu_clamp}});
+                mw.host_user = host.get();
+                mw.host_parts = HostPass::run;
+            } else if(window_decode) {
                 mw.window=&slices.window_exec.layers[il]->device;
             } else if (async_decode) {
                 mw.async_group=&async_groups[(std::size_t)il];
