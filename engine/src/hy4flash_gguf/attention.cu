@@ -2914,7 +2914,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     // Group the chunk's routed rows by expert before running MMQ.
     bool batched = false;
     if (w.team) {
-        w.team->moe(w.block, routed_in, ids, rw, latent, n_tok, stream);
+        w.team->moe(w.block, routed_in, ids, rw, latent, n_tok, stream, cur);
         batched = true;
     } else if (smart_window) {
         w.window->smart->run(w.window->smart_block, routed_in, ids, rw, parts, latent, n_tok, stream);

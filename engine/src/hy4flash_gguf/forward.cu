@@ -6698,10 +6698,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         res->tier_bytes = s.bytes;
         res->cpu_experts = s.cpu_picks;
         res->cpu_result_bytes = s.cpu_result_bytes;
-        res->h2d_bytes = s.staged_bytes;
+        res->h2d_bytes = s.staged_bytes + s.forecast_bytes;
         res->tier_hits = s.gpu_picks;
         res->tier_misses = s.cpu_picks;
-        res->offload = {s.staged_bytes, s.staged_experts, uint64_t(s.gpu_picks), uint64_t(s.cpu_picks)};
+        res->offload = {s.staged_bytes + s.forecast_bytes, s.staged_experts + s.forecast_uploads,
+                        uint64_t(s.gpu_picks), uint64_t(s.cpu_picks)};
     }
     if (opt.cache != nullptr) opt.cache->len += nt;
     if (res != nullptr && !wk.team) {

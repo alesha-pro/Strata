@@ -50,7 +50,13 @@ int main(int argc, char** argv) try {
         dev[k] = allocate(bank[k].size(), p);
     }
     if (f.peek() != EOF) throw std::runtime_error("wrong sample length");
-    auto team = peer::Team::create(ranks, {layer}, 0);
+    const bool forecast = std::getenv("STRATA_HY4_EXPERTNET_PATH") != nullptr;
+    std::vector<peer::Layer> layers{layer};
+    if (forecast) {
+        layers.push_back(layer);
+        layers.back().block = 2;
+    }
+    auto team = peer::Team::create(ranks, layers, 0);
     ExpertGroup group{dev[0], bytes(gu), dev[1], bytes(gu), dev[2], bytes(dn)};
     cudaStream_t stream;
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "sample stream");
@@ -71,6 +77,7 @@ int main(int argc, char** argv) try {
         }
         for (int j = 0; j < K; ++j) w[t*K+j] *= 3.998f/sum;
     }
+    if (forecast && std::find(ids.begin(), ids.begin()+K, E-1) == ids.begin()+K) ids[0] = E-1;
     auto* di = allocate(ids.size(), ids.data());
     auto* dx = allocate(x.size(), x.data());
     auto* dw = allocate(w.size(), w.data());
@@ -78,8 +85,16 @@ int main(int argc, char** argv) try {
     auto* parts = allocate<float>(x.size()*K);
     auto* ws = allocate<uint8_t>(scratch(max_m));
     for (int m : {1,8,max_m}) {
+        if (forecast && m <= 8) {
+            // Synthetic predictor targets block 2. Drain the copy stream to
+            // test a guaranteed hit, independently of PCIe scheduling.
+            team->moe(1, dx, di, dw, dy, m, stream, dx);
+            check(cudaStreamSynchronize(stream), "forecast source");
+            team->finish();
+        }
+        const auto before = team->finish();
         auto run = [&](bool parallel) {
-            if (parallel) team->moe(1,dx,di,dw,dy,m,stream);
+            if (parallel) team->moe(forecast ? 2 : 1,dx,di,dw,dy,m,stream);
             else {
                 sm86::run(group,gu,dn,dx,di,nullptr,parts,m,7.f,ws,stream);
                 sm86::combine(parts,dw,dy,m,stream);
@@ -108,9 +123,13 @@ int main(int argc, char** argv) try {
             worst = std::max(worst,std::abs(err));
         }
         const double rel = std::sqrt(sse/norm);
-        printf("gu=%d dn=%d M=%d ranks=%d resident=%d single_us=%.3f ep_us=%.3f max_abs=%g rel_l2=%g cpu_jobs=%ld\n",
-               gu,dn,m,ranks,stats.slots,single,multi,worst,rel,stats.cpu_picks);
-        if (!(rel < (stats.slots == E ? 0.002 : 0.04))) throw std::runtime_error("excessive EP error");
+        const int resident = stats.slots / int(layers.size());
+        printf("gu=%d dn=%d M=%d ranks=%d resident=%d single_us=%.3f ep_us=%.3f max_abs=%g rel_l2=%g cpu_jobs=%ld forecast_picks=%zu forecast_bytes=%zu\n",
+               gu,dn,m,ranks,resident,single,multi,worst,rel,stats.cpu_picks,
+               stats.forecast_picks-before.forecast_picks,stats.forecast_bytes);
+        if (forecast && m <= 8 && stats.forecast_picks == before.forecast_picks)
+            throw std::runtime_error("expected the fixture's cold expert 511 to land");
+        if (!(rel < (resident == E ? 0.002 : 0.04))) throw std::runtime_error("excessive EP error");
     }
     team.reset();
     for (void* p : std::vector<void*>{di,dx,dw,dy,parts,ws,dev[0],dev[1],dev[2]}) check(cudaFree(p), "free");

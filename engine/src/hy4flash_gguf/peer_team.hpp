@@ -20,6 +20,7 @@ struct Stats {
     int slots = 0;
     size_t bytes = 0, staged_bytes = 0, staged_experts = 0;
     size_t cpu_result_bytes = 0;
+    size_t forecast_bytes = 0, forecast_picks = 0, forecast_uploads = 0;
     long gpu_picks = 0, cpu_picks = 0;
 };
 
@@ -31,7 +32,7 @@ public:
                                         size_t primary_workspace = 0);
     virtual ~Team() = default;
     virtual void moe(int block, const float* x, const int32_t* ids, const float* weights,
-                     float* latent, int rows, void* stream) = 0;
+                     float* latent, int rows, void* stream, const float* hidden = nullptr) = 0;
     // Output-row TP: exact same per-row dot product, no split of a quantization block.
     virtual bool project(int block, bool shared, int type, const void* weight, const void* q8,
                          float* out, int in, int cols, int rows, void* stream) = 0;
