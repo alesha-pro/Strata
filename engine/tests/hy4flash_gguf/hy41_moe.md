@@ -60,6 +60,26 @@ It first checks each rank against single-token calls. It reports the
 median CUDA event time on each rank, with the slowest median shown
 separately. Peer transfers and other layers are outside the interval.
 
+## All-row model check
+
+Run the direct engine with `--tokens-file`, `--hy41-all-logits` and
+`--dump-logits`. Give the scorer a CPU reference directory containing
+`tokens.npy` and `N/logits.npy` for the complete prompt. The text IDs
+must include the next token after the final input row.
+
+```sh
+python3 engine/tests/hy4flash_gguf/sm86_moe_logits.py ref candidate.f32 ids4097
+```
+
+The scorer reads 32 rows at a time. It reports KL from the CPU reference
+to the candidate and the change in next-token negative log likelihood.
+The 95% interval uses 4096 bootstrap samples with seed 42. It resamples
+contiguous blocks of 32 for complete multi-block prompts and individual
+positions for the short probe. A pass requires at least one reference
+prediction with probability at least 0.90, agreement on every such
+prediction, mean KL at most 0.004 and an interval containing zero.
+This test does not exercise speculative acceptance or cache restore.
+
 ## GGUF inventory
 
 Read GGUF v3 tensor directories at these revisions.
