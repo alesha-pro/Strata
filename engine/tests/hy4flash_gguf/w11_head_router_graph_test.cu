@@ -6,6 +6,7 @@
 #include "strata/hy4flash_gguf/attention.hpp"
 #include "strata/hy4flash_gguf/head_screen.hpp"
 #include "strata/hy4flash_gguf/ihc.hpp"
+#include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 
@@ -243,6 +244,83 @@ double bench_ms(cudaStream_t s, int warmup, int iters, const std::function<void(
 // ===========================================================================
 // PART 1: Exact Q8/Q6/Q4 Bound-and-Recheck LM Head 0-ULP Verification
 // ===========================================================================
+// Exercise both ring destinations at a prefix, a wrap and a rewind using
+// the same executable graph. The reference stages the two matvecs separately.
+void test_compact_mla(cudaStream_t s) {
+    constexpr int D = 256, M = 8;
+    std::mt19937 rng(93);
+    std::normal_distribution<float> nd(0.f, 0.08f);
+    auto values = [&](int n) {
+        std::vector<float> v(n);
+        for (auto& x : v) x = nd(rng);
+        return v;
+    };
+    const auto w = pack_weights(own::kTypeQ6_K, values(D * (D + 576)), D, D + 576);
+    DevBuf weights(w.size()), x(M * D * 4), q8(own::act_size(D, M)), norm(512 * 4), pos(M * 4);
+    weights.put(w);
+    x.put(values(M * D));
+    norm.put(std::vector<float>(512, 1.f));
+    const void* kv = weights.as<char>() + own::mmvq_weight_bytes(own::kTypeQ6_K, D, D);
+    const auto size = mla_project_scratch_bytes(D, D, 512, D, 64, 1, M);
+    DevBuf refbuf(size), buf(size);
+    std::string err;
+    KvCache ref, got;
+    for (auto* c : {&ref, &got}) {
+        REQUIRE(kv_cache_init_hybrid(*c, {true, false}, 512, 512, 64, 16384, 512, kKvQ8, err, 1, 1, 64),
+                "compact KV init: %s", err.c_str());
+    }
+    const auto input = mat_stage(nullptr, x.as<float>(), q8.p, D, M, s);
+    CK(cudaStreamSynchronize(s));
+    auto project = [&](MlaProjected& pj, int layer, bool compact) {
+        mla_project(x.as<float>(), weights.p, 14, norm.as<float>(), weights.p, 14, kv, 14,
+                    norm.as<float>(), D, D, 512, D, 64, 1, M, pos.as<int>(), 1e-6f, 10000.f,
+                    compact ? buf.p : refbuf.p, pj, compact ? input : MatIn{}, s, {},
+                    compact ? &got : nullptr, layer, pos.as<int>());
+    };
+    auto same = [](const void* a, const void* b, int at, int bytes) {
+        std::vector<unsigned char> x(bytes), y(bytes);
+        CK(cudaMemcpy(x.data(), static_cast<const char*>(a) + at * bytes, bytes, cudaMemcpyDefault));
+        CK(cudaMemcpy(y.data(), static_cast<const char*>(b) + at * bytes, bytes, cudaMemcpyDefault));
+        return x == y;
+    };
+    for (int layer : {0, 1}) {
+        MlaProjected pj{};
+        cudaGraph_t graph{};
+        cudaGraphExec_t exec{};
+        CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+        project(pj, layer, true);
+        CK(cudaStreamEndCapture(s, &graph));
+        REQUIRE(pj.appended, "compact append was not selected");
+        CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        CK(cudaGraphDestroy(graph));
+        for (int at : {0, 4093, 4089}) {
+            std::vector<int> positions(M);
+            std::iota(positions.begin(), positions.end(), at);
+            pos.put(positions);
+            MlaProjected expected{};
+            project(expected, layer, false);
+            REQUIRE(kv_cache_append(ref, layer, at, expected.kv_cmpr, expected.k_pe, M, err, s),
+                    "compact reference append: %s", err.c_str());
+            CK(cudaGraphLaunch(exec, s));
+            CK(cudaStreamSynchronize(s));
+            REQUIRE(same(expected.q, pj.q, 0, M * D * 4), "compact query mismatch");
+            for (int p : positions) {
+                int slot = p & (got.cap_of(layer) - 1);
+                REQUIRE(same(ref.kv_cmpr[layer], got.kv_cmpr[layer], slot, 544) &&
+                        same(ref.k_pe[layer], got.k_pe[layer], slot, 128), "compact ring layer=%d p=%d", layer, p);
+                if (!layer) continue;
+                REQUIRE(same(ref.host_kv_cmpr[layer], got.host_kv_cmpr[layer], p, 544) &&
+                        same(ref.host_k_pe[layer], got.host_k_pe[layer], p, 128), "compact backing p=%d", p);
+                if (p < got.dsa_prefix_slots)
+                    REQUIRE(same(ref.dsa_prefix_cmpr[layer], got.dsa_prefix_cmpr[layer], p, 544) &&
+                            same(ref.dsa_prefix_pe[layer], got.dsa_prefix_pe[layer], p, 128), "compact prefix p=%d", p);
+            }
+        }
+        CK(cudaGraphExecDestroy(exec));
+    }
+    std::puts("  PASS compact Q6_K projection and byte-exact Q8 SWA/DSA graph append, wrap and rewind");
+}
+
 void test_head_screen_parity(cudaStream_t s) {
     std::printf("=== [W11 Test 1] Exact Bound-and-Recheck LM Head (0-ULP parity) ===\n");
     const int D = 3072;
@@ -413,7 +491,7 @@ void test_head_screen_parity(cudaStream_t s) {
 // ===========================================================================
 // PART 2: Fused Glue & Fused Router 0-ULP Parity
 // ===========================================================================
-void test_fused_glue_and_router_parity(cudaStream_t s) {
+void test_fused_glue_and_router_parity(cudaStream_t s, bool bench) {
     std::printf("=== [W11 Test 2] Fused Glue & Fused Router 512->top16 (0-ULP parity) ===\n");
     std::mt19937 rng(1234);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -456,7 +534,7 @@ void test_fused_glue_and_router_parity(cudaStream_t s) {
     std::printf("  PASS rms_norm_quantize_act cols={128,1536,3072,12288} x M={1,4,8} (0 ULP)\n");
 
     // 2b. hc_reduce_rms_quantize_act & hc_post_flat_rms_quantize_act & sigmoid_gate_quantize_act & embed_tokens_dev
-    for (int M : {1, 4, 8}) {
+    for (int M : {1, 2, 3, 4, 5, 6, 7, 8, 512}) {
         std::vector<float> hx((size_t) M * hc_w), hmix((size_t) M * 2 * hc), hsc(2), hbase(2 * hc), hnw(D);
         for (auto& v : hx) v = nd(rng);
         for (auto& v : hmix) v = nd(rng);
@@ -561,6 +639,38 @@ void test_fused_glue_and_router_parity(cudaStream_t s) {
         REQUIRE(dred_fus.get<float>(D * M) == dred_ref.get<float>(D * M), "transition reduced M=%d", M);
         REQUIRE(dq_fus.get<uint8_t>(dq_ref.n) == dq_ref.get<uint8_t>(dq_ref.n), "transition Q8 M=%d", M);
 
+        if (bench && (M == 1 || M == 4 || M == 8 || M == 512)) {
+            for (bool merged : {false, true}) {
+                // Same state and phase order. Each replay updates the post gates.
+                CK(cudaMemcpyAsync(dpost_fus.p, dpost_ref.p, dpost_ref.n, cudaMemcpyDeviceToDevice, s));
+                cudaGraph_t graph{};
+                cudaGraphExec_t exec{};
+                CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+                if (merged) {
+                    REQUIRE(own::hc_transition(dy.as<float>(), dx.as<float>(), dpost_fus.as<float>(), fn.as<float>(),
+                                               dsc.as<float>(), dbase.as<float>(), dnw.as<float>(), M,
+                                               rms_eps, hc_eps, mag, dst_fus.as<float>(), scratch.as<float>(),
+                                               dmix.as<float>(), dred_fus.as<float>(), dq_fus.p, s), "capture");
+                } else {
+                    own::hc_post_flat_rms_quantize_act(dy.as<float>(), dx.as<float>(), dpost_fus.as<float>(),
+                        D, hc, M, rms_eps, dst_fus.as<float>(), scratch.as<float>(),
+                        scratch.as<float>() + M * hc_w, s);
+                    hc_pre_fused_norm_q8(dst_fus.as<float>(), fn.p, dsc.as<float>(), dbase.as<float>(),
+                        dnw.as<float>(), D, hc, M, 2 * hc, rms_eps, hc_eps, mag, scratch.p, dmix.as<float>(),
+                        dpre.as<float>(), dpost_fus.as<float>(), dred_fus.as<float>(), dq_fus.p, s, nullptr, 0, true);
+                }
+                CK(cudaStreamEndCapture(s, &graph));
+                size_t count = 0;
+                CK(cudaGraphGetNodes(graph, nullptr, &count));
+                REQUIRE(count == (merged ? 1 : 3), "transition graph nodes=%zu", count);
+                CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+                CK(cudaGraphDestroy(graph));
+                const double ms = bench_ms(s, 5, 31, [&] { CK(cudaGraphLaunch(exec, s)); });
+                std::printf("  transition M=%d nodes=%zu median_us=%.3f (warm F32 weights)\n", M, count, ms * 1000);
+                CK(cudaGraphExecDestroy(exec));
+            }
+        }
+
         // sigmoid_gate_quantize_act
         const int aw = 2048;
         std::vector<float> hkqv((size_t) M * aw), hgate((size_t) M * aw);
@@ -579,7 +689,7 @@ void test_fused_glue_and_router_parity(cudaStream_t s) {
         REQUIRE(std::memcmp(kr.data(), kf.data(), kr.size() * 4) == 0, "sigmoid_gate_quantize f32 mismatch");
         REQUIRE(std::memcmp(sqr.data(), sqf.data(), sqr.size()) == 0, "sigmoid_gate_quantize q8 mismatch");
     }
-    std::printf("  PASS hc_reduce_rms_quantize + hc_post_flat_rms_quantize + sigmoid_gate_quantize x M={1,4,8} (0 ULP)\n");
+    std::printf("  PASS hc_reduce_rms_quantize + hc_post_flat_rms_quantize + transition + sigmoid_gate_quantize x M={1..8,512} (0 ULP)\n");
 
     // 2c. embed_tokens_dev parity (Q8_0, BF16, Q6_K)
     {
@@ -980,8 +1090,10 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--no-bench") == 0) do_bench = false;
     }
 
+    if (const char* v = std::getenv("STRATA_HY41_COMPACT_MLA"); v && std::atoi(v))
+        test_compact_mla(stream);
     test_head_screen_parity(stream);
-    test_fused_glue_and_router_parity(stream);
+    test_fused_glue_and_router_parity(stream, do_bench);
     if (do_bench) bench_w11_sm86(stream);
 
     CK(cudaStreamDestroy(stream));
