@@ -594,6 +594,11 @@ int run(int argc, char** argv) {
 
 namespace {
 int run_impl(int argc, char** argv) {
+#ifdef STRATA_HY41_SM86_MOE
+    struct TeacherScope {
+        ~TeacherScope() { teacher_fp32 = false; }
+    } teacher_scope;
+#endif
     const char* path = model_path(argc, argv);
     if (path == nullptr) {
         std::fprintf(stderr, "hy4_flash: no --model / --native; this path is only reached with one\n");

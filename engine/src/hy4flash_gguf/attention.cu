@@ -112,7 +112,7 @@ __device__ __forceinline__ float warp_max_f(float v) {
 }
 
 /// Rotate adjacent pairs using the CUDA RoPE angle calculation.
-template<bool Picture>
+template<bool Picture, bool Teacher = false>
 __global__ __launch_bounds__(kBlock) void rope_norm_k(const float* x_, float* out_,
                                                       int head_dim, int n_rot, int n_head, int n_tok,
                                                       const int32_t* positions_,
@@ -137,8 +137,20 @@ __global__ __launch_bounds__(kBlock) void rope_norm_k(const float* x_, float* ou
             const int axis = j < 30 ? j % 3 : 0;
             pos = pos < image.length ? image.axes[axis * image.length + pos] : pos + image.delta;
         }
-        const float theta = (float) pos * __powf(theta_scale, (float) j);
-        const float c = __cosf(theta), s = __sinf(theta);
+        float c, s;
+        if constexpr (Teacher) {
+            // Match the reference's direct exponent and round only after sin/cos.
+            // A rounded per-step base accumulates phase error at long positions.
+            const double angle = double(pos) * pow(double(theta_scale), -2.0 * j / n_rot);
+            double sn, cs;
+            sincos(angle, &sn, &cs);
+            c = float(cs);
+            s = float(sn);
+        } else {
+            const float theta = (float) pos * __powf(theta_scale, (float) j);
+            c = __cosf(theta);
+            s = __sinf(theta);
+        }
 
         // The rotary tail may be a slice of a wider strided head.
         const long long src = (t * n_head + h) * (long long) src_head_dim + src_off;
@@ -147,8 +159,13 @@ __global__ __launch_bounds__(kBlock) void rope_norm_k(const float* x_, float* ou
         // NORM: the pair is ADJACENT - 2j and 2j+1. NeoX would use j and j + n_rot/2.
         const float x0 = x[src + 2 * j];
         const float x1 = x[src + 2 * j + 1];
-        out[dst + 2 * j] = x0 * c - x1 * s;
-        out[dst + 2 * j + 1] = x0 * s + x1 * c;
+        if constexpr (Teacher) {
+            out[dst + 2 * j] = __fmul_rn(x0, c) - __fmul_rn(x1, s);
+            out[dst + 2 * j + 1] = __fmul_rn(x0, s) + __fmul_rn(x1, c);
+        } else {
+            out[dst + 2 * j] = x0 * c - x1 * s;
+            out[dst + 2 * j + 1] = x0 * s + x1 * c;
+        }
     }
 }
 
@@ -212,8 +229,8 @@ void rope_norm(const float* x, float* out, int head_dim, int n_rot, int n_head, 
             throw std::invalid_argument("rope_norm: out must equal x or not overlap it");
     }
 
-    const float theta_scale = powf(freq_base, -2.0f / (float) n_rot);
-    const auto kernel = image.axes ? rope_norm_k<true> : rope_norm_k<false>;
+    const float theta_scale = teacher_fp32 ? freq_base : powf(freq_base, -2.0f / (float) n_rot);
+    const auto kernel = teacher_fp32 ? rope_norm_k<false, true> : image.axes ? rope_norm_k<true> : rope_norm_k<false>;
     launch_pdl(kernel, grid_for((long long) (n_rot / 2) * n_head * n_tok), kBlock, 0,
                static_cast<cudaStream_t>(stream), x, out, head_dim, n_rot, n_head, n_tok, positions,
                theta_scale, src_head_dim, src_off, head_dim, 0, image);
@@ -238,9 +255,9 @@ void rope_norm_head_tail(const float* x, float* out, int head_dim, int n_rot, in
     if (out != x)
         rope_front_copy_k<<<grid_for((long long) nope * n_head * n_tok), kBlock, 0,
                             static_cast<cudaStream_t>(stream)>>>(x, out, head_dim, nope, n_head, n_tok);
-    const float theta_scale = powf(freq_base, -2.0f / (float) n_rot);
+    const float theta_scale = teacher_fp32 ? freq_base : powf(freq_base, -2.0f / (float) n_rot);
     // Both RoPE layouts share the same angle kernel.
-    const auto kernel = image.axes ? rope_norm_k<true> : rope_norm_k<false>;
+    const auto kernel = teacher_fp32 ? rope_norm_k<false, true> : image.axes ? rope_norm_k<true> : rope_norm_k<false>;
     launch_pdl(kernel, grid_for((long long) (n_rot / 2) * n_head * n_tok), kBlock, 0,
                static_cast<cudaStream_t>(stream), x, out, n_rot, n_rot, n_head, n_tok, positions,
                theta_scale, head_dim, nope, head_dim, nope, image);
