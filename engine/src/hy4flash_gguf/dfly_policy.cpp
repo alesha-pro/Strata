@@ -88,7 +88,10 @@ bool dfly_gate_config_parse(const std::string& spec, DflyGateConfig& c, std::str
         }
         double v = 0.0;
         if (!parse_number(val, v)) { err = "'" + item + "': not a number"; return false; }
-        if (key == "p_min") {
+        if (key == "live") {
+            if (v != 0.0 && v != 1.0) { err = "live must be 0 or 1"; return false; }
+            t.live = v != 0.0;
+        } else if (key == "p_min") {
             if (v < 0.0 || v > 1.0) { err = "p_min must be in [0, 1]"; return false; }
             t.p_min = v;
         } else if (key == "eta") {
@@ -104,7 +107,7 @@ bool dfly_gate_config_parse(const std::string& spec, DflyGateConfig& c, std::str
             if (v <= 0.0 || v > 1.0) { err = key + " must be in (0, 1]"; return false; }
             (key == "alpha" ? t.costs.cost_alpha : t.costs.cost_alpha_up) = v;
         } else {
-            err = "unknown key '" + key + "' (a, b, p_min, eta, bias_limit, rate_decay, alpha, alpha_up)";
+            err = "unknown key '" + key + "' (a, b, live, p_min, eta, bias_limit, rate_decay, alpha, alpha_up)";
             return false;
         }
     }
@@ -123,13 +126,44 @@ double DflyConfidenceGate::p(int slot, float conf) const {
 
 double DflyConfidenceGate::rate() const { return ms_ > 0.0 ? tok_ / ms_ : 0.0; }
 
-int DflyConfidenceGate::choose(const float* conf, int k) {
+void DflyConfidenceGate::residency(double fraction) {
+    if (std::isfinite(fraction)) hit_rate_ = std::clamp(fraction, 0.0, 1.0);
+}
+
+void DflyConfidenceGate::routing(double hits, double misses) {
+    if (!(hits >= 0 && misses >= 0 && hits + misses > 0)) return;
+    hits_ = c_.rate_decay * hits_ + hits;
+    picks_ = c_.rate_decay * picks_ + hits + misses;
+    residency(hits_ / picks_);
+}
+
+int DflyConfidenceGate::choose(const float* conf, int k, double proposal_ms) {
     k = std::clamp(k, 0, kDflyPolicySlots);
     for (int i = 0; i < k; ++i) {
         if (!std::isfinite(conf[i]) || (c_.p_min > 0.0 && p(i, conf[i]) < c_.p_min)) {
             k = i;
             break;
         }
+    }
+    if (c_.live && k > 0) {
+        // A hot row amortizes weight reads. Price cold rows linearly until
+        // this width has enough observed timings to override that prior.
+        const double scale = costs_ && costs_->n_scale ? costs_->scale : 0;
+        const auto cost = [&](int j) {
+            const double prior = hit_rate_ * c_.costs.cost_ratio[j] + (1.0 - hit_rate_) * (j + 1);
+            if (!(scale > 0)) return prior;
+            const double n = costs_->n[j];
+            return proposal_ms + (prior * scale + n * costs_->estimate(c_.costs, j)) / (1 + n);
+        };
+        int best = 0;
+        double outputs = 1, reach = 1, rate = 1 / cost(0);
+        for (int j = 1; j <= k; ++j) {
+            reach *= p(j-1, conf[j-1]);
+            outputs += reach;
+            const double candidate = outputs / cost(j);
+            if (candidate > rate) { best = j; rate = candidate; }
+        }
+        return best;
     }
     const double lambda = rate();
     if (k == 0 || !(lambda > 0.0)) return k;   // the request's first round verifies everything: it sets lambda

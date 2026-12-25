@@ -233,6 +233,9 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     // Checked before anything is output, so a request that cannot draft fails without a partial answer.
     // The synchronous host reference has no expert tier or async window.
     const bool offload_verify = !fo.host_reference && !dense_experts_complete(dense);
+    const int slots = (g.trunk_blocks - g.dense_blocks) * g.n_experts;
+    if (gcfg.live && offload_verify && slots > 0)
+        gate.residency(double(dense.tier_filled) / slots);
     // Both peer and hybrid executors join CPU misses for every verify width.
     // The latter cannot run with ASYNC_MOE, which the ordinary window needs.
     if (offload_verify && !dense.peer_ranks && !hy41_split_enabled() && !expert_window_enabled()) {
@@ -273,20 +276,19 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             return fail("dfly: internal state out of step at " + std::to_string(a));
         const auto t_round = std::chrono::steady_clock::now();
         const int remaining = req.max_new - (int) produced.size();
-        int cap = std::min(req.k_max, remaining - 1);
+        int cap = std::min(DflyDrafter::kMaxK, remaining - 1);
         // One indexer plan for the whole window; otherwise shorten it (a = 2047 drafts nothing).
         while (cap > 0 && indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, a, 1).engaged !=
                               indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, a, cap + 1).engaged)
             --cap;
-        // The legal maximum is cap; every window drafts all of it (the test hook may draft less).
-        int k = cap;
+        // The neural draft limit does not restrict a verified prompt copy.
+        const int copied = suffix.next(history, cap, remaining - 1, draft);
+        if (!copied) cap = std::min(cap, req.k_max);
+        int k = copied ? copied : cap;
         if (!kseq.ks.empty()) k = std::min(cap, kseq.at(round_index));
         bool fell_back = false;
         double propose_ms = 0.0;
-        const int copied = suffix.propose(history, k, draft);
-        if (copied) {
-            k = copied;
-        } else if (k > 0) {
+        if (!copied && k > 0) {
             const auto tp = std::chrono::steady_clock::now();
             const DflyResult r = rt.drafter.propose(xa, a, ctx, k, draft, conf, err);
             propose_ms = ms_since(tp);
@@ -303,7 +305,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         // How many of the k drafts the verify takes: all of them, or the confidence gate's (or the hook's) prefix.
         int kv = k;
         if (k > 0 && !kvseq.ks.empty()) kv = std::min(k, kvseq.at(round_index));
-        else if (!copied && k > 0 && req.window == DflyWindow::confidence) kv = gate.choose(conf, k);
+        else if (!copied && k > 0 && req.window == DflyWindow::confidence) kv = gate.choose(conf, k, propose_ms);
         ++round_index;
         const int w = kv + 1;
         std::vector<int32_t> inputs{xa};
@@ -327,6 +329,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         co.exact_columns = true;
         rt.win.mode = DflyCapture::Mode::verify_window;
         dlg = nullptr;
+        const auto before = dense.offload;
         const auto tv = std::chrono::steady_clock::now();
         const bool ok = forward_prefill(gguf, g, pack, inputs, lg, err, co);
         const double verify_ms = ms_since(tv);
@@ -340,6 +343,8 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             case DflyCapture::Execution::capture: ++cost.captures; cost.capture_ms += verify_ms; break;
             case DflyCapture::Execution::replay: ++cost.replays; cost.replay_ms += verify_ms; break;
         }
+        if (gcfg.live && dense.offload.hits >= before.hits && dense.offload.misses >= before.misses)
+            gate.routing(dense.offload.hits - before.hits, dense.offload.misses - before.misses);
 
         // ---- row by row: sample-and-match. Each pick sees the picks before it in `history`, as the plain path's
         // would; a row past a pick that differs from its draft is never read.

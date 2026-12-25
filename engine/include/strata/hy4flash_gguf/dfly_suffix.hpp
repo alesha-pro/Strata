@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -12,6 +13,8 @@ namespace strata::hy4_flash {
 class DflySuffix {
     static constexpr int gram = 5, min_copy = 6, buckets = 1 << 16;
     std::vector<int> ends_, previous_;
+    std::array<int32_t, 32> chain_{};
+    int start_ = 0, predicted_ = 0, issued_ = 0;
 
     static unsigned bucket(const int32_t* end) {
         uint32_t h = 2166136261u;
@@ -54,6 +57,24 @@ public:
         const int count = std::min(cap, n - best);
         std::copy_n(h + best, count, out);
         return count;
+    }
+
+    // A long copy can span several eight-row verification windows. Reuse
+    // the continuation only when every preceding token, including the
+    // target's bonus token, matches the committed history.
+    int next(const std::vector<int32_t>& history, int cap, int remaining, int32_t* out) {
+        if (ends_.empty() || cap < 1 || remaining < 1) return 0;
+        int used = int(history.size()) - start_;
+        if (used != issued_ + 1 || used >= predicted_ ||
+            !std::equal(chain_.begin(), chain_.begin() + used, history.begin() + start_)) {
+            start_ = int(history.size());
+            used = 0;
+            predicted_ = propose(history, std::min<int>(chain_.size(), remaining), chain_.data());
+        }
+        const int take = std::min({remaining, cap, predicted_ - used});
+        std::copy_n(chain_.data() + used, take, out);
+        issued_ = used + take;
+        return take;
     }
 };
 

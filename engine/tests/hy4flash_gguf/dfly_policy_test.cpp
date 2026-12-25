@@ -26,6 +26,40 @@ int main() {
     {
         DflyGateConfig cfg;
         std::string err;
+        check(dfly_gate_config_parse("live=1,p_min=0.25,a=1,b=0", cfg, err), "parse live gate");
+        check(!dfly_gate_config_parse("live=2", cfg, err) && cfg.live, "refuse invalid live flag");
+        DflyWindowCosts costs;
+        DflyConfidenceGate gate(cfg, &costs);
+        const float p[]{0.8f, 0.8f, 0.8f, 0.8f, 0.8f, 0.8f, 0.8f};
+        gate.residency(0.1);
+        check(gate.choose(p, 7) == 0, "cold prior favors a single row");
+        gate.routing(1000, 0);
+        check(gate.choose(p, 7) >= 3, "live hits override initial residency");
+        gate.routing(0, 10000);
+        check(gate.hit_rate() < 0.1 && gate.choose(p, 7) == 0, "live misses narrow the target");
+        gate.observe(p, 0, 1, 0, 5, 15);
+        check(gate.choose(p, 7, 10) > 0, "amortize an expensive proposal");
+    }
+    {
+        DflySuffix index(true);
+        std::vector<int32_t> h;
+        for (int i = 0; i < 37; ++i) h.push_back(i);
+        h.insert(h.end(), {0,1,2,3,4});
+        int32_t out[7]{};
+        for (int i = 5; i <= 29; i += 8) {
+            check(index.next(h, 7, 32, out) == 7 && out[0] == i && out[6] == i+6,
+                  "32-token lookup spans four bounded verification calls");
+            h.insert(h.end(), out, out+7);
+            h.push_back(i+7);
+        }
+        h.insert(h.end(), {0,1,2,3,4});
+        check(index.next(h, 7, 32, out) == 7, "copy before rejection");
+        h.insert(h.end(), {5,6,7,8,9,10,11,999});
+        check(index.next(h, 7, 32, out) == 0, "a different bonus invalidates the rest of the chain");
+    }
+    {
+        DflyGateConfig cfg;
+        std::string err;
         check(dfly_gate_config_parse("p_min=0.5,a=1,b=0", cfg, err), "floor parses");
         check(!dfly_gate_config_parse("p_min=1.1", cfg, err) && cfg.p_min == 0.5, "invalid floor");
         DflyConfidenceGate gate(cfg, nullptr);

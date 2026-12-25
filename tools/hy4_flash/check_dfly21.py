@@ -175,8 +175,11 @@ def main():
         arms.append(("mtp_hybrid", mtp + ["2"], {**mg, **lookup}))
     graph = {"STRATA_HY4_FLASH_DFLY_PROPOSAL_GRAPH": "1"}
     draft = ["--draft", "dfly", "--draft-model", str(args.draft.resolve()), "--draft-max"]
-    for k in range(4, 8):
+    for k in range(2, 8):
         arms.append((f"k{k}", draft + [str(k)], graph))
+    for k in (3, 4, 7):
+        arms.append((f"live{k}", draft + [str(k), "--draft-window", "confidence"],
+                     {**graph, **lookup, "STRATA_HY4_FLASH_DFLY_GATE": "live=1,p_min=0.25"}))
     for floor in ("0.35", "0.50", "0.65"):
         arms.append((f"p{floor}", draft + ["7", "--draft-window", "confidence"],
                      {**graph, "STRATA_HY4_FLASH_DFLY_GATE": f"p_min={floor}"}))

@@ -46,6 +46,7 @@ struct DflyGateConfig {
     double eta = 0.05;          ///< learning rate of the per-request bias; 0: the offline fit only
     double bias_limit = 2.0;    ///< |bias| stays below this (in logits)
     double rate_decay = 0.9;    ///< lambda: decayed tokens over decayed ms, per round
+    bool live = false;          ///< maximize expected outputs / round time using live expert misses
     DflyCostConfig costs;
 };
 
@@ -61,7 +62,10 @@ public:
 
     /// First verify the prefix above p_min to set lambda. Later rounds
     /// also account for the cost of each additional target row.
-    int choose(const float* conf, int k);
+    int choose(const float* conf, int k, double proposal_ms = 0.0);
+    void residency(double fraction);
+    void routing(double hits, double misses);
+    double hit_rate() const { return hit_rate_; }
     /// After the rewind: kv drafts verified, m outputs, r matched; `rest_ms` the round minus the proposal,
     /// `round_ms` the whole round. `conf` the same values `choose` saw.
     void observe(const float* conf, int kv, int m, int r, double rest_ms, double round_ms);
@@ -74,6 +78,7 @@ private:
     DflyGateConfig c_;
     DflyWindowCosts* costs_;
     double bias_ = 0.0, tok_ = 0.0, ms_ = 0.0;
+    double hit_rate_ = 1.0, hits_ = 0.0, picks_ = 0.0;
 };
 
 }  // namespace strata::hy4_flash
