@@ -2800,6 +2800,13 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     MatIn cur_im = cur_in;
     if (cur_im.q8 == nullptr) cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteRoutedDn);
 
+    // The shared FFN consumes the 3072-wide input. It cannot be a 17th
+    // latent (1536-wide) pick. Keep it local when forking so that a second
+    // TP operation cannot race EP on the team's streams or scratch.
+    bool local_shared = false;
+#ifdef STRATA_HY41_SM86_MOE
+    local_shared = w.team && n_tok <= 8 && sm86::fused_window() && !teacher_fp32;
+#endif
     // Compute the unclamped shared expert from the original hidden state.
     const auto shared_expert = [&](void* st, void* branch_q8) {
         // w13: gate and up read the same images of `cur` and have the same shape. The GEMM has no pair, so
@@ -2818,7 +2825,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
             mat_apply(h, w.down_shexp_type, w.down_shexp, shexp, expert_ff, n_embd, n_tok, st, kSiteShexpDn);
         } else {
             own::swiglu_quantize_act(sh_gate, sh_up, branch_q8, expert_ff, n_tok, st);
-            if (!w.team || !w.team->project(w.block, true, w.down_shexp_type, w.down_shexp,
+            if (local_shared || !w.team || !w.team->project(w.block, true, w.down_shexp_type, w.down_shexp,
                                             branch_q8, shexp, expert_ff, n_embd, n_tok, st))
                 mat_apply(mat_staged(cur_im.mc,sh_gate,branch_q8,expert_ff,n_tok,st),w.down_shexp_type,
                           w.down_shexp,shexp,expert_ff,n_embd,n_tok,st,kSiteShexpDn);
@@ -2839,7 +2846,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
 
     // Keep GEMM on its bound stream when processing prompt chunks.
     ShexpStream* fork = nullptr;
-    if (!w.team && !asynchronous && shexp_stream_on() && cur_in.q8 != nullptr && !mat_gemm_path(cur_in.mc, n_tok))
+    if ((!w.team || local_shared) && !asynchronous && shexp_stream_on() && cur_in.q8 != nullptr && !mat_gemm_path(cur_in.mc, n_tok))
         fork = shexp_stream();
     if (fork != nullptr && !w.collect) {
         if (cudaEventRecord(fork->fork, static_cast<cudaStream_t>(stream)) != cudaSuccess ||
@@ -2986,8 +2993,16 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         batched = true;
     } else if (!batched && native && !windowed && !asynchronous && !fetched) {
         ExpertGroup direct{w.gate_exps,gu_b,w.up_exps,up_b,w.down_exps,dn_b};
-        native_parts(resident ? *w.resident : direct, resident ? w.resident_slot_of : nullptr);
-        sm86::combine(parts, rw, latent, n_tok, stream);
+        if (n_tok <= 8 && sm86::fused_window() && !teacher_fp32 && !trace) {
+            ExpertGroup planes = resident ? *w.resident : direct;
+            planes.index = nullptr;
+            sm86::weighted(planes, w.gate_exps_type, w.down_exps_type, routed_in, ids,
+                           resident ? w.resident_slot_of : nullptr, rw, latent, n_tok,
+                           swiglu_clamp, mmq_scratch, stream);
+        } else {
+            native_parts(resident ? *w.resident : direct, resident ? w.resident_slot_of : nullptr);
+            sm86::combine(parts, rw, latent, n_tok, stream);
+        }
         batched = true;
     }
 #endif

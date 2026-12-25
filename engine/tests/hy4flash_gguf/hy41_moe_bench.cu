@@ -7,6 +7,8 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -184,20 +186,67 @@ int main(int argc,char** argv) {
     int* dp=upload(index);
     CK(cudaMemset(parts,0xff,n*D*4));
     run(planes,gu,dn,dx,di,ds,parts,m,10.f,ws,nullptr,fp32);
+    float fold_us=0;
+    if (!fp32 && m <= 8) {
+        CK(cudaEventRecord(begin));
+        for (int i=0; i<20; ++i)
+            weighted(planes,gu,dn,dx,di,ds,dw,y,m,10.f,ws,nullptr);
+        CK(cudaEventRecord(end));
+        CK(cudaEventSynchronize(end));
+        CK(cudaEventElapsedTime(&fold_us,begin,end));
+        fold_us*=1000.f/20;
+        // Missing slots must contribute zero even if scratch starts dirty.
+        CK(cudaMemset(parts,0,n*D*4));
+        run(planes,gu,dn,dx,di,ds,parts,m,10.f,ws,nullptr);
+        combine(parts,dw,y,m,nullptr);
+        std::vector<float> masked(m*D);
+        CK(cudaMemcpy(masked.data(),y,m*D*4,cudaMemcpyDeviceToHost));
+        CK(cudaMemset(ws,0xff,scratch(m)));
+        cudaStream_t st;
+        cudaGraph_t graph;
+        cudaGraphExec_t executable;
+        CK(cudaStreamCreateWithFlags(&st,cudaStreamNonBlocking));
+        CK(cudaStreamBeginCapture(st,cudaStreamCaptureModeThreadLocal));
+        weighted(planes,gu,dn,dx,di,ds,dw,y,m,10.f,ws,st);
+        CK(cudaStreamEndCapture(st,&graph));
+        size_t nodes=0;
+        CK(cudaGraphGetNodes(graph,nullptr,&nodes));
+        if (nodes!=2) {fprintf(stderr,"unexpected graph size %zu\n",nodes);return 7;}
+        CK(cudaGraphInstantiate(&executable,graph,nullptr,nullptr,0));
+        auto replay=[&](const std::vector<float>& expected) {
+            CK(cudaGraphLaunch(executable,st));
+            CK(cudaStreamSynchronize(st));
+            CK(cudaMemcpy(repeat.data(),y,m*D*4,cudaMemcpyDeviceToHost));
+            return std::memcmp(repeat.data(),expected.data(),m*D*4)==0;
+        };
+        if (!replay(masked)) {fprintf(stderr,"rank fold mismatch\n");return 8;}
+        std::vector<int> identity(E);
+        for (int e=0;e<E;++e) identity[e]=e;
+        CK(cudaMemcpy(ds,identity.data(),E*4,cudaMemcpyHostToDevice));
+        if (!replay(result)) {fprintf(stderr,"resident fold mismatch\n");return 9;}
+        CK(cudaMemset(ds,0xff,E*4));
+        if (!replay(std::vector<float>(m*D))) {fprintf(stderr,"stale slot map\n");return 10;}
+        CK(cudaGraphExecDestroy(executable));
+        CK(cudaGraphDestroy(graph));
+        CK(cudaStreamDestroy(st));
+    }
     auto misses=planes;
     misses.index=dp;
     run(misses,gu,dn,dx,di,nullptr,parts,m,10.f,ws,nullptr,fp32);
     combine(parts,dw,y,m,nullptr);
     CK(cudaMemcpy(repeat.data(),y,m*D*4,cudaMemcpyDeviceToHost));
     if (repeat!=result) {fprintf(stderr,"split route mismatch\n");return 5;}
-    if (m<=16) {
+    // The tensor-core prompt route rounds its input to half. Its gate
+    // is FP32 KL, not bit equality with Q8 verify.
+    const char* cut=std::getenv("STRATA_HY41_MOE_MMA_MIN");
+    if (m<=16 && (fp32 || !cut || m<std::clamp(std::atoi(cut),16,FirstMma))) {
         launch(true);
         CK(cudaMemcpy(repeat.data(),y,m*D*4,cudaMemcpyDeviceToHost));
         if (repeat!=result) {fprintf(stderr,"verify vs decode mismatch\n");return 6;}
     }
     float baseline=argc>5 && !fp32?time(true,m<=16?10:1):0;
-    printf("gu=%d dn=%d m=%d active=%d us=%.3f loop_us=%.3f GBs=%.3f TFLOPs=%.4f max_abs=%.8g cos=%.10f mean_kl=%.9g max_kl=%.9g\n",
-        gu,dn,m,active,us[2],baseline,active*(2.*bytes(gu)+bytes(dn))/us[2]/1e3,
+    printf("gu=%d dn=%d m=%d active=%d us=%.3f loop_us=%.3f masked_fold_us=%.3f GBs=%.3f TFLOPs=%.4f max_abs=%.8g cos=%.10f mean_kl=%.9g max_kl=%.9g\n",
+        gu,dn,m,active,us[2],baseline,fold_us,active*(2.*bytes(gu)+bytes(dn))/us[2]/1e3,
         6.*n*D*D/us[2]/1e6,peak,xy/sqrt(xx*yy),kl/m,maxkl);
     CK(cublasDestroy(handle));
     CK(cudaDeviceReset());

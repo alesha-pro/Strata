@@ -6,6 +6,7 @@
 #include <mma.h>
 #include <stdexcept>
 #include <algorithm>
+#include <cstdlib>
 #include <type_traits>
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
@@ -170,10 +171,11 @@ __device__ inline float dot16(Codes w, const Q8& x, int h) {
 
 // Eight lanes own one row. For a repeated expert the weights stay in
 // registers while the columns of its verify window pass through.
-template<int T,bool GU,int N>
+template<int T,bool GU,int N,bool Single=false>
 __device__ __forceinline__ void small_rows(Tile tile, const int* pairs, Ptr a, Ptr b,
-        const Q8* x, Q8* hidden, float* parts, float clamp, float* tmp) {
-    int t=threadIdx.x, lane=t%8, r=blockIdx.x*32+t/8;
+        const Q8* x, Q8* hidden, float* parts, float clamp, float* tmp, bool local = false,
+        int start = 0) {
+    int t=threadIdx.x, lane=t%8, r=(Single ? start : blockIdx.x*32)+t/8;
     constexpr int stride=6*block_bytes(T);
     float g[N]={},u[N]={};
     #pragma unroll 1
@@ -187,7 +189,7 @@ __device__ __forceinline__ void small_rows(Tile tile, const int* pairs, Ptr a, P
         #pragma unroll
         for (int j=0;j<N;j++) if (j<tile.count) {
             int p=pairs ? pairs[tile.start+j] : tile.start;
-            const Q8& q=x[(GU?p/K:p)*B+k];
+            const Q8& q=x[(local ? 0 : (GU?p/K:p)*B)+k];
             float d=__half2float(q.d),s=__half2float(q.sum);
             // Fix the order of contraction for single- and multi-column paths.
             // Otherwise NVCC can choose different FMAs after unrolling the verify loop.
@@ -214,7 +216,10 @@ __device__ __forceinline__ void small_rows(Tile tile, const int* pairs, Ptr a, P
     }
     if constexpr (GU) {
         __syncthreads();
-        for (int j=t/32;j<tile.count;j+=8) {
+        if constexpr (Single) {
+            if (t < 128) pack(tmp[t],hidden+(start+t)/32);
+            __syncthreads();
+        } else for (int j=t/32;j<tile.count;j+=8) {
             int p=pairs ? pairs[tile.start+j] : tile.start;
             pack(tmp[j*32+t%32],hidden+p*B+blockIdx.x);
         }
@@ -239,6 +244,118 @@ __global__ void small(ExpertGroup w, const int* ids, const int* map, const Tile*
     Ptr b=Ptr(w.up)+w.up_stride*tile.slot;
     if (tile.count==1) small_rows<T,GU,1>(tile,pairs,a,b,x,hidden,parts,clamp,tmp);
     else small_rows<T,GU,16>(tile,pairs,a,b,x,hidden,parts,clamp,tmp);
+}
+
+// A verifier wave contains at most 128 independent picks. Bypass the
+// counting sort and stage a Q8 row in each active CTA. Negative slots never
+// touch either plane, so CPU misses and staged experts can share parts.
+__device__ inline int slot(ExpertGroup w, const int* ids, const int* map, int p) {
+    if (w.index) return w.index[p];
+    int e = ids ? ids[p] : p;
+    return map ? map[e] : e;
+}
+
+template<int T>
+__global__ void window_gate(ExpertGroup w, const int* ids, const int* map,
+                             const float* input, Q8* hidden, float clamp) {
+    __shared__ Q8 q[B];
+    __shared__ float tmp[32];
+    const int p = blockIdx.y;
+    const int e = slot(w, ids, map, p);
+    if (e < 0) return;
+    #pragma unroll
+    for (int c = threadIdx.x; c < D; c += 256)
+        pack(input[p/K*D+c], q+c/32);
+    __syncthreads();
+    small_rows<T,true,1>({e,p,1}, nullptr, Ptr(w.gate)+w.gate_stride*e,
+                          Ptr(w.up)+w.up_stride*e, q, hidden, nullptr, clamp, tmp, true);
+}
+
+// One CTA per hit for the partial-offload path. Both the input and
+// intermediate stay in shared memory. This trades parallelism for fewer
+// launches, so retain the two-stage option for short, sparse windows.
+template<int T>
+__global__ __launch_bounds__(1024) void window_hit(ExpertGroup w, const int* ids,
+        const int* map, const float* input, float* parts, float clamp) {
+    __shared__ Q8 q[B], h[B];
+    __shared__ float tmp[128];
+    const int p = blockIdx.x;
+    const int e = slot(w,ids,map,p);
+    if (e < 0) return;
+    for (int c = threadIdx.x; c < D; c += 1024) pack(input[p/K*D+c],q+c/32);
+    __syncthreads();
+    const Tile one{e,p,1};
+    const Ptr gate = Ptr(w.gate) + w.gate_stride*e;
+    const Ptr up = Ptr(w.up) + w.up_stride*e;
+    const Ptr down = Ptr(w.down) + w.down_stride*e;
+    #pragma unroll 1
+    for (int i = 0; i < D; i += 128)
+        small_rows<T,true,1,true>(one,nullptr,gate,up,q,h,nullptr,clamp,tmp,true,i);
+    #pragma unroll 1
+    for (int i = 0; i < D; i += 128)
+        small_rows<T,false,1,true>(one,nullptr,down,nullptr,h,nullptr,parts,clamp,nullptr,true,i);
+}
+
+// Each warp owns four rows of one pick. Skip the inactive warps and
+// consume all sixteen partials in the same order as moe_combine_multi.
+template<int T>
+__global__ void window_fold(ExpertGroup w, const int* ids, const int* map,
+                            const Q8* hidden, const float* weights, float* y) {
+    __shared__ float partial[K][4];
+    const int t = threadIdx.x, j = t/32, l = t%8;
+    const int token = blockIdx.y, p = token*K+j;
+    const int e = slot(w, ids, map, p);
+    const int i = t/8%4, row = 4*blockIdx.x+i;
+    float g = 0;
+    if (e >= 0) {
+        const Ptr a = Ptr(w.down)+w.down_stride*e+row*(6*block_bytes(T));
+        #pragma unroll 1
+        for (int k = l; k < B; k += 8) {
+            Codes g0 = read16<T>(a,32*k), g1 = read16<T>(a,32*k+16);
+            const Q8& q = hidden[p*B+k];
+            float gd = __fadd_rn(dot16(g0,q,0),dot16(g1,q,1));
+            g = __fmaf_rn(__half2float(q.d),gd,__fmaf_rn(g0.bias,__half2float(q.sum),g));
+        }
+        #pragma unroll
+        for (int d = 4; d; d /= 2) g += __shfl_xor_sync(~0u,g,d);
+    }
+    if (!l) partial[j][i] = g;
+    __syncthreads();
+    if (t < 4) {
+        const float* a = weights+token*K;
+        float sum = __fmul_rn(partial[0][t],a[0]);
+        #pragma unroll
+        for (int k = 1; k < K; ++k) sum = __fmaf_rn(partial[k][t],a[k],sum);
+        y[token*D+4*blockIdx.x+t] = sum;
+    }
+}
+
+template<typename F>
+void format(int type, F launch) {
+    switch (type) {
+#define HY41_CASE(t) case t: launch(std::integral_constant<int,t>{}); break
+        HY41_CASE(11); HY41_CASE(12); HY41_CASE(13); HY41_CASE(14);
+        HY41_CASE(16); HY41_CASE(18); HY41_CASE(22); HY41_CASE(23); HY41_CASE(40);
+#undef HY41_CASE
+        default: throw std::invalid_argument("unsupported Hy4.1 expert format");
+    }
+}
+
+void window(ExpertGroup planes, int gu, int dn, const float* x, const int* ids,
+            const int* map, float* parts, const float* weights, float* y, int m,
+            float clamp, Q8* hidden, cudaStream_t st) {
+    const dim3 grid(D/32, m*K);
+    format(gu, [&](auto type) {
+        window_gate<decltype(type)::value><<<grid,256,0,st>>>(planes,ids,map,x,hidden,clamp);
+    });
+    format(dn, [&](auto type) {
+        constexpr int T = decltype(type)::value;
+        if (weights)
+            window_fold<T><<<dim3(D/4,m),K*32,0,st>>>(planes,ids,map,hidden,weights,y);
+        else
+            small<T,false><<<grid,256,0,st>>>(planes,ids,map,nullptr,nullptr,nullptr,
+                                               hidden,nullptr,parts,clamp);
+    });
 }
 
 // 64 feature rows (32 gate and 32 up, or 64 down) x 64 token columns.
@@ -347,6 +464,14 @@ __global__ void reduce(const float* parts,const float* weights,float* y) {
 
 #include "teacher_moe.inc"
 
+int mma_cutover() {
+    static const int cut = [] {
+        const char* v = std::getenv("STRATA_HY41_MOE_MMA_MIN");
+        return v ? std::clamp(std::atoi(v),16,FirstMma) : FirstMma;
+    }();
+    return cut;
+}
+
 struct Layout {
     int* pairs;
     int* size;
@@ -357,14 +482,14 @@ struct Layout {
 
     Layout(int m,void* base,bool fp32=false) {
         int n=m*K;
-        capacity=m<=16 ? std::min(n,E) : E+n/((fp32 || m<FirstMma) ? 16 : 64);
+        capacity=m<=16 ? std::min(n,E) : E+n/((fp32 || m<mma_cutover()) ? 16 : 64);
         // Integers keep the same sizing code valid with a null base.
         uintptr_t p=reinterpret_cast<uintptr_t>(base);
         pairs=reinterpret_cast<int*>(p);
         size=reinterpret_cast<int*>(p+n*4);
         tiles=reinterpret_cast<Tile*>(p+n*4+4);
         size_t off=(n*4+4+capacity*sizeof(Tile)+15)&~size_t(15);
-        size_t step=fp32 ? D*sizeof(float) : m<FirstMma ? B*sizeof(Q8) : D*sizeof(half);
+        size_t step=fp32 ? D*sizeof(float) : m<mma_cutover() ? B*sizeof(Q8) : D*sizeof(half);
         x=reinterpret_cast<void*>(p+off);
         h=reinterpret_cast<void*>(p+off+m*step);
         bytes=off+(m+n)*step;
@@ -377,22 +502,37 @@ void project(int type, ExpertGroup planes, int m, const int* ids, const int* map
     void* x=GU ? l.x : l.h;
     auto launch=[&](auto format) {
         constexpr int T=decltype(format)::value;
-        if (!Compact && m<FirstMma)
+        if (!Compact && m<mma_cutover())
             small<T,GU><<<dim3(D/32,l.capacity),256,0,st>>>(planes,ids,map,m==1?nullptr:l.tiles,l.size,
                 m==1?nullptr:l.pairs,static_cast<Q8*>(x),static_cast<Q8*>(l.h),parts,clamp);
         else
             grouped<T,GU,Compact><<<dim3(D/(GU?32:64),l.capacity),256,0,st>>>(planes,l.tiles,l.size,l.pairs,
                 static_cast<half*>(x),static_cast<half*>(l.h),parts,clamp);
     };
-    switch (type) {
-#define HY41_CASE(t) case t: launch(std::integral_constant<int,t>{}); break
-        HY41_CASE(11); HY41_CASE(12); HY41_CASE(13); HY41_CASE(14);
-        HY41_CASE(16); HY41_CASE(18); HY41_CASE(22); HY41_CASE(23); HY41_CASE(40);
-#undef HY41_CASE
-        default: throw std::invalid_argument("unsupported Hy4.1 expert format");
-    }
+    format(type,launch);
 }
 } // namespace
+
+static int window_mode() {
+    static const int on = [] {
+        const char* v = std::getenv("STRATA_HY41_FUSED_MOE");
+        return v ? std::atoi(v) : 0;
+    }();
+    return on;
+}
+
+bool fused_window() { return window_mode() != 0; }
+
+void weighted(ExpertGroup planes, int gu, int dn, const float* x, const int* ids,
+              const int* map, const float* weights, float* y, int m,
+              float clamp, void* workspace, void* stream) {
+    if (m < 1 || m > 8 || !x || !ids || !weights || !y || !workspace ||
+        !planes.gate || !planes.up || !planes.down || !bytes(gu) || !bytes(dn) ||
+        planes.gate_stride < bytes(gu) || planes.up_stride < bytes(gu) || planes.down_stride < bytes(dn))
+        throw std::invalid_argument("invalid Hy4.1 weighted window");
+    window(planes,gu,dn,x,ids,map,nullptr,weights,y,m,clamp,
+           static_cast<Q8*>(workspace),static_cast<cudaStream_t>(stream));
+}
 
 size_t scratch(int m,bool fp32) { return Layout(m,nullptr,fp32).bytes; }
 
@@ -420,6 +560,15 @@ void run(ExpertGroup planes,int gu,int dn,const float* x,const int* ids,const in
         planes.up_stride<bytes(gu) || planes.down_stride<bytes(dn))
         throw std::invalid_argument("invalid Hy4.1 expert parameters");
     auto st=static_cast<cudaStream_t>(stream);
+    if (m <= 8 && !fp32 && fused_window()) {
+        if (window_mode() == 2 && gu == dn && (gu == 16 || gu == 18)) {
+            if (gu == 16) window_hit<16><<<m*K,1024,0,st>>>(planes,ids,slot_of,x,parts,clamp);
+            else window_hit<18><<<m*K,1024,0,st>>>(planes,ids,slot_of,x,parts,clamp);
+        } else {
+            window(planes,gu,dn,x,ids,slot_of,parts,nullptr,nullptr,m,clamp,static_cast<Q8*>(workspace),st);
+        }
+        return;
+    }
     Layout l(m,workspace,fp32);
     if (fp32) {
         if (!ids || gu != dn || (gu != 16 && gu != 18))
@@ -437,8 +586,8 @@ void run(ExpertGroup planes,int gu,int dn,const float* x,const int* ids,const in
         else project_both(std::integral_constant<int,18>{});
         return;
     }
-    if (m>1) route<<<1,E,0,st>>>(ids,slot_of,planes.index,m*K,m<FirstMma?16:64,l.pairs,l.tiles,l.size);
-    if (m<FirstMma) quant<<<m*D/256,256,0,st>>>(x,static_cast<Q8*>(l.x));
+    if (m>1) route<<<1,E,0,st>>>(ids,slot_of,planes.index,m*K,m<mma_cutover()?16:64,l.pairs,l.tiles,l.size);
+    if (m<mma_cutover()) quant<<<m*D/256,256,0,st>>>(x,static_cast<Q8*>(l.x));
     else to_half<<<m*D/256,256,0,st>>>(x,static_cast<half*>(l.x));
     project<true>(gu,planes,m,ids,slot_of,l,parts,clamp,st);
     project<false>(dn,planes,m,ids,slot_of,l,parts,clamp,st);

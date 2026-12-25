@@ -76,6 +76,7 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
 #include <limits>
 #include <stdexcept>
@@ -7136,6 +7137,34 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         std::size_t nodes = 0;
         cudaGraphGetNodes(graph, nullptr, &nodes);
+#if CUDART_VERSION >= 12080
+        if (const char* flag = std::getenv("STRATA_HY41_GRAPH_CENSUS"); flag && std::atoi(flag)) {
+            std::vector<cudaGraphNode_t> list(nodes);
+            std::map<std::string, int> counts;
+            if (cudaGraphGetNodes(graph, list.data(), &nodes) == cudaSuccess) {
+                for (auto node : list) {
+                    cudaGraphNodeType kind{};
+                    if (cudaGraphNodeGetType(node, &kind) != cudaSuccess) continue;
+                    if (kind != cudaGraphNodeTypeKernel) {
+                        ++counts["node_" + std::to_string(int(kind))];
+                        continue;
+                    }
+                    cudaKernelNodeParams params{};
+                    const char* name = nullptr;
+                    if (cudaGraphKernelNodeGetParams(node, &params) == cudaSuccess &&
+                        cudaFuncGetName(&name, params.func) == cudaSuccess && name)
+                        ++counts[name];
+                    else {
+                        (void)cudaGetLastError();
+                        ++counts["unknown_kernel"];
+                    }
+                }
+                for (const auto& kv : counts)
+                    std::fprintf(stderr, "HY41_CENSUS nt=%d nodes=%zu count=%d name=%s\n",
+                                 nt, nodes, kv.second, kv.first.c_str());
+            }
+        }
+#endif
         cudaGraphExec_t* destination = verify_capturing ? &whole_entry->exec : &pass_graph;
         const auto instantiate_start = std::chrono::steady_clock::now();
         const cudaError_t instantiated = cudaGraphInstantiate(destination, graph, nullptr, nullptr, 0);

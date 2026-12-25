@@ -243,3 +243,40 @@ picks against the full head with identical activations and correction
 history. This doubles up on projections, so exclude audit runs from
 timings. A match here measures proposal agreement. The server's
 `HY4_FLASH_DFLY_STATS` measures acceptance by the target separately.
+
+### Device-routed verify and cache hits
+
+With the sm86 build, `STRATA_HY41_FUSED_MOE=1` selects the two-launch path
+for 1 to 8 rows. A block resolves its slot on the device and packs the
+1536-channel input in shared memory. The first kernel writes the packed
+SwiGLU result. In the second, one warp per pick computes four down rows.
+The reduction reads picks in router order and inserts zero for absent
+slots. Each rank can use its own slot map. The existing exchange still
+runs once after this local product. A trace requesting per-pick outputs
+uses the two projections and a separate combine.
+
+The shared FFN reads 3072 channels. For peer execution the fused setting
+keeps its output projection on rank zero, so it can use the existing
+shared stream without reusing a peer scratch buffer. Set
+`STRATA_HY4_FLASH_SHEXP_STREAM=0` to serialize that branch.
+
+For partial offload, `STRATA_HY41_FUSED_MOE=2` uses one block per hit on
+Maya IQ2_XXS and IQ3_XXS layers with matching down type. Both packed rows
+stay in shared memory through the down projection. Inactive picks leave
+the caller's parts untouched. This path can underfill the GPU with few
+hits. Mode 1 uses separate gate/up and down grids for these calls.
+
+The default prompt transition remains 256 rows. To experiment with
+smaller tensor core batches, set `STRATA_HY41_MOE_MMA_MIN` between 16
+and 256. This changes input rounding and can waste work on unfilled
+tiles. Check the FP32 oracle for those sizes separately from Q8 verify.
+The standalone bench captures the local weighted product and checks two
+nodes and three replays with different slot maps. For a whole-pass node
+histogram, set `STRATA_HY41_GRAPH_CENSUS=1` on CUDA 12.8 or newer.
+
+With packed DFly2.1 weights, `STRATA_HY4_FLASH_FUSED_GLUE=1` also folds
+the residual into the next 3072-channel RMSNorm and activation pack.
+The initial and correction projections pack two independent RMS norms
+in one 6144-channel row. Run the proposal fixture with `STRATA_DFLY_BENCH=1`
+to compare token IDs, hexadecimal confidences and K=2 through K=7 timings
+with the flag disabled and enabled on the same inputs.

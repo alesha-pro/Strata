@@ -416,7 +416,7 @@ int main() try {
             for (int i = 0; i < k; ++i) std::printf(" %d/%a", ids[0][i], (double) conf[0][i]);
             std::puts("");
         }
-        if ((turn == 2 || turn == 3) && k >= 4 && std::getenv("STRATA_DFLY_BENCH")) {
+        if ((turn == 2 || turn == 3) && k >= 2 && std::getenv("STRATA_DFLY_BENCH")) {
             for (int graph : {0, 1}) {
                 setenv("STRATA_HY4_FLASH_DFLY_PROPOSAL_GRAPH", graph ? "1" : "0", 1);
                 constexpr int rounds = 32;

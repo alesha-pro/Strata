@@ -16956,6 +16956,62 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY41_FUSED_MOE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/own/hy41_moe.cu",
+     "line": 518,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "hy4-flash",
+   "note": "On sm86 use 1 for two launches per local verify group. Use 2 for a single launch on masked IQ2_XXS or IQ3_XXS hits. Unset keeps the original route planner.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY41_GRAPH_CENSUS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 6816,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "hy4-flash",
+   "note": "Print a kernel histogram after whole-pass graph capture on CUDA 12.8 or newer. Disable when measuring graph setup time.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY41_HYBRID",
    "backends": [
     "cpu",
@@ -16994,6 +17050,34 @@
    "status": "",
    "owner": "",
    "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY41_MOE_MMA_MIN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/own/hy41_moe.cu",
+     "line": 469,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "hy4-flash",
+   "note": "Set the first tensor core prompt width between 16 and 256. Defaults to 256. Smaller cutovers change arithmetic from Q8_1 to FP16 input with FP32 accumulation.",
    "retire_after": "",
    "retired_in": ""
   },

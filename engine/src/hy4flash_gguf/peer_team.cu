@@ -480,6 +480,16 @@ template<int R> class Group final : public Team {
                 check(cudaMemcpyAsync(r.input, x, m*dim*4, cudaMemcpyDefault, s), "EP input");
             }
             auto product = [&] {
+#ifdef STRATA_HY41_SM86_MOE
+                // One local gather and one ordered weighted down. No host
+                // route, sort, memset, global parts or separate combine.
+                if (!prompt && m <= 8 && use_sm86(b.layer) && sm86::fused_window()) {
+                    sm86::weighted(v.hot, b.layer.type[0], b.layer.type[2], r.input, r.ids, v.slots,
+                                   r.weights, dma[g].x, m, b.layer.clamp, r.sm_scratch, s);
+                    decode(box[g], g, dma[g].x, m*dim, s);
+                    return;
+                }
+#endif
                 check(cudaMemsetAsync(r.parts, 0, n*4, s), "EP parts");
                 compute(g, b.layer, v.hot, v.slots, m);
                 if (prompt && v.cold_bytes) {

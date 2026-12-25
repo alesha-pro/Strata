@@ -15,6 +15,7 @@
 #include <cuda_runtime.h>
 #ifdef STRATA_HY41_SM86_MOE
 #include "own/dfly_q8.cuh"
+#include "own/dfly_norm.cuh"
 #include "own/dfly_head.cuh"
 #include <chrono>
 #endif
@@ -766,6 +767,20 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
     const auto check = [&](cudaError_t c, const char* what) {
         if (c != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(c));
     };
+#ifdef STRATA_HY41_SM86_MOE
+    const bool fused = packed && own::fused_glue_enabled();
+#else
+    constexpr bool fused = false;
+#endif
+    const auto pair = [&](const float* a, const float* wa, const float* b, const float* wb,
+                          float* tmp, void* q) {
+#ifdef STRATA_HY41_SM86_MOE
+        if (fused) return sm86::draft::pair(a,wa,b,wb,q,eps,s);
+#endif
+        own::rms_norm_block(a,wa,tmp,1,n,eps,s);
+        own::rms_norm_block(b,wb,tmp+n,1,n,eps,s);
+        own::quantize_act(tmp,q,2*n,1,s);
+    };
     // rms + Q8_1, out of place
     const auto norm_q8 = [&](const float* in, const float* wt, float* out, void* q8, int rows, int cols) {
         own::rms_norm_block(in, wt, out, rows, cols, eps, s);
@@ -807,9 +822,7 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         for (int j = 1; j < w; ++j)
             check(cudaMemcpyAsync(x + (std::size_t) j * n, emask, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s),
                   "mask embedding");
-        own::rms_norm_block(e0, F(G_F_ENORM), f_in, 1, n, eps, s);            // E first
-        own::rms_norm_block(graph ? source_hidden : ctx.hidden, F(G_F_HNORM), f_in + n, 1, n, eps, s); // then H
-        own::quantize_act(f_in, f_q8, 2 * n, 1, s);
+        pair(e0, F(G_F_ENORM), graph ? source_hidden : ctx.hidden, F(G_F_HNORM), f_in, f_q8);
 #ifdef STRATA_HY41_SM86_MOE
         if (packed) sm86::draft::apply<6144>(glob[G_F_EH].p, f_q8, f_delta, n, s);
         else
@@ -825,7 +838,14 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         for (int i = 0; i < 5; ++i) {
             const Wt* L = layer[i];
             const int blk = layers[(std::size_t) i];
-            norm_q8(x, (const float*) L[L_ATTN_NORM].p, u, u_q8, w, n);
+#ifdef STRATA_HY41_SM86_MOE
+            if (fused) {
+                // Fold the previous FFN residual into this layer's norm.
+                sm86::draft::residual(x, i ? ffn_out : nullptr, (const float*) L[L_ATTN_NORM].p,
+                                      u, u_q8, w, eps, s);
+            } else
+#endif
+                norm_q8(x, (const float*) L[L_ATTN_NORM].p, u, u_q8, w, n);
             MatIn u_in = mat_q8_only(u_q8, n);
 #ifdef STRATA_HY41_SM86_MOE
             u_in.packed_draft = packed;
@@ -875,9 +895,16 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
             // gate(u) on the head-wide value, wo, then the DRAFTER's post_attention_norm
             mla_output(kqv, u, L[L_GATE].p, L[L_GATE].type, L[L_WO].p, L[L_WO].type, (const float*) L[L_POST_NORM].p, n,
                        v_head * n_head, w, eps, attn_out, out_sc, s, u_in);
-            kernels::add_inplace(x, attn_out, (int64_t) w * n, s);
-            // the MLP: no post-FFN norm, so not dense_ffn
-            norm_q8(x, (const float*) L[L_FFN_NORM].p, t, t_q8, w, n);
+#ifdef STRATA_HY41_SM86_MOE
+            if (fused)
+                sm86::draft::residual(x, attn_out, (const float*) L[L_FFN_NORM].p,
+                                      nullptr, t_q8, w, eps, s);
+            else
+#endif
+            {
+                kernels::add_inplace(x, attn_out, (int64_t) w * n, s);
+                norm_q8(x, (const float*) L[L_FFN_NORM].p, t, t_q8, w, n);
+            }
 #ifdef STRATA_HY41_SM86_MOE
             if (packed) sm86::draft::window<3072>(w, L[L_FFN_GATE].p, t_q8, gate, n_ff, s, L[L_FFN_UP].p, up);
             else
@@ -894,7 +921,7 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
             else
 #endif
             own::mmvq(L[L_FFN_DOWN].type, L[L_FFN_DOWN].p, ff_q8, ffn_out, n_ff, n, w, s);
-            kernels::add_inplace(x, ffn_out, (int64_t) w * n, s);
+            if (!fused || i == 4) kernels::add_inplace(x, ffn_out, (int64_t) w * n, s);
         }
         own::rms_norm_block(x, F(G_OUT_NORM), hs, w, n, eps, s);
 
@@ -926,9 +953,7 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
             const float* hj = hs + (std::size_t) (v21 ? j - 1 : j) * n;
             float* scores = logits + (v21 ? (std::size_t) (j - 1) * vocab : 0);
             const float* prev = j == 1 ? e0 : eprev;
-            own::rms_norm_block(hj, F(G_C_HNORM), c_in, 1, n, eps, s);       // H first
-            own::rms_norm_block(prev, F(G_C_ENORM), c_in + n, 1, n, eps, s); // then E
-            own::quantize_act(c_in, c_q8, 2 * n, 1, s);
+            pair(hj, F(G_C_HNORM), prev, F(G_C_ENORM), c_in, c_q8);
 #ifdef STRATA_HY41_SM86_MOE
             if (packed) sm86::draft::apply<6144>(glob[G_C_GATE].p, c_q8, cg, n_corr, s, glob[G_C_UP].p, cu);
             else
