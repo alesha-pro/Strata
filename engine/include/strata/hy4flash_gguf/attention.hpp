@@ -11,6 +11,7 @@
 namespace strata::hy4_flash {
 
 namespace peer { class Team; }
+namespace own { class ShardedHead; }
 
 /// Apply unscaled GGML normal RoPE to adjacent pairs. Channels beyond n_rot pass through.
 /// x is [head_dim, n_head, n_tok] and out may alias x. src_head_dim and src_off select a strided input slice.
@@ -310,6 +311,8 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
                  /// head's quantisation) to this device pointer, `[export_rows, n_embd]`. nullptr: nothing.
                  float* export_hidden = nullptr, int export_rows = 0,
                  /// Optional opt-in exact bound-and-recheck LM head index (STRATA_HY4_FLASH_HEAD_SCREEN).
-                 const own::HeadScreenIndex* screen = nullptr, int screen_top_k = 1);
+                 const own::HeadScreenIndex* screen = nullptr, int screen_top_k = 1,
+                 own::ShardedHead* tp_head = nullptr, int tp_candidates = 0,
+                 peer::Team* tp_team = nullptr);
 
 }  // namespace strata::hy4_flash

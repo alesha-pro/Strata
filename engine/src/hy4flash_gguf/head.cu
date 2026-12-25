@@ -10,6 +10,10 @@
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 
+#include "sharded_head.hpp"
+#include "peer_team.hpp"
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -19,6 +23,8 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #endif
+
+#include "sharded_head.cuh"
 
 namespace strata::hy4_flash {
 namespace {
@@ -178,7 +184,8 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
                  const float* hc_base, const float* output_norm, const void* output, int output_type,
                  int n_embd, int hc, int vocab, int n_tok, float rms_eps, float hc_eps, float* logits,
                  void* scratch, void* stream, MatCtx* mc, float* hidden_out, int logits_rows,
-                 float* export_hidden, int export_rows, const own::HeadScreenIndex* screen, int screen_top_k) {
+                 float* export_hidden, int export_rows, const own::HeadScreenIndex* screen, int screen_top_k,
+                 own::ShardedHead* tp_head, int tp_candidates, peer::Team* tp_team) {
     if (x == nullptr || hc_fn == nullptr || hc_scale == nullptr || hc_base == nullptr ||
         output_norm == nullptr || output == nullptr || (logits == nullptr && logits_rows != 0) || scratch == nullptr ||
         stream == nullptr)
@@ -231,6 +238,15 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
         return teacher_product(output_type, output, reduced, logits, n_embd, vocab, eff_logits_rows, 1, stream);
     if (output_type != 30 && !fuse_head_norm_q8) own::quantize_act(reduced, q8, n_embd, eff_logits_rows, stream);
 
+    // The peer projection writes disjoint vocabulary ranges into the full
+    // score buffer. A team without that capability falls back to dense MMVQ.
+    if (tp_team && tp_team->project(-1, false, output_type, output, q8, logits,
+                                    n_embd, vocab, eff_logits_rows, stream))
+        return;
+    if (tp_head) {
+        tp_head->run(q8, logits, eff_logits_rows, tp_candidates, stream);
+        return;
+    }
     const bool screened = screen != nullptr && screen->mode != own::HeadScreenMode::Off &&
                           screen->weight_ptr == output && screen->weight_type == output_type &&
                           eff_logits_rows <= screen->max_tokens && screen_top_k >= 1 &&

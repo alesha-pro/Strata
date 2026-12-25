@@ -10,6 +10,9 @@
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 
+#include "../../src/hy4flash_gguf/sharded_head.hpp"
+#include "../../src/hy4flash_gguf/peer_reduce.cuh"
+
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -246,6 +249,82 @@ double bench_ms(cudaStream_t s, int warmup, int iters, const std::function<void(
 // ===========================================================================
 // Exercise both ring destinations at a prefix, a wrap and a rewind using
 // the same executable graph. The reference stages the two matvecs separately.
+void test_sharded_head(cudaStream_t s, int ranks) {
+    REQUIRE(ranks == 2 || ranks == 4, "TP head test needs two or four visible ranks");
+    unsigned* probe[4]{};
+    for (int g = 0; g < ranks; ++g) {
+        CK(cudaSetDevice(g));
+        CK(cudaMalloc(&probe[g], sizeof(unsigned)));
+    }
+    REQUIRE(peer::connect(ranks, probe), "TP head peer mesh");
+    for (int g = ranks - 1; g >= 0; --g) {
+        CK(cudaSetDevice(g));
+        CK(cudaFree(probe[g]));
+    }
+    constexpr int D = 3072, V = 120832, type = own::kTypeQ6_K;
+    std::mt19937 rng(113);
+    std::uniform_real_distribution<float> dist(-1.f, 1.f);
+    std::vector<float> tile(256 * D), x(8 * D);
+    for (float& v : x) v = dist(rng);
+    DevBuf w(own::mmvq_weight_bytes(type, D, V)), input(x.size() * 4), q(own::act_size(D, 8));
+    DevBuf reference(8 * V * 4), result(8 * V * 4);
+    // Different tiles on each rank. Repeat the tile to force tied winners.
+    for (int g = 0; g < ranks; ++g) {
+        for (float& v : tile) v = dist(rng);
+        const auto packed = pack_weights(type, tile, D, 256);
+        for (size_t i = g * w.n / ranks; i < (g + 1) * w.n / ranks; i += packed.size())
+            CK(cudaMemcpy(w.as<char>() + i, packed.data(), packed.size(), cudaMemcpyHostToDevice));
+    }
+    own::ShardedHead head;
+    REQUIRE(head.prepare(ranks, w.p, type, D, V, s), "TP head initialization");
+    for (int m : {1, 4, 8}) {
+        for (int k : {0, 1, 2}) {
+            cudaGraph_t graph{};
+            cudaGraphExec_t exec{};
+            CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
+            head.run(q.p, result.as<float>(), m, k, s);
+            CK(cudaStreamEndCapture(s, &graph));
+            CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+            CK(cudaGraphDestroy(graph));
+            for (int pass : {0, 1}) {
+                // The second replay creates a vocabulary-wide tie and must
+                // overwrite every stale score, including the last partial tile.
+                if (!pass) input.put(x);
+                else CK(cudaMemsetAsync(input.p, 0, input.n, s));
+                own::quantize_act(input.as<float>(), q.p, D, m, s);
+                own::mmvq(type, w.p, q.p, reference.as<float>(), D, V, m, s);
+                CK(cudaMemsetAsync(result.p, 0xff, result.n, s));
+                CK(cudaGraphLaunch(exec, s));
+                CK(cudaStreamSynchronize(s));
+                auto ref = reference.get<float>(m * V);
+                auto got = result.get<float>(m * V);
+                if (!k) {
+                    REQUIRE(!std::memcmp(ref.data(), got.data(), got.size() * sizeof(float)),
+                            "TP dense rows differ M=%d pass=%d", m, pass);
+                } else {
+                    for (int t = 0; t < m; ++t) {
+                        auto a = ref.begin() + t * V, b = got.begin() + t * V;
+                        for (int i = 0; i < k; ++i) {
+                            auto u = std::max_element(a, a + V), v = std::max_element(b, b + V);
+                            REQUIRE(u - a == v - b && *u == *v, "TP top%d row=%d M=%d pass=%d", i+1, t, m, pass);
+                            *u = *v = -std::numeric_limits<float>::infinity();
+                        }
+                    }
+                }
+                if (!pass) {
+                    const double base = bench_ms(s, 3, 19, [&] {
+                        own::mmvq(type, w.p, q.p, reference.as<float>(), D, V, m, s);
+                    });
+                    const double tp = bench_ms(s, 3, 19, [&] { CK(cudaGraphLaunch(exec, s)); });
+                    std::printf("Q6_K TP head ranks=%d M=%d K=%d dense_ms=%.4f graph_ms=%.4f\n",
+                                ranks, m, k, base, tp);
+                }
+            }
+            CK(cudaGraphExecDestroy(exec));
+        }
+    }
+}
+
 void test_compact_mla(cudaStream_t s) {
     constexpr int D = 256, M = 8;
     std::mt19937 rng(93);
@@ -1119,6 +1198,7 @@ int main(int argc, char** argv) {
 
     if (const char* v = std::getenv("STRATA_HY41_COMPACT_MLA"); v && std::atoi(v))
         test_compact_mla(stream);
+    if (own::ShardedHead::mode() == 1) test_sharded_head(stream, dev_count);
     test_head_screen_parity(stream);
     test_fused_glue_and_router_parity(stream, do_bench);
     if (do_bench) bench_w11_sm86(stream);

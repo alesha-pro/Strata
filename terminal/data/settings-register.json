@@ -17540,6 +17540,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY41_TP_HEAD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/sharded_head.cuh",
+     "line": 129,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "hy4-flash",
+   "note": "Split quantized vocabulary rows across 2 or 4 EP ranks for 1 to 8 logits rows. Use 1 for rank-local candidates or 2 for direct full logits with STRATA_HY4_FLASH_TP=2. Default off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY41_TRACE_DIR",
    "backends": [
     "cuda-hip"

@@ -45,6 +45,7 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #include "strata/core/host_graph_launch.hpp"
 #include "strata/hy4flash_gguf/attention.hpp"
 #include "strata/hy4flash_gguf/head_screen.hpp"
+#include "sharded_head.hpp"
 #include "strata/hy4flash_gguf/window.hpp"
 #include "strata/hy4flash_gguf/round_state.hpp"
 #include "strata/hy4flash_gguf/mtp.hpp"
@@ -3618,6 +3619,7 @@ struct DenseResidency::Work {
     Buf d_tokens_fixed;             // [8] device token IDs for in-graph embed_tokens_dev
     Buf router_fused_sc;            // dedicated zero-initialized scratch for fused single-launch router
     own::HeadScreenIndex head_screen;
+    own::ShardedHead sharded_head;
     void invalidate_persistent_graphs() {
         for (auto& g : persistent_graphs) {
             if (g.exec) cudaGraphExecDestroy(g.exec);
@@ -4451,6 +4453,15 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
         std::array<size_t,4> reserve{};
         for (int r = 0; r < ranks; ++r)
             reserve[r] = file.peer_weights(blocks,r,ranks);
+        if (own::ShardedHead::mode()) {
+            const auto* t = file.info("output.weight");
+            if (t && own::mmvq_supported(int(t->type)) && g.vocab_size % (4 * ranks) == 0) {
+                const size_t scores = size_t(g.vocab_size / ranks) * 8 * sizeof(float);
+                reserve[0] += scores;
+                for (int r = 1; r < ranks; ++r)
+                    reserve[r] += scores + tensor_payload_bytes(*t) / ranks + own::act_size(g.hidden_dim, 8);
+            }
+        }
         // Dense tensors are uploaded lazily. Account for the prompt's high
         // water mark before the expert tier can consume that space. A short
         // first request is not representative of the next full-size chunk.
@@ -6276,7 +6287,21 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     const own::HeadScreenMode head_screen_mode = own::head_screen_env_mode();
     const int head_screen_topk = std::max(opt.greedy_candidates, own::head_screen_env_topk());
     const own::HeadScreenIndex* active_head_screen = nullptr;
-    if (opt.greedy_candidates && head_screen_mode != own::HeadScreenMode::Off && res != nullptr && opt.want_logits &&
+    own::ShardedHead* active_tp = nullptr;
+    peer::Team* tp_team = nullptr;
+    if (wk.team && res && head_slot && own::ShardedHead::mode() && !teacher_fp32 &&
+        opt.want_logits && logit_rows > 0 && logit_rows <= 8) {
+        W full = take(gg, head_slot, budget, "output.weight");
+        if (full.p && !full.own.p && own::ShardedHead::mode() == 2 &&
+            n_embd == 3072 && vocab == 120832 && own::mmvq_supported(full.type))
+            tp_team = wk.team.get();
+        else if (full.p && !full.own.p && own::ShardedHead::mode() == 1 &&
+                 wk.sharded_head.prepare(res->peer_ranks, full.p, full.type, n_embd, vocab, stream))
+            active_tp = &wk.sharded_head;
+    }
+    const int tp_candidates = active_tp && opt.greedy_candidates && head_screen_mode != own::HeadScreenMode::Off
+                                ? head_screen_topk : 0;
+    if (!active_tp && !tp_team && opt.greedy_candidates && head_screen_mode != own::HeadScreenMode::Off && res && opt.want_logits &&
         logit_rows >= 1 && logit_rows <= DenseResidency::Work::kPersistentMaxM) {
         W ow_pre = take(gg, head_slot, budget, "output.weight");
         if (ow_pre.p != nullptr &&
@@ -6330,7 +6355,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         std::vector<const void*> addresses{opt.cache, wk.idx.get(), wk.d_tokens_fixed.p,
                                            wk.slices.slot_dev.p, wk.router_fused_sc.p,
-                                           active_head_screen ? active_head_screen->screen_data : nullptr,
+                                           active_tp, tp_team, active_head_screen ? active_head_screen->screen_data : nullptr,
                                            opt.dfly ? opt.dfly->hidden : nullptr,
                                            wk.idx ? wk.idx->counters : nullptr,
                                            opt.hidden_out};
@@ -6348,7 +6373,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         for (const auto& b : wk.async_engram_valid) addresses.push_back(b.p);
         std::vector<int> shape{kv_stride, kv_format(*opt.cache), (int)opt.logits_last_only,
                                (int)opt.hidden_all_rows, (int)opt.exact_columns,
-                               (int)head_screen_mode, head_screen_topk,
+                               (int)head_screen_mode, head_screen_topk, tp_candidates,
                                (int)own::fused_glue_enabled(), (int)own::fused_router_enabled(),
                                opt.dfly ? opt.dfly->capacity_rows : 0,
                                opt.dfly ? opt.dfly->sel_cap : 0};
@@ -6410,7 +6435,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             return false;
         }
         std::vector<const void*> addresses{opt.cache, wk.idx.get(), opt.dfly->hidden,
-                                          active_head_screen ? active_head_screen->screen_data : nullptr,
+                                          active_tp, tp_team, active_head_screen ? active_head_screen->screen_data : nullptr,
                                           wk.idx ? wk.idx->counters : nullptr};
         for (const auto& v : {opt.cache->kv_cmpr, opt.cache->k_pe, wk.idx->pooled, wk.idx->vg,
                              opt.dfly->sel, opt.dfly->vg})
@@ -6418,7 +6443,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         for (const auto& b : wk.async_engram_rows) addresses.push_back(b.p);
         for (const auto& b : wk.async_engram_valid) addresses.push_back(b.p);
         addresses.push_back(tree_mask);
-        std::vector<int> shape{kv_stride, kv_format(*opt.cache), opt.dfly->capacity_rows, head_screen_topk,
+        std::vector<int> shape{kv_stride, kv_format(*opt.cache), opt.dfly->capacity_rows, head_screen_topk, tp_candidates,
                               opt.dfly->sel_cap, opt.dfly->n_embd, opt.dfly->key_dim, opt.dfly->kpool};
         shape.insert(shape.end(), opt.dfly->sel_blocks.begin(), opt.dfly->sel_blocks.end());
         if (hybrid_verify) {
@@ -8104,7 +8129,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     opt.dfly != nullptr ? (float*) opt.dfly->hidden : nullptr,
                     opt.dfly == nullptr ? 0
                         : (opt.dfly->mode == DflyCapture::Mode::prefill_tail ? 1 : nt),
-                    active_head_screen, head_screen_topk);
+                    active_head_screen, head_screen_topk, active_tp, tp_candidates, tp_team);
         if (profile::active) profile::stop(stream);
     }
     }
