@@ -47,25 +47,37 @@ def run(args):
                     return dict(ids=out, prompt=int(p), pp_ms=float(pp_ms), ms=float(ms),
                                 accepted=int(accepted), offered=int(offered), restored=int(restored))
 
-        def batch(out, cases, arms):
+        def batch(out, cases, arms, prefix=None):
             out.mkdir(exist_ok=True)
+            warmup = args.warmup if prefix is None else 0
+            if prefix is not None:
+                if args.deadline and time.monotonic() >= args.deadline:
+                    raise RuntimeError("time limit before long prefix")
+                seed = generate(prefix, 1, "off", False)
+                (out / "seed.json").write_text(json.dumps(seed) + "\n")
+                print("prefix", seed["prompt"], seed["pp_ms"], flush=True)
             start = err.tell()
             results = []
             for arm in arms:
                 if args.deadline and time.monotonic() >= args.deadline:
                     raise RuntimeError(f"time limit before {out.name} {arm}")
-                if args.warmup:
-                    generate(cases[0]["interrupt"], args.warmup, arm, False, False)
+                if warmup:
+                    generate(cases[0]["interrupt"], warmup, arm, False, False)
                 for case in cases:
                     name = case["name"]
                     if args.deadline and time.monotonic() >= args.deadline:
                         raise RuntimeError(f"time limit before {out.name} {arm} {name}")
                     n = case.get("tokens", args.tokens)
-                    first = generate(case["prompt"], n, arm, False)
+                    prompt = case["prompt"] if prefix is None else prefix + case["prompt"]
+                    first = generate(prompt, n, arm, prefix is not None)
+                    if ((prefix is None and first["restored"]) or
+                            (prefix is not None and first["restored"] < len(prefix))):
+                        raise RuntimeError(f"{arm} {name} unexpected Turn 1 reuse {first['restored']}")
                     generate(case["interrupt"], 1, arm)
-                    follow = case["prompt"] + first["ids"] + case["followup"]
+                    follow = prompt + first["ids"] + case["followup"]
                     second = generate(follow, n, arm)
-                    if first["restored"] or second["restored"] <= len(case["prompt"]) or second["restored"] % 4:
+                    parked = (len(prompt) + n - 1) // 4 * 4
+                    if second["restored"] != parked or parked <= len(prompt):
                         raise RuntimeError(f"{arm} {name} missing parked answer, reuse {second['restored']}")
                     for turn, row in enumerate((first, second), 1):
                         results.append(dict(arm=arm, case=name, turn=turn, **row))
@@ -74,7 +86,7 @@ def run(args):
             with (args.out / "stderr").open("rb") as source:
                 source.seek(start)
                 logs = source.read().decode()
-            return report(argparse.Namespace(out=out, arms=arms, warmup=args.warmup), results, logs)
+            return report(argparse.Namespace(out=out, arms=arms, warmup=warmup), results, logs)
 
         try:
             while not read().startswith("READY "):
@@ -87,6 +99,11 @@ def run(args):
                 result |= batch(args.out / "widths", subset, ["off", "t2", "t4", "t8"])
             if args.wrap:
                 result |= batch(args.out / "wrap", json.loads(args.wrap.read_text()), args.arms)
+            if args.prefix_ids:
+                prefix = [int(v) for v in args.prefix_ids.read_text().strip().split(",") if v][:args.prefix_count]
+                if args.prefix_count <= 0 or len(prefix) != args.prefix_count or len(prefix) % 4:
+                    raise ValueError("supply a nonempty, four-aligned shared prefix with enough IDs")
+                result |= batch(args.out / "long", cases, args.arms, prefix)
         finally:
             if proc.poll() is None:
                 try:
@@ -201,6 +218,8 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--probe-case", help="repeat one case at fixed T=1,2,4,8 in the same process")
     parser.add_argument("--wrap", type=Path, help="additional ring-wrap cases, each with its own tokens count")
+    parser.add_argument("--prefix-ids", type=Path, help="repeat paired cases after a shared real token prefix (CSV)")
+    parser.add_argument("--prefix-count", type=int, default=261632, help="shared prefix length for the long panel")
     parser.add_argument("--tokens", type=int, default=24)
     parser.add_argument("--warmup", type=int, default=12)
     parser.add_argument("--seconds", type=float, default=0, help="stop between cases after the given budget")
