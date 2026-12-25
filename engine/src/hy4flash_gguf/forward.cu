@@ -5306,8 +5306,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     std::vector<std::vector<float>> engram_valid((std::size_t) n_blocks);
     // A superchunk has the entire prompt in co.history. Pipeline a table at a
     // time, then index it by tile. Graph launches use a stable verify bank.
-    // The pipeline hashes a linear history. Trees use the ancestor-aware provider below.
-    const bool pipeline = engram_provider && !opt.tree && !opt.picture && !wk.team &&
+    const bool pipeline = engram_provider && !opt.picture && !wk.team &&
         (engram_provider->mode() == EngramProviderMode::AsyncRam ||
          engram_provider->mode() == EngramProviderMode::Nvme) &&
         !g.token_map.empty() && g.engram_ngram_size == 3 && g.engram_tables.size() == 4 &&
@@ -5316,7 +5315,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     if (pipeline) {
         if (!tile_at && !wk.engram_async.issue(*engram_provider, g, g_layer_major ? g_layer_major->layer : -1,
                 base_pos, g_layer_major ? opt.history->data()+base_pos : tokens.data(),
-                g_layer_major ? g_layer_major->super.tokens : nt, opt.history, err)) return false;
+                g_layer_major ? g_layer_major->super.tokens : nt, opt.history, err,
+                opt.tree ? opt.tree->parent : nullptr)) return false;
     } else {
         struct Job { int il; int t; int c; int64_t id; };
         std::vector<Job> jobs;
