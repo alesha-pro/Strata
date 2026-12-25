@@ -1,6 +1,7 @@
 // Exercise the same verdict and compaction kernels used by the serving loop.
 #include "strata/hy4flash_gguf/dfly_tree.hpp"
 #include "strata/kernels/tree_rows.cuh"
+#include "strata/hy4flash_gguf/indexer.hpp"
 #include <cuda_runtime.h>
 #include <climits>
 #include <cstring>
@@ -215,6 +216,106 @@ void attention_test(cudaStream_t stream, bool sliding) {
     CUDA(cudaFree(b));
     std::printf("PASS %s T=8 versus independent T=1 paths\n", sliding ? "SWA" : "indexed MLA");
 }
+// A physical row may close a different group from the row at the same
+// offset on the main path. Compare both the packed keys and selected token
+// positions to serial, independent paths at the end of the 256K cache.
+void indexer_test(cudaStream_t stream) {
+    constexpr int kd = 128, heads = 16, kp = 4, count = 2048, context = 262144;
+    struct Inputs {
+        DflyTree tree;
+        alignas(16) float x[8][kd], projection[heads][kd][kd], norm[kd], ape[kp][kd], initial[kp][2*kd];
+        int sel[8][count], serial[8][count], counters[2];
+    };
+    auto h = std::make_unique<Inputs>();
+    Inputs* b;
+    CUDA(cudaMalloc(&b, sizeof(Inputs)));
+    for (int j = 0; j < kd; ++j) {
+        h->norm[j] = 1.f;
+        for (int q = 0; q < heads; ++q) h->projection[q][j][j] = 1.f;
+        for (int i = 0; i < 8; ++i) h->x[i][j] = float((j*13 + i*17) % 47 + 1) / 32;
+        for (int i = 0; i < kp; ++i) {
+            h->ape[i][j] = float(i - 1) / 16;
+            h->initial[i][j] = float((j*7 + i*11) % 19 + 1) / 16;
+        }
+    }
+    IndexerCache tree, linear;
+    std::string error;
+    for (auto* cache : {&tree, &linear}) {
+        REQUIRE(indexer_cache_init(*cache, {1}, kd, kp, context, kIdxF16, error));
+        CUDA(cudaMemsetAsync(cache->pooled[0], 0, cache->max_pool * kd * sizeof(uint16_t), stream));
+    }
+    IndexerWeights w{};
+    w.attn_k = w.attn_q_b = w.proj = w.value = w.gate = b->projection;
+    w.k_norm = w.compressor_norm = b->norm;
+    w.ape = b->ape[0];
+    void* work;
+    CUDA(cudaMalloc(&work, indexer_scratch_bytes(heads, kd, kp, 8, tree.max_pool, count)));
+    auto reset = [&](IndexerCache& c) {
+        CUDA(cudaMemcpyAsync(c.counters, b->counters, sizeof(b->counters), cudaMemcpyDeviceToDevice, stream));
+        CUDA(cudaMemcpyAsync(c.vg[0], b->initial, sizeof(b->initial), cudaMemcpyDeviceToDevice, stream));
+    };
+    auto select = [&](IndexerCache& c, int start, int row, int n, int* out, const uint8_t* mask) {
+        auto p = indexer_plan(count, kp, true, start, n);
+        REQUIRE(p.engaged && p.n_sel == count);
+        auto* x = b->x[row]; // All projections use the F32 input.
+        indexer_select(c, 0, w, p, x, x, x, x, nullptr, kd, kd, heads, 64, n, start,
+                       b->tree.pos + row, 10000.f, 1e-6f, out, work, stream, {}, nullptr, mask);
+    };
+    cudaGraph_t graph;
+    cudaGraphExec_t exec = nullptr;
+    int closed = 0, recalls = 0;
+    for (int shape = 0; shape < 2; ++shape) {
+        for (int carry = 0; carry < kp; ++carry) {
+            const int base = context - 12 + carry;
+            h->counters[0] = carry;
+            h->counters[1] = base / kp;
+            auto& t = h->tree;
+            t.root(0, base);
+            for (int i = 1; i < 8; ++i) REQUIRE(t.append(shape ? std::max(0, i - 2) : i - 1, i) == i);
+            CUDA(cudaMemcpyAsync(b, h.get(), sizeof(Inputs), cudaMemcpyHostToDevice, stream));
+            reset(tree);
+            if (!exec) {
+                select(tree, base, 0, 8, b->sel[0], b->tree.mask);
+                CUDA(cudaStreamSynchronize(stream));
+                CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+                select(tree, base, 0, 8, b->sel[0], b->tree.mask);
+                CUDA(cudaStreamEndCapture(stream, &graph));
+                CUDA(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+                CUDA(cudaGraphDestroy(graph));
+            }
+            CUDA(cudaGraphLaunch(exec, stream));
+            uint16_t keys[8][kd]{}, gold[8][kd]{};
+            CUDA(cudaMemcpyAsync(keys, (uint16_t*)tree.pooled[0] + (base/kp)*kd, sizeof(keys),
+                                 cudaMemcpyDeviceToHost, stream));
+            for (int i = 0; i < 8; ++i) {
+                reset(linear);
+                for (int d = 0; d <= t.depth(i); ++d) {
+                    select(linear, base+d, t.ancestor(i, d), 1, b->serial[i], nullptr);
+                    indexer_advance(linear, 1, stream);
+                }
+                if ((t.pos[i] + 1) % kp == 0)
+                    CUDA(cudaMemcpyAsync(gold[i], (uint16_t*)linear.pooled[0] + (t.pos[i]/kp)*kd,
+                                         sizeof(gold[i]), cudaMemcpyDeviceToHost, stream));
+            }
+            CUDA(cudaMemcpyAsync(h->sel, b->sel, sizeof(h->sel), cudaMemcpyDeviceToHost, stream));
+            CUDA(cudaMemcpyAsync(h->serial, b->serial, sizeof(h->serial), cudaMemcpyDeviceToHost, stream));
+            CUDA(cudaStreamSynchronize(stream));
+            for (int i = 0; i < 8; ++i) {
+                if ((t.pos[i] + 1) % kp == 0) {
+                    REQUIRE(!std::memcmp(keys[i], gold[i], sizeof(keys[i])));
+                    ++closed;
+                }
+                REQUIRE(!std::memcmp(h->sel[i], h->serial[i], sizeof(h->sel[i])));
+                for (int id : h->sel[i]) recalls += id >= (base/kp)*kp && id < (t.pos[i]/kp)*kp;
+            }
+        }
+    }
+    REQUIRE(closed && recalls);
+    CUDA(cudaGraphExecDestroy(exec));
+    CUDA(cudaFree(work));
+    CUDA(cudaFree(b));
+    std::printf("PASS 256K DSA 64 queries, %d closing keys, %d recalled cells, 1 capture\n", closed, recalls);
+}
 }  // namespace
 }  // namespace strata::hy4_flash
 
@@ -224,5 +325,6 @@ int main() {
     for (int w : {1, 2, 4, 8}) strata::hy4_flash::test(stream, w);
     strata::hy4_flash::attention_test(stream, true);
     strata::hy4_flash::attention_test(stream, false);
+    strata::hy4_flash::indexer_test(stream);
     CUDA(cudaStreamDestroy(stream));
 }
