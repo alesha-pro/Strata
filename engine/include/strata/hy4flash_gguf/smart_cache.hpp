@@ -3,6 +3,8 @@
 #include <memory>
 #include <vector>
 
+namespace strata::hy4_flash { struct ExpertGroup; }
+
 namespace strata::hy4_flash::smart {
 
 // Capturable dispatch. The attention-only test binaries do not link a CPU
@@ -46,6 +48,9 @@ public:
     SmartExpertCache& operator=(const SmartExpertCache&)=delete;
     void run(int block, const float* input, const int32_t* ids, const float* weights,
              float* parts, float* latent, int tokens, void* stream) const override;
+    // Primary GPU only. Read committed slots on the same trunk stream.
+    // The int32 map is borrowed until the next call; no prompt admissions.
+    const int32_t* prefill_view(int block, ExpertGroup& group, int& slots, void* stream) const;
     // After synchronization of the caller's inference stream.
     bool check(std::string& error) const;
     Stats stats() const;

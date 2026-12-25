@@ -6309,6 +6309,13 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                 mw.stage_resident_slots = slices.pring.tier_slot_count;
                             }
                         }
+                        if (resident_mmq && slices.smart_cache) {
+                            const auto* view=slices.smart_cache->prefill_view(il,rg_part,mw.stage_resident_slots,stream);
+                            if (view) {
+                                mw.stage_slot_of=view;
+                                mw.stage_resident=&rg_part;
+                            }
+                        }
                     } else {
                         if (hy41_split_enabled()) { err = rerr; return false; }
                         static int said = 0;

@@ -43,8 +43,14 @@ struct Work {
     Frame frame;
     float repeated[rows*width], gate[rows*width], up[rows*width];
     alignas(16) uint8_t xq[own::act_size(width,rows)], hq[own::act_size(width,rows)];
-    int32_t index[rows];
+    int32_t index[rows], prefill[experts];
 };
+
+// The staging interface takes int32 indices. Leave unpublished fills in
+// their spare slots and never advance the answer policy on a prompt.
+__global__ void expand_slots(const Slot* map, int32_t* out) {
+    out[threadIdx.x]=map[threadIdx.x];
+}
 
 // The spare slot never appears in the map until all three planes have
 // landed. A single block owns the patch and every lookup for this layer.

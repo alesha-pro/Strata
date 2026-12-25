@@ -500,6 +500,20 @@ void SmartExpertCache::run(int b, const float* x, const int32_t* ids, const floa
     cuda_ok(cudaPeekAtLastError());
 }
 
+const int32_t* SmartExpertCache::prefill_view(int b, ExpertGroup& group, int& slots, void* stream) const {
+    const auto& a=*impl_;
+    if (b<0 || b>=max_blocks || !a.layers[b] || !stream)
+        throw std::invalid_argument("bad smart prefill block");
+    const auto& l=*a.layers[b];
+    if (l.peer) return nullptr; // a peer pointer is not a primary staging slot
+    auto* out=a.primary.work->prefill;
+    expand_slots<<<1,experts,0,static_cast<cudaStream_t>(stream)>>>(a.map+b*experts,out);
+    cuda_ok(cudaPeekAtLastError());
+    group=l.gpu;
+    slots=std::min(experts,l.policy.capacity()+1);
+    return out;
+}
+
 bool SmartExpertCache::check(std::string& why) const {
     std::lock_guard<std::mutex> guard(impl_->mutex);
     if (!impl_->error.empty()) { why=impl_->error; return false; }

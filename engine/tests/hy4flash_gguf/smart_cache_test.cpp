@@ -2,6 +2,7 @@
 // use generated IQ2_XXS rows. Optional: GU_TYPE DOWN_TYPE expert.bin [peer]
 // for the same test with a real concatenated gate/up/down expert sample.
 #include "strata/hy4flash_gguf/smart_cache.hpp"
+#include "strata/hy4flash_gguf/attention.hpp"
 #include "strata/hy4flash_gguf/cpu/own_rows.hpp"
 #include "strata/quant/fp16.hpp"
 #include <cuda_runtime.h>
@@ -137,6 +138,30 @@ int main(int argc, char** argv) try {
         require(st.moves>0 && st.evictions>0 && st.hits>st.pinned_hits,"ring never changed");
         require(!peer || st.peer_hits>0,"remote cache unused");
         require(st.return_bytes<st.jobs*K*4,"per-rank output traffic");
+        for (int b=1;b<=2;++b) {
+            ExpertGroup group;
+            int slots=0;
+            const auto* view=cache.prefill_view(b,group,slots,s);
+            if (peer && b==2) {
+                require(!view && !group.gate && !slots,"exposed remote prompt weights");
+                continue;
+            }
+            require(view && group.gate && group.up && group.down && slots==17,"bad prompt view");
+            int32_t map[512];
+            check(cudaMemcpyAsync(map,view,sizeof(map),cudaMemcpyDeviceToHost,s));
+            check(cudaStreamSynchronize(s));
+            bool seen[17]={};
+            int resident=0;
+            for (int id=0;id<512;++id) {
+                if (id<4) require(map[id]==id,"pinned prompt entry");
+                if (map[id]<0) continue;
+                require(map[id]<slots && !seen[map[id]],"bad physical prompt index");
+                seen[map[id]]=true;
+                ++resident;
+            }
+            require(resident==16,"prompt view exposed spare slot");
+        }
+        require(cache.stats().picks==st.picks && cache.stats().moves==st.moves,"prompt trained answer policy");
         std::printf("smart graph gu=%d down=%d devices=%d M=1..8 layers=%llu hits=%llu/%llu peer_hits=%llu "
                     "moves=%llu evictions=%llu jobs=%llu result_bytes=%llu worst_relative_L2=%.8g\n",
                     gu,down,peer?2:1,(unsigned long long)st.layers,(unsigned long long)st.hits,

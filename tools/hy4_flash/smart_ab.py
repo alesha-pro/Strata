@@ -72,6 +72,27 @@ def fields(line):
     return dict(word.split("=", 1) for word in line.split() if "=" in word)
 
 
+def measured_totals(replies):
+    """DONE charges the first output to the prompt, not the decode loop."""
+    prompt_ms = sum(r["prompt_ms"] for r in replies)
+    decode_ms = sum(r["decode_ms"] for r in replies)
+    outputs = sum(len(r["ids"]) for r in replies)
+    hits = sum(r["hits"] for r in replies)
+    misses = sum(r["misses"] for r in replies)
+    return dict(prompt_ms=prompt_ms, decode_ms=decode_ms, outputs=outputs, hits=hits, misses=misses,
+                hit_ratio=hits / (hits + misses) if hits + misses else None,
+                tok_s=1000 * (outputs - len(replies)) / decode_ms,
+                request_tok_s=1000 * outputs / (prompt_ms + decode_ms))
+
+
+def first_difference(a, b):
+    """One-based output position, including the first output from prefill."""
+    for pos, (x, y) in enumerate(zip(a, b), 1):
+        if x != y:
+            return pos
+    return None if len(a) == len(b) else min(len(a), len(b)) + 1
+
+
 def arm(args, tag, prompts):
     smart = tag != "off"
     cmd = [str(args.engine.resolve()), "--model", str(args.model), "--hy41-direct",
@@ -89,6 +110,8 @@ def arm(args, tag, prompts):
         if args.peer_gib:
             cmd += ["--hy4-peer-device", "1"]
             cfg["SMART_PEER_GIB"] = str(args.peer_gib)
+        if args.prefill_hits:
+            cfg["PREFILL_RESIDENT_MMQ"] = "1"
         if args.profile:
             cfg["SMART_PROFILE"] = str(args.profile)
         if args.collect:
@@ -142,14 +165,11 @@ def arm(args, tag, prompts):
         if sum(int(s.split()[2]) for s in counts) != picks:
             raise RuntimeError("incomplete answer profile")
     measured = replies[int(bool(args.warmup)):]
-    hits = sum(r["hits"] for r in measured)
-    accesses = hits + sum(r["misses"] for r in measured)
     result = dict(command=cmd, settings=cfg, replies=replies, totals=stats[0] if smart else {},
                   captures=sum(s.startswith("HY4_FLASH_WINDOW_GRAPH captured ") for s in lines),
                   measured_rows=sum(len(r["ids"]) - 1 for r in measured))
     if not args.fixture and not args.collect:
-        result["hit_ratio"] = hits / accesses if accesses else None
-        result["tok_s"] = 1000 * result["measured_rows"] / sum(r["decode_ms"] for r in measured)
+        result.update(measured_totals(measured))
     return result
 
 
@@ -164,6 +184,7 @@ def main():
     ap.add_argument("--context", type=int, default=4096)
     ap.add_argument("--expert-vram", type=float, default=15.5)
     ap.add_argument("--prefill-slots", type=int, default=0, help="64 with mixed-stride prompt staging support")
+    ap.add_argument("--prefill-hits", action="store_true", help="reuse committed primary slots during later prompts")
     ap.add_argument("--peer-gib", type=int, default=0, help="smart cache on CUDA device 1")
     ap.add_argument("--workers", type=int, default=32)
     ap.add_argument("--min-picks", type=int, default=2)
@@ -180,6 +201,8 @@ def main():
         ap.error("a warmup would leak into the profile")
     if not args.ids and not args.collect:
         ap.error("provide evaluation prompts with --ids")
+    if args.prefill_hits and args.prefill_slots < 1:
+        ap.error("--prefill-hits requires --prefill-slots")
     for path in filter(None, (args.model, args.engram_shard, args.scales)):
         info = path.stat()
         if not path.is_file() or ".incomplete" in str(path.resolve()) or not info.st_size:
@@ -197,9 +220,11 @@ def main():
         print(tag, json.dumps({k: v for k, v in result.items() if k not in ("replies", "command", "settings")}),
               flush=True)
     if not args.collect:
-        report["exact_greedy"] = all(a["ids"] == b["ids"] for a, b in
-                                     zip(report["off"]["replies"], report["on"]["replies"]))
-        print("exact_greedy", report["exact_greedy"])
+        differences = [first_difference(a["ids"], b["ids"]) for a, b in
+                       zip(report["off"]["replies"], report["on"]["replies"])]
+        report["exact_greedy"] = not any(differences)
+        report["measured_first_difference"] = differences[int(report["warmup"]):]
+        print("exact_greedy", report["exact_greedy"], "measured_first_difference", report["measured_first_difference"])
     (args.out / "result.json").write_text(json.dumps(report, indent=2) + "\n")
 
 
