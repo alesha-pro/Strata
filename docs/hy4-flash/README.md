@@ -98,7 +98,7 @@ Compare the token IDs and hexadecimal confidence scores for both KV layouts. Eac
 
 ```bash
 for tier in 0 1; do
-  STRATA_DFLY_LONG=1 STRATA_HY4_FLASH_DSA_TIERED=$tier \
+  STRATA_DFLY_LONG=1 STRATA_DFLY_BENCH=1 STRATA_HY4_FLASH_DSA_TIERED=$tier \
     build/hy4_flash_dfly21_proposal > "proposal-$tier.log" || exit 1
   grep '^draft k=' "proposal-$tier.log" > "draft-$tier.txt" || exit 1
 done
@@ -119,6 +119,8 @@ python3 tools/hy4_flash/check_dfly21.py --draft "$DRAFT" --nextn \
 The script shuffles the runs with a recorded seed, checks exact greedy IDs on both turns, checks cache restoration and rejects silent fallbacks. It writes `report.json` only after those checks. Decode time excludes the first token from prefill. The acceptance denominator counts proposals sent to verification.
 
 Use `--warmup 32` for a separate request with checkpointing disabled before each run. To compare a subset, pass for example `--arm k7 --arm p0.50 --arm hybrid`. The baseline always runs. The two rankings in `selection.json` identify the best accepted drafts per millisecond and the best net throughput on the tested cases. Run each GPU layout separately with the same cases and verify the winners on held-out dialogs.
+
+For a partial expert tier on one RTX 3090, remove `--hy41-cpu-experts` and supply a fixed `--expert-vram` budget. The SM86 build with `-DSTRATA_HY41_SM86_MOE=ON` can use `STRATA_HY41_HYBRID=1` to handle misses on the CPU for all eight rows. Leave `STRATA_HY4_FLASH_ASYNC_MOE` and `STRATA_HY4_FLASH_WINDOW` off in this mode. To test the asynchronous offload window separately, disable hybrid routing and set both switches to `1` with `STRATA_DF_PDL=0`.
 
 ## Launch options
 

@@ -106,7 +106,7 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 
 namespace strata::hy4_flash {
 
-static bool hy41_split_enabled() {
+bool hy41_split_enabled() {
 #ifdef STRATA_HY41_SM86_MOE
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HY41_HYBRID");

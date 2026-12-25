@@ -233,9 +233,10 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     // Checked before anything is output, so a request that cannot draft fails without a partial answer.
     // The synchronous host reference has no expert tier or async window.
     const bool offload_verify = !fo.host_reference && !dense_experts_complete(dense);
-    // The peer executor has its own CPU miss join for every verify width.
-    if (offload_verify && !dense.peer_ranks && !expert_window_enabled()) {
-        err = "dfly: a partial expert tier requires the offload verification window "
+    // Both peer and hybrid executors join CPU misses for every verify width.
+    // The latter cannot run with ASYNC_MOE, which the ordinary window needs.
+    if (offload_verify && !dense.peer_ranks && !hy41_split_enabled() && !expert_window_enabled()) {
+        err = "dfly: a partial expert tier needs the peer, SM86 hybrid or offload verification path "
               "(STRATA_HY4_FLASH_WINDOW=1, STRATA_HY4_FLASH_ASYNC_MOE=1, STRATA_DF_PDL=0)";
         return DflyFinish::error;
     }

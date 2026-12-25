@@ -143,6 +143,8 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
 bool dense_experts_complete(const DenseResidency& res);
 
 bool expert_window_enabled();
+/// The SM86 hybrid executor handles up to eight rows with its own host miss path.
+bool hy41_split_enabled();
 
 /// Borrowed embedding and output head views are valid only while the residency is alive.
 struct DflyTargetWeights {
