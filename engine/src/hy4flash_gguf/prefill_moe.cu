@@ -2,6 +2,11 @@
 #include "strata/hy4flash_gguf/prefill_moe.hpp"
 
 #include "pgemm/prompt_gemm.hpp"
+#include "expert_major.hpp"
+#ifdef STRATA_HY41_SM86_MOE
+#include "own/hy41_moe.hpp"
+#endif
+#include "strata/hy4flash_gguf/own_decode.hpp"
 #include "own/host_alloc.hpp"
 
 #include <cuda_runtime.h>
@@ -91,6 +96,19 @@ __global__ void route_scatter_k(const int32_t* __restrict__ ids, int n_ent, int 
     if (row_entry != nullptr) row_entry[r] = e;
 }
 
+// Counting sort over the small, dense expert domain. There is no need to order
+// entries within an expert: the down product writes each original rank once.
+__global__ void expert_entries_k(const int32_t* ids, int n, int32_t* cursor, int32_t* entries) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) entries[atomicAdd(cursor + ids[i], 1)] = i;
+}
+
+__global__ void gather_quant_k(const uint2* x, const int32_t* entries, int k, int words, uint2* out) {
+    const int r = blockIdx.x;
+    const uint2* src = x + (long long)(entries[r] / k) * words;
+    for (int i = threadIdx.x; i < words; i += blockDim.x) out[(long long)r * words + i] = src[i];
+}
+
 /// Apply clamped SwiGLU to the separate gate and up projection buffers.
 __global__ __launch_bounds__(kBlock) void swiglu_clamp_rows_k(const float* g,
                                                               const float* __restrict__ u,
@@ -142,14 +160,15 @@ __global__ __launch_bounds__(kBlock) void moe_combine_rows_k(const float* __rest
          i += (long long) gridDim.x * blockDim.x) {
         const int c = (int) (i % width);
         const int t = (int) (i / width);
-        const int32_t* iv = inv + (long long) t * k;
+        const int32_t* iv = inv ? inv + (long long) t * k : nullptr;
         const float* w = rw + (long long) t * k;
         // Negative inverse-map entries have no product in the current batch.
         float sum = 0.f;
         bool first = true;
         for (int j = 0; j < k; ++j) {
-            if (iv[j] < 0) continue;
-            const float v = d[(long long) iv[j] * width + c];
+            const int row = iv ? iv[j] : t * k + j;
+            if (row < 0) continue;
+            const float v = d[(long long) row * width + c];
             if (first) {
                 sum = v * w[j];
                 first = false;
@@ -626,6 +645,220 @@ bool latent_moe_experts_mmq(const float* routed_in, const ExpertGroup& grp, int 
 
     if (plan != nullptr) moe_finish_batches(stream);
     return cudaGetLastError() == cudaSuccess;
+}
+
+bool ExpertMajor::fp16() const {
+#ifdef STRATA_HY41_SM86_MOE
+    return dim == sm86::D && ff == sm86::D && experts == sm86::E && k == sm86::K;
+#else
+    return false;
+#endif
+}
+
+bool ExpertMajor::tile_supported(int n) const {
+#ifdef STRATA_HY41_SM86_MOE
+    if (fp16()) return n >= sm86::FirstMma;
+#endif
+    return n > kMoeBatchMin;
+}
+
+bool ExpertMajor::supports(int gu, int u, int dn) const {
+#ifdef STRATA_HY41_SM86_MOE
+    if (fp16()) return gu == u && sm86::bytes(gu) && sm86::bytes(dn);
+#endif
+    return moe_mmq_usable(gu, u, dn, dim, ff, tokens);
+}
+
+std::size_t ExpertMajor::layout(void* arena) {
+    if (tokens <= 0 || tokens > 65536 || tile <= 0 || tile > tokens || hidden <= 0 || hc <= 0 ||
+        dim <= 0 || ff <= 0 || experts <= 0 || experts > 512 || k <= 0 || k > 16 || k > experts)
+        throw std::invalid_argument("expert-major: unsupported shape");
+    const int n = tokens * k;
+    // Bound GEMM scratch even when every token chooses the same expert. Splitting
+    // that expert's rows must not release the bank or schedule another upload.
+    row_cap = std::min(32768, n);
+    std::size_t bytes = 0;
+    auto take = [&](std::size_t size) -> void* {
+        void* p = arena ? static_cast<char*>(arena) + bytes : nullptr;
+        bytes += (size + 255) & ~std::size_t(255);
+        return p;
+    };
+    state = (float*)take(4ull * tokens * hidden * hc);
+    post = (float*)take(4ull * tokens * hc);
+    shared = (float*)take(4ull * tokens * hidden);
+    input = take(fp16() ? 2ull * tokens * dim : MMQ::q8_bytes(tokens, dim));
+    ids = (int32_t*)take(4ull * n);
+    weights = (float*)take(4ull * n);
+    counts = (int32_t*)take(4ull * experts);
+    starts = (int32_t*)take(4ull * experts);
+    entries = (int32_t*)take(4ull * n);
+    // A slice can cut one expert. The native path needs one descriptor
+    // per 64 rows rounded up separately for each non-empty slot/slice.
+    const std::size_t ranges = experts + n / row_cap;
+    bounds = (int32_t*)take(4ull * (fp16() ? 3 * (ranges + n/64) : 65 * ranges));
+    // Preserve full precision until every picked rank is available. Reducing
+    // separately per DMA batch would change the order of floating-point adds.
+    parts = (float*)take(4ull * n * dim);
+    latent = (float*)take(4ull * tokens * dim);
+    // Projection and HC scratch are dead during grouped GEMMs; reuse the region.
+    const auto mark = bytes;
+    output = (float*)take(4ull * tile * hidden);
+    next = (float*)take(4ull * tile * hidden * hc);
+    quant = take(MMQ::q8_bytes(tile, dim));
+    const auto finish_bytes = bytes;
+    bytes = mark;
+    if (fp16()) {
+        hq = take(2ull * row_cap * ff);
+    } else {
+        xq = take(MMQ::q8_bytes(row_cap, dim));
+        hq = take(MMQ::q8_bytes(row_cap, ff));
+        gate = (float*)take(4ull * row_cap * ff);
+        up = (float*)take(4ull * row_cap * ff);
+    }
+    return std::max(finish_bytes, bytes);
+}
+
+LatentMoeTile ExpertMajor::view(int at) const {
+    const auto offset = fp16() ? 2ull * at * dim : MMQ::q8_bytes(at, dim);
+    return {ids + at * k, weights + at * k, static_cast<char*>(input) + offset,
+            shared + (std::size_t)at * hidden};
+}
+
+std::vector<int32_t> ExpertMajor::run(const LatentMoeWeights& w, const int32_t* host_slot,
+                                      float clamp, bool full_tier, void* stream) {
+    const auto st = static_cast<cudaStream_t>(stream);
+    const int width = w.stage_batch_max, n = tokens * k;
+    if (!state || !host_slot || !st || !w.stage_resident || width <= 0 || width > 64 ||
+        !supports(w.gate_exps_type, w.up_exps_type, w.down_exps_type))
+        throw std::runtime_error("expert-major: invalid workspace or missing grouped kernel");
+    auto check = [](cudaError_t rc) {
+        if (rc != cudaSuccess) throw std::runtime_error(std::string("expert-major: ") + cudaGetErrorString(rc));
+    };
+    std::vector<int32_t> hist(experts), cursor(experts), cold, hot;
+    check(cudaMemsetAsync(counts, 0, 4ull * experts, st));
+    route_count_k<<<grid_for(n), kBlock, 0, st>>>(ids, n, experts, experts, nullptr, counts);
+    check(cudaMemcpyAsync(hist.data(), counts, 4ull * experts, cudaMemcpyDeviceToHost, st));
+    check(cudaStreamSynchronize(st));
+    if (std::accumulate(hist.begin(), hist.end(), 0) != n)
+        throw std::runtime_error("expert-major: router id out of range");
+    for (int e = 0; e < experts; ++e) if (hist[e]) {
+        if (host_slot[e] >= w.stage_resident_slots) throw std::runtime_error("expert-major: invalid tier slot");
+        (host_slot[e] < 0 ? cold : hot).push_back(e);
+    }
+    std::sort(hot.begin(), hot.end(), [&](int a, int b) { return host_slot[a] < host_slot[b]; });
+    // Snapshot the mapping before admissions can turn misses into hits.
+    struct Batch { int base, first, size, from, rows, slots; };
+    struct Slice { int from, rows, max_rows, offset, tiles = 0; };
+    std::vector<Batch> batches;
+    std::vector<Slice> slices;
+    std::vector<int32_t> meta;
+    int total = 0;
+    for (bool resident : {true, false}) {
+        const auto& order = resident ? hot : cold;
+        for (int at = 0; at < (int)order.size();) {
+            const int first = at, base = resident ? host_slot[order[at]] : 0;
+            int prefix[65] = {}, slots = 0;
+            while (at < (int)order.size()) {
+                const int e = order[at], s = resident ? host_slot[e] - base : at - first;
+                if (s >= width) break;
+                if (s < slots) throw std::runtime_error("expert-major: duplicate tier slot");
+                while (slots < s) { prefix[slots + 1] = prefix[slots]; ++slots; }
+                cursor[e] = total + prefix[s];
+                prefix[s+1] = prefix[s] + hist[e];
+                ++slots;
+                ++at;
+            }
+            batches.push_back({resident ? base : -1, first, at - first, total, prefix[slots], slots});
+            for (int lo = 0; lo < prefix[slots]; lo += row_cap) {
+                const int rows = std::min(row_cap, prefix[slots] - lo);
+                Slice slice{total + lo, rows, 0, (int)meta.size()};
+                int prev = 0;
+                for (int j = 0; j <= slots; ++j) {
+                    const int x = std::clamp(prefix[j] - lo, 0, rows);
+                    if (fp16()) {
+                        for (int p = prev; p < x; p += 64) {
+                            meta.insert(meta.end(), {j-1, p, std::min(64, x-p)});
+                            ++slice.tiles;
+                        }
+                    } else {
+                        slice.max_rows = std::max(slice.max_rows, x - prev);
+                        meta.push_back(x);
+                    }
+                    prev = x;
+                }
+                slices.push_back(slice);
+            }
+            total += prefix[slots];
+        }
+    }
+    const std::size_t ranges = experts + n / row_cap;
+    if (total != n || meta.size() > (fp16() ? 3 * (ranges + n/64) : 65 * ranges))
+        throw std::runtime_error("expert-major: incomplete or oversized plan");
+    check(cudaMemcpyAsync(starts, cursor.data(), 4ull * experts, cudaMemcpyHostToDevice, st));
+    check(cudaMemcpyAsync(bounds, meta.data(), 4ull * meta.size(), cudaMemcpyHostToDevice, st));
+    expert_entries_k<<<grid_for(n), kBlock, 0, st>>>(ids, n, starts, entries);
+    if (!cold.empty()) {
+        if (full_tier || !w.stage_plan || !w.stage_experts || !w.stage_release)
+            throw std::runtime_error("expert-major: missing DMA pipeline");
+        w.stage_plan(w.stage_block, cold.data(), (int)cold.size(), stream, w.stage_user);
+    }
+    MMQ::Context ctx;
+    std::size_t si = 0;
+    for (const Batch& b : batches) {
+        ExpertGroup group = *w.stage_resident;
+        if (b.base < 0) {
+            const int32_t* unused = nullptr;
+            if (!w.stage_experts(w.stage_block, cold.data() + b.first, b.size, &group, &unused, stream, w.stage_user))
+                throw std::runtime_error("expert-major: DMA staging failed");
+        }
+        const auto offset = (std::size_t)std::max(0, b.base);
+        for (; si < slices.size() && slices[si].from < b.from + b.rows; ++si) {
+            const auto& s = slices[si];
+            auto* map = entries + s.from;
+#ifdef STRATA_HY41_SM86_MOE
+            if (fp16()) {
+                static_assert(sizeof(sm86::Tile) == 3 * sizeof(int32_t));
+                ExpertGroup planes = group;
+                planes.gate = static_cast<const char*>(group.gate) + offset * group.gate_stride;
+                planes.up = static_cast<const char*>(group.up) + offset * group.up_stride;
+                planes.down = static_cast<const char*>(group.down) + offset * group.down_stride;
+                sm86::run_sorted(planes, w.gate_exps_type, w.down_exps_type, input, map,
+                    reinterpret_cast<sm86::Tile*>(bounds + s.offset), s.tiles, hq, parts, clamp, st);
+                check(cudaGetLastError());
+                continue;
+            }
+#endif
+            gather_quant_k<<<s.rows, 128, 0, st>>>((const uint2*)input, map, k,
+                (int)(MMQ::q8_bytes(1, dim) / sizeof(uint2)), (uint2*)xq);
+            auto product = [&](const void* plane, std::size_t stride, int type, int m, int cols,
+                               const void* x, float* out, const int32_t* scatter) {
+                MMQ::Product p;
+                p.w = static_cast<const char*>(plane) + offset * stride;
+                p.expert_bytes = stride; p.type = type; p.w_rows = m; p.w_cols = cols;
+                p.n = b.slots; p.xq = x; p.bounds = bounds + s.offset; p.ids = scatter;
+                p.total_rows = s.rows; p.max_rows = s.max_rows; p.dst = out; p.ld_dst = m;
+                if (!ctx.can_run(p)) throw std::runtime_error("expert-major: grouped product refused");
+                ctx.run(p, st);
+            };
+            product(group.gate, group.gate_stride, w.gate_exps_type, ff, dim, xq, gate, nullptr);
+            product(group.up, group.up_stride, w.up_exps_type, ff, dim, xq, up, nullptr);
+            const long long elems = (long long)s.rows * ff;
+            swiglu_clamp_rows_k<<<grid_for(elems), kBlock, 0, st>>>(gate, up, gate, elems, clamp);
+            MMQ::quantize(gate, nullptr, hq, w.down_exps_type, ff, ff, s.rows, st);
+            product(group.down, group.down_stride, w.down_exps_type, dim, ff, hq, parts, map);
+            check(cudaGetLastError());
+        }
+        if (b.base < 0) w.stage_release(stream, w.stage_user);
+    }
+    // Match the chosen ordinary chunk path: complete MMQ has separate multiply/add;
+    // staged MMQ uses the rank-ordered FMA combine from decode_misc.cu.
+    if (full_tier && !fp16())
+        moe_combine_rows_k<<<grid_for((long long)tokens * dim), kBlock, 0, st>>>(
+            parts, nullptr, weights, k, dim, tokens, latent, 0);
+    else
+        own::moe_combine_multi(parts, weights, nullptr, latent, dim, k, tokens, st);
+    check(cudaGetLastError());
+    return hist;
 }
 
 // ---- the attention's per-head projections

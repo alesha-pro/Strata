@@ -114,7 +114,7 @@ void dense_ffn(const float* x, const void* w_gate, int w_gate_type, const void* 
 /// Apply latent MoE routing, combine weighted expert outputs and add the shared expert.
 std::size_t latent_moe_scratch_bytes(int n_embd, int expert_dim, int expert_ff, int n_expert, int k,
                                      int n_tok, int gate_type, int up_type, int down_type, int mmq_slots = 0, int mmq_rows = 0,
-                                     bool exact_window = false);
+                                     bool exact_window = false, bool collect = false);
 
 /// Cumulative cost of the per-block routed-id readback, which drains the pipeline every routing block.
 void latent_moe_route_sync_cost(double& secs, double& backlog, long& count);
@@ -162,6 +162,14 @@ struct ExpertAsyncGroup {
     uint32_t* device_epoch = nullptr; // optional device-owned [request, fast_epoch]; host copies remain
     // Mapped timestamps bracket the GPU branch. Read them only after the layer signals completion.
     unsigned long long* split_stats = nullptr;
+};
+
+// Non-owning device views for a single attention tile of an expert-major prompt.
+struct LatentMoeTile {
+    int32_t* ids;
+    float* weights;
+    void* input;  // Q8_1 for prompt GEMM, FP16 for the native sm86 grouped kernel
+    float* shared;
 };
 
 struct LatentMoeWeights {
@@ -224,7 +232,12 @@ struct LatentMoeWeights {
     const int32_t* resident_slot_of = nullptr;   ///< device, `n_expert` entries, expert -> slot
     /// For full residency, block_base locates the layer's first pool-local slot.
     int resident_base = -1;
+    const LatentMoeTile* collect = nullptr;
 };
+
+void latent_moe_finish(const LatentMoeWeights& w, const float* latent, const float* shared,
+                       int n_embd, int expert_dim, int n_tok, float rms_eps, float* out,
+                       void* q8, MatCtx* mc, void* stream);
 
 /// Optional scratch views for comparing intermediate expert results.
 struct LatentMoeTrace {

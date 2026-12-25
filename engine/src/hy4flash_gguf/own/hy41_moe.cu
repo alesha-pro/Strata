@@ -18,10 +18,8 @@ using Ptr = const U*;
 constexpr int B = D / 32;
 // At low occupancy a 64-column MMA would compute mostly discarded lanes.
 // Split long runs of a hot expert into consecutive 16-column tiles.
-constexpr int FirstMma = 256;
 struct Q8 { int q[8]; half d, sum; };
 static_assert(sizeof(Q8) == 36);
-struct Tile { int slot, start, count; };
 
 __device__ inline unsigned short u16(Ptr p) { return *reinterpret_cast<const unsigned short*>(p); }
 __device__ inline unsigned u32(Ptr p) { return u16(p) | (unsigned(u16(p+2)) << 16); }
@@ -251,13 +249,13 @@ constexpr int LD=72;
 struct Stage { alignas(32) half x[2][64*LD], w[64*LD]; };
 union Shared { Stage s; float result[64*64]; };
 
-template<bool GU>
+template<bool GU, bool Compact>
 __device__ inline void prefetch(half* dst, const half* x, const int* pairs, int n, int k) {
     int t=threadIdx.x;
     #pragma unroll
     for (int b=0;b<2;b++) {
         int col=t/8+b*32, off=(t%8)*8;
-        int p=col<n ? pairs[col] : 0;
+        int p=col<n ? (Compact && !GU ? col : pairs[col]) : 0;
         const half* src=x+(GU?p/K:p)*D+k+off;
         half* target=dst+col*LD+off;
 #if __CUDA_ARCH__ >= 800
@@ -272,13 +270,14 @@ __device__ inline void prefetch(half* dst, const half* x, const int* pairs, int 
 #endif
 }
 
-template<int T,bool GU>
+template<int T,bool GU,bool Compact>
 __global__ void grouped(ExpertGroup w, const Tile* tiles, const int* size, const int* pairs,
                         const half* x, half* hidden, float* parts, float clamp) {
     using namespace nvcuda::wmma;
-    if (blockIdx.y>=*size) return;
+    if constexpr (!Compact) if (blockIdx.y>=*size) return;
     Tile tile=tiles[blockIdx.y];
     pairs+=tile.start;
+    if constexpr (Compact && !GU) x += tile.start*D;
     int t=threadIdx.x, row=t/4, lane=t%4, warp=t/32;
     int base=blockIdx.x*(GU?32:64);
     Ptr a=GU ? (row<32 ? Ptr(w.gate)+w.gate_stride*tile.slot : Ptr(w.up)+w.up_stride*tile.slot)
@@ -288,7 +287,7 @@ __global__ void grouped(ExpertGroup w, const Tile* tiles, const int* size, const
     fragment<accumulator,16,16,16,float> acc[2];
     fill_fragment(acc[0],0.f);
     fill_fragment(acc[1],0.f);
-    prefetch<GU>(sm.s.x[0],x,pairs,tile.count,0);
+    prefetch<GU,Compact>(sm.s.x[0],x,pairs,tile.count,0);
     #pragma unroll 1
     for (int k=0;k<D;k+=64) {
         int stage=(k/64)%2;
@@ -307,7 +306,7 @@ __global__ void grouped(ExpertGroup w, const Tile* tiles, const int* size, const
         asm volatile("cp.async.wait_group 0;" ::: "memory");
 #endif
         __syncthreads();
-        if (k+64<D) prefetch<GU>(sm.s.x[1-stage],x,pairs,tile.count,k+64);
+        if (k+64<D) prefetch<GU,Compact>(sm.s.x[1-stage],x,pairs,tile.count,k+64);
         #pragma unroll
         for (int i=0;i<64;i+=16) {
             fragment<matrix_b,16,16,16,half,col_major> fb;
@@ -327,7 +326,7 @@ __global__ void grouped(ExpertGroup w, const Tile* tiles, const int* size, const
     __syncthreads();
     for (int i=t;i<tile.count*(GU?32:64);i+=256) {
         int col=i/(GU?32:64), f=i%(GU?32:64);
-        int out=pairs[col]*D+base+f;
+        int out=(Compact && GU ? tile.start+col : pairs[col])*D+base+f;
         float v=sm.result[col*64+f];
         if constexpr (GU) hidden[out]=__float2half(activate(v,sm.result[col*64+32+f],clamp));
         else parts[out]=v;
@@ -370,17 +369,17 @@ struct Layout {
     }
 };
 
-template<bool GU>
+template<bool GU, bool Compact=false>
 void project(int type, ExpertGroup planes, int m, const int* ids, const int* map, Layout l,
              float* parts, float clamp, cudaStream_t st) {
     void* x=GU ? l.x : l.h;
     auto launch=[&](auto format) {
         constexpr int T=decltype(format)::value;
-        if (m<FirstMma)
+        if (!Compact && m<FirstMma)
             small<T,GU><<<dim3(D/32,l.capacity),256,0,st>>>(planes,ids,map,m==1?nullptr:l.tiles,l.size,
                 m==1?nullptr:l.pairs,static_cast<Q8*>(x),static_cast<Q8*>(l.h),parts,clamp);
         else
-            grouped<T,GU><<<dim3(D/(GU?32:64),l.capacity),256,0,st>>>(planes,l.tiles,l.size,l.pairs,
+            grouped<T,GU,Compact><<<dim3(D/(GU?32:64),l.capacity),256,0,st>>>(planes,l.tiles,l.size,l.pairs,
                 static_cast<half*>(x),static_cast<half*>(l.h),parts,clamp);
     };
     switch (type) {
@@ -394,6 +393,23 @@ void project(int type, ExpertGroup planes, int m, const int* ids, const int* map
 } // namespace
 
 size_t scratch(int m) { return Layout(m,nullptr).bytes; }
+
+void pack_prompt(const float* x,void* half_input,int m,void* stream) {
+    to_half<<<m*D/256,256,0,static_cast<cudaStream_t>(stream)>>>(x,static_cast<half*>(half_input));
+}
+
+void run_sorted(ExpertGroup planes, int gu, int dn, void* half_input, int* pairs,
+                Tile* tiles, int count, void* hidden, float* parts, float clamp, void* stream) {
+    if (count < 1 || count > 65535 || !pairs || !tiles || !half_input || !hidden || !parts ||
+        !planes.gate || !planes.up || !planes.down || planes.gate_stride < bytes(gu) ||
+        planes.up_stride < bytes(gu) || planes.down_stride < bytes(dn))
+        throw std::invalid_argument("invalid Hy4.1 sorted prompt batch");
+    Layout l(FirstMma,nullptr);
+    l.x=half_input; l.h=hidden; l.pairs=pairs; l.tiles=tiles; l.capacity=count;
+    const auto st=static_cast<cudaStream_t>(stream);
+    project<true,true>(gu,planes,FirstMma,nullptr,nullptr,l,parts,clamp,st);
+    project<false,true>(dn,planes,FirstMma,nullptr,nullptr,l,parts,clamp,st);
+}
 
 void run(ExpertGroup planes,int gu,int dn,const float* x,const int* ids,const int* slot_of,
          float* parts,int m,float clamp,void* workspace,void* stream) {

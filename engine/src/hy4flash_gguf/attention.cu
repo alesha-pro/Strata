@@ -5,6 +5,7 @@
 
 #include "strata/hy4flash_gguf/mat.hpp"
 #include "strata/hy4flash_gguf/prefill_moe.hpp"
+#include "pgemm/prompt_gemm.hpp"
 
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
@@ -2514,7 +2515,7 @@ static int resident_stripe_groups() {
 
 std::size_t latent_moe_scratch_bytes(int n_embd, int expert_dim, int expert_ff, int n_expert, int k,
                                      int n_tok, int gate_type, int up_type, int down_type, int mmq_slots, int mmq_rows,
-                                     bool exact_window) {
+                                     bool exact_window, bool collect) {
     if (n_tok <= 0) return 0;
     const std::size_t f = sizeof(float);
     std::size_t b = 0;
@@ -2523,7 +2524,7 @@ std::size_t latent_moe_scratch_bytes(int n_embd, int expert_dim, int expert_ff, 
     b += (std::size_t) k * n_tok * sizeof(int32_t);              // the resident path's ids -> slots
     b += (std::size_t) k * n_tok * f;                            // weights
     b += (std::size_t) expert_dim * n_tok * f;                   // routed_in
-    b += (std::size_t) expert_dim * k * n_tok * f;               // the parts
+    if (!collect) b += (std::size_t) expert_dim * k * n_tok * f; // the parts
     b += (std::size_t) expert_dim * n_tok * f;                   // the combined latent
     b += (std::size_t) n_embd * n_tok * f;                       // the shared expert's output
     b += 2 * (std::size_t) expert_ff * f;                        // one expert's gate / up (single token)
@@ -2538,16 +2539,16 @@ std::size_t latent_moe_scratch_bytes(int n_embd, int expert_dim, int expert_ff, 
     b += (std::size_t) k * own::act_size(expert_ff, 1);   // all k SwiGLU outputs, read by down
     b += 2 * (std::size_t) k * expert_ff * f;                    // all k experts' gate / up, in one block
     // Reserve grouped prompt scratch only above the batching threshold.
-    b += latent_moe_mmq_scratch_bytes(expert_dim, expert_ff, std::max(n_expert, mmq_slots), k, n_tok, mmq_rows);
+    if (!collect) {
+        auto work = latent_moe_mmq_scratch_bytes(expert_dim, expert_ff, std::max(n_expert, mmq_slots), k, n_tok, mmq_rows);
 #ifdef STRATA_HY41_SM86_MOE
-    // The custom path and MMQ never run concurrently.
-    if (expert_dim == sm86::D && expert_ff == sm86::D && k == sm86::K && n_expert == sm86::E) {
-        const auto old = latent_moe_mmq_scratch_bytes(expert_dim, expert_ff, std::max(n_expert, mmq_slots), k, n_tok, mmq_rows);
-        b += std::max(old, sm86::scratch(n_tok)) - old;
-    }
+        if (expert_dim == sm86::D && expert_ff == sm86::D && k == sm86::K && n_expert == sm86::E)
+            work = std::max(work, sm86::scratch(n_tok));
 #endif
+        b += work;
+    }
     // Append window scratch only when this execution path is enabled.
-    if (resident_stripe_groups() > 0 && n_tok > 1) {
+    if (!collect && resident_stripe_groups() > 0 && n_tok > 1) {
         const std::size_t wn = (std::size_t) k * (std::size_t) n_tok;
         b += wn * (std::size_t) expert_dim * f;                            // the activation, one per entry
         b += own::act_size(expert_dim, (int) wn);        // and its Q8_1 image
@@ -2571,6 +2572,16 @@ std::size_t latent_moe_scratch_bytes(int n_embd, int expert_dim, int expert_ff, 
     return b + 1024;
 }
 
+void latent_moe_finish(const LatentMoeWeights& w, const float* latent, const float* shared,
+                       int n_embd, int expert_dim, int n_tok, float rms_eps, float* out,
+                       void* q8, MatCtx* mc, void* stream) {
+    const MatIn lat = mat_stage(mc, latent, q8, expert_dim, n_tok, stream, kSiteRoutedUp);
+    mat_apply(lat, w.routed_up_type, w.routed_up, out, expert_dim, n_embd, n_tok, stream, kSiteRoutedUp);
+    launch_pdl(add_inplace_k, grid_for((long long) n_embd * n_tok), kBlock, 0,
+               static_cast<cudaStream_t>(stream), out, shared, (long long) n_embd * n_tok);
+    own::rms_norm_weighted_wide(out, w.post_norm, n_tok, n_embd, rms_eps, stream);
+}
+
 void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int expert_dim, int expert_ff,
                 int n_expert, int k, int n_tok, float routed_scale, float swiglu_clamp, float rms_eps,
                 float* out, void* scratch, void* stream, LatentMoeTrace* trace, const MatIn& cur_in) {
@@ -2582,7 +2593,8 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         throw std::runtime_error("single-phase async requires device-plan");
     if (asynchronous && (n_tok != 1 || k != 16)) throw std::invalid_argument("async MoE requires T1 K16");
     const bool windowed = w.window != nullptr;
-    const bool fetched = !windowed && !resident && !asynchronous && w.fetch_experts != nullptr;
+    // Collection defers the fetch until all attention tiles have been routed.
+    const bool fetched = !windowed && !resident && !asynchronous && (w.fetch_experts || w.collect);
     if (cur == nullptr || out == nullptr || scratch == nullptr || stream == nullptr || w.gate_inp == nullptr ||
         w.routed_down == nullptr || w.routed_up == nullptr || w.gate_shexp == nullptr ||
         w.up_shexp == nullptr || w.down_shexp == nullptr || w.post_norm == nullptr ||
@@ -2603,11 +2615,11 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     };
     const std::size_t f = sizeof(float);
     float* logits = (float*) take((std::size_t) n_expert * n_tok * f);
-    int32_t* ids = (int32_t*) take((std::size_t) k * n_tok * sizeof(int32_t));
+    int32_t* ids = w.collect ? w.collect->ids : (int32_t*) take((std::size_t) k * n_tok * sizeof(int32_t));
     int32_t* slots = (int32_t*) take((std::size_t) k * n_tok * sizeof(int32_t));
-    float* rw = (float*) take((std::size_t) k * n_tok * f);
+    float* rw = w.collect ? w.collect->weights : (float*) take((std::size_t) k * n_tok * f);
     float* routed_in = (float*) take((std::size_t) expert_dim * n_tok * f);
-    float* parts = (float*) take((std::size_t) expert_dim * k * n_tok * f);
+    float* parts = w.collect ? nullptr : (float*) take((std::size_t) expert_dim * k * n_tok * f);
     // Keep the original scratch reservation and every subsequent offset unchanged.
     // The per-layer result allocation is now final mixed output: CPU DMA writes only
     // CPU ranks, indexed GPU down kernels write only their other ranks.
@@ -2626,7 +2638,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     }
 
     float* latent = (float*) take((std::size_t) expert_dim * n_tok * f);
-    float* shexp = (float*) take((std::size_t) n_embd * n_tok * f);
+    float* shexp = w.collect ? w.collect->shared : (float*) take((std::size_t) n_embd * n_tok * f);
     float* e_gate = (float*) take((std::size_t) k * expert_ff * f);   // ALL k experts' gates, one matvec
     float* e_up = (float*) take((std::size_t) k * expert_ff * f);
     float* one_in = (float*) take((std::size_t) expert_dim * f);
@@ -2654,10 +2666,10 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
 #else
     constexpr bool native = false;
 #endif
-    void* mmq_scratch = mmq_scratch_bytes != 0 ? take(mmq_scratch_bytes) : nullptr;
+    void* mmq_scratch = !w.collect && mmq_scratch_bytes != 0 ? take(mmq_scratch_bytes) : nullptr;
     // Append resident-window buffers in the order used by the scratch size calculation.
     const int w_entries = k * n_tok;
-    const bool size_resident_window = resident_stripe_groups() > 0 && n_tok > 1;
+    const bool size_resident_window = !w.collect && resident_stripe_groups() > 0 && n_tok > 1;
     const bool want_resident_window = size_resident_window && w.verify_exact;
     float* w_x = nullptr; void* w_xq = nullptr;
     float* w_gate = nullptr; float* w_up = nullptr; void* w_hq = nullptr;
@@ -2745,7 +2757,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
 
     // Keep GEMM on its bound stream when processing prompt chunks.
     ShexpStream* fork = nullptr;
-    if (!asynchronous && shexp_stream_on() && cur_in.q8 != nullptr && !mat_gemm_path(cur_in.mc, n_tok))
+    if (!w.collect && !asynchronous && shexp_stream_on() && cur_in.q8 != nullptr && !mat_gemm_path(cur_in.mc, n_tok))
         fork = shexp_stream();
     if (fork != nullptr) {
         if (cudaEventRecord(fork->fork, static_cast<cudaStream_t>(stream)) != cudaSuccess ||
@@ -2804,6 +2816,19 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     mat_apply(cur_im, w.routed_down_type, w.routed_down, routed_in, n_embd, expert_dim, n_tok, stream,
               kSiteRoutedDn);
     capture_probe(stream, "routed_down");
+
+    if (w.collect) {
+        // One rounded row per token, not one per (token, pick). The expert pass
+        // gathers these same bytes regardless of the number of DMA batches.
+#ifdef STRATA_HY41_SM86_MOE
+        if (native) sm86::pack_prompt(routed_in, w.collect->input, n_tok, stream);
+        else
+#endif
+            pgemm::quantize(routed_in, nullptr, w.collect->input, w.gate_exps_type,
+                            expert_dim, expert_dim, n_tok, stream);
+        shared_expert(stream, q8_sh);
+        return;
+    }
 
     if (asynchronous && w.async_group->cpu_input != nullptr)
         {

@@ -4,6 +4,8 @@
 
 namespace strata::hy4_flash::sm86 {
 constexpr int D = 1536, E = 512, K = 16;
+constexpr int FirstMma = 256;
+struct Tile { int slot, start, count; };
 #ifdef __CUDACC__
 __host__ __device__
 #endif
@@ -33,4 +35,10 @@ size_t scratch(int m);
 void run(ExpertGroup planes, int gu, int dn, const float* x, const int* ids, const int* slot_of,
          float* parts, int m, float clamp, void* workspace, void* stream);
 void combine(const float* parts, const float* weights, float* y, int m, void* stream);
+// Expert-major prompt: one packed row per token. Each 64-column tile indexes
+// the current batch's list of original (token, rank) entries. Only the FP16
+// SwiGLU scratch uses local indices; final results scatter to the original ranks.
+void pack_prompt(const float* x, void* half_input, int m, void* stream);
+void run_sorted(ExpertGroup planes, int gu, int dn, void* half_input, int* pairs,
+                Tile* tiles, int count, void* hidden, float* parts, float clamp, void* stream);
 }  // namespace strata::hy4_flash::sm86
