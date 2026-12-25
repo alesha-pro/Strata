@@ -68,6 +68,8 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #include <cstring>
 #include <condition_variable>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <limits>
@@ -6451,6 +6453,8 @@ bool forward_prefill(const std::string& gguf_path, const Geometry& g, const std:
     if(opt.dense && opt.dense->work){opt.dense->work->borrow_failed=true;opt.dense->work->auto_prompt_chunk=0;}
     logits_out.clear();return false;
 }
+
+#include "router_trace.inc"
 
 const void* forward_weight(DenseResidency& dense, const std::string& name, int& type) {
     if (!dense.file || dense.slots.empty()) throw std::runtime_error("target weights are not initialized");

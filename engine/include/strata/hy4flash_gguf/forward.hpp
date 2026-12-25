@@ -171,6 +171,11 @@ DflyResetResult dfly_abort_reset(DenseResidency& res, struct KvCache& cache, std
 /// Maximum tokens accepted by one forward_prefill call.
 int prefill_chunk_max();
 
+/// Teacher forcing only. Write token-major router inputs and top-k selections.
+bool forward_router_trace(const std::string& gguf_path, const Geometry& g, const std::string& pack_dir,
+                          const std::vector<int32_t>& tokens, const std::string& directory, size_t decode_start,
+                          std::string& err, ForwardOptions opt);
+
 // Borrow a device weight already owned by the target residency (embedding/head).
 const void* forward_weight(DenseResidency& dense, const std::string& name, int& type);
 struct IndexerCache* forward_indexer(DenseResidency& dense);

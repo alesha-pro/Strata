@@ -811,6 +811,25 @@ int run_impl(int argc, char** argv) {
     if (const char* v = flag_value(argc, argv, "--max-new")) max_new = std::atoi(v);
     if (max_new < 1) max_new = 1;
     const int64_t vocab = g.vocab_size;
+    const char* trace = flag_value(argc, argv, "--dump-router-trace");
+    if (!trace) trace = std::getenv("STRATA_HY41_TRACE_DIR");
+    size_t decode_start = std::min<size_t>(4096, tokens.size());
+    if (trace) {
+        if (!direct || !*trace || serving || has_flag(argc, argv, "--dump-logits") || has_flag(argc, argv, "--ppl") ||
+            has_flag(argc, argv, "--draft") || std::any_of(tokens.begin(), tokens.end(),
+                [vocab](int32_t t) { return t < 0 || t >= vocab; })) {
+            std::fprintf(stderr, "Hy4.1 router trace requires --hy41-direct and valid teacher tokens only\n");
+            return 2;
+        }
+        if (const char* value = flag_value(argc, argv, "--prefix-tokens")) {
+            const char* end = value + std::strlen(value);
+            const auto parsed = std::from_chars(value, end, decode_start);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || decode_start > tokens.size()) {
+                std::fprintf(stderr, "trace --prefix-tokens must be between 0 and token count\n");
+                return 2;
+            }
+        }
+    }
     const int n_blocks = (int) g.layers.size() - g.n_mtp_blocks;
     int n_moe = 0;
     for (int i = 0; i < n_blocks; ++i)
@@ -924,6 +943,13 @@ int run_impl(int argc, char** argv) {
         }
         const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
         std::fprintf(stderr, "HY4_FLASH_EXPERT_HOST init_ms=%.1f\n", elapsed.count() * 1000);
+    }
+    if (trace) {
+        if (!forward_router_trace(path, g, pack, tokens, trace, decode_start, err, fo)) {
+            std::fprintf(stderr, "Hy4.1 router trace failed: %s\n", err.c_str());
+            return 2;
+        }
+        return 0;
     }
     if (const char* output = flag_value(argc, argv, "--dump-logits")) {
         const char* value = flag_value(argc, argv, "--prefix-tokens");
