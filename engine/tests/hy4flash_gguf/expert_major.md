@@ -43,6 +43,13 @@ The next forward call releases those resources before building a verify
 graph. Exercise this separately from the 256-row test below. A long
 prompt with a larger suffix does not cover the short fallback.
 
+For the short rollback test, use a frozen answer profile, context 8192
+and a 256 MiB two-entry conversation cache. Compare greedy DFly OFF and
+ON for code, turn one, rollback and turn two at 64 tokens each. With
+Maya-XS at 15.8 GiB the 205 fresh rows after 152 reused rows can exhaust
+the FP32 router workspace. Leave 256 MiB free for ordinary short prompts
+or take a cache loan. Treat router initialization failure as an error.
+
 The two-rank path defers the routed FFN until all tiles have supplied
 their FP32 inputs, IDs and weights. Each rank stages its cold planes once
 per superblock and reuses them across its local GEMM tiles. Set

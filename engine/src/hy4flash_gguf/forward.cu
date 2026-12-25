@@ -3943,10 +3943,12 @@ static bool grouped_phase_transition(DenseResidency& res,const Geometry& g,const
     mat_ctx_release();
     wk.borrowed_layer=nullptr;
     wk.borrowed_layer_bytes=0;
-    // A completed target pass has already loaded the output head.
-    // A cold final tile must still allow for its lazy upload.
+    // A cold final tile still needs the lazy output head. Ordinary short
+    // prompts also need room for the FP16 images, dequantization, dense
+    // workspace and a separate FP32 router handle. Under pressure, borrow
+    // from the cache before sacrificing the router's GEMM arithmetic.
     const auto try_workspace=[&](size_t span) {
-        const auto reserve=size_t(wk.target_ready ? 128 : 384)<<20;
+        const auto reserve=size_t(!wk.target_ready ? 384 : g_layer_major ? 128 : 256)<<20;
         if (own::device_budget(own::engine_device(),reserve).usable()>=span &&
             cudaMalloc(&wk.prompt_workspace.p,span)!=cudaSuccess) cudaGetLastError();
         return static_cast<char*>(wk.prompt_workspace.p);
@@ -6225,7 +6227,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                    (std::int64_t) g.q_lora_rank * g.qk_head_dim * heads);
         std::string merr;
         mc = mat_ctx(collecting_experts() ? g_layer_major->super.tile : nt, widest, welems, stream, merr);
-        if((auto_chunk_on() || allow_borrow) && !mat_ctx_require_prefill(mc,stream,merr)){
+        const bool smart_short=!g_layer_major && wk.slices.smart_cache && wk.borrow_phase==1;
+        if((auto_chunk_on() || allow_borrow || smart_short) && !mat_ctx_require_prefill(mc,stream,merr)){
             err=merr;return false;
         }
         if (mc == nullptr) {
