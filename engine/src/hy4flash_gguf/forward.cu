@@ -7730,6 +7730,20 @@ const void* forward_weight(DenseResidency& dense, const std::string& name, int& 
     type = weight.type;
     return weight.p;
 }
+// Graph nodes capture the mapped KV address, even if all device allocations stay put.
+void forward_session_changed(DenseResidency& dense) {
+    if (!dense.work) return;
+    auto& w = *dense.work;
+    w.invalidate_token_graph();
+    w.invalidate_window_graphs();
+    w.invalidate_verify_graphs();
+    w.invalidate_persistent_graphs();
+    for (auto& g : w.attn_graph) {
+        if (g) cudaGraphExecDestroy(g);
+        g = nullptr;
+    }
+}
+
 IndexerCache* forward_indexer(DenseResidency& dense) {
     return dense.work ? dense.work->idx.get() : nullptr;
 }

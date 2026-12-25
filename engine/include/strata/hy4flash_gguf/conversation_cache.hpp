@@ -14,11 +14,23 @@ struct ServeState;
 class ConversationCache {
 public:
     ConversationCache(int mib, int slots);
+    ~ConversationCache();
+    void reserve(const ServeState& state, int slots);
+    void finish(uint64_t rng) { rng_ = rng; }
+    bool restored_rng(uint64_t& rng) const {
+        if (!rng_valid_) return false;
+        rng = rng_;
+        return true;
+    }
     int resume(const ServeState& state, float* hidden, const std::vector<int32_t>& live,
                const std::vector<int32_t>& prompt, bool keep_turn);
     void clear();
 
 private:
+    struct Pinned;
+    std::unique_ptr<Pinned> pinned_;
+    uint64_t rng_ = 0;
+    bool rng_valid_ = false;
     struct Image {
         std::vector<int32_t> ids;
         std::unique_ptr<unsigned char[]> rows;

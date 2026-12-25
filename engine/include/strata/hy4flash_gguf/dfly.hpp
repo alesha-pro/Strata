@@ -46,6 +46,7 @@ public:
 
     DflyDrafter();
     ~DflyDrafter();
+    void invalidate_graphs();
     DflyDrafter(const DflyDrafter&) = delete;
     DflyDrafter& operator=(const DflyDrafter&) = delete;
 

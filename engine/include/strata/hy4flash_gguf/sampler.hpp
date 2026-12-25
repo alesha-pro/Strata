@@ -49,6 +49,8 @@ public:
     /// repetition penalty. Returns the chosen id, or -1 when the row has a non-finite value - which the
     /// caller must report rather than paper over, because it means the pass produced nonsense.
     std::int64_t pick(const float* logits, std::int64_t n_vocab, const std::vector<std::int32_t>& history);
+    std::uint64_t state() const { return state_; }
+    void restore_state(std::uint64_t state) { state_ = state; }
     std::uint64_t seed() const { return seed_; }
 
 private:

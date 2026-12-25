@@ -193,6 +193,7 @@ bool forward_router_trace(const std::string& gguf_path, const Geometry& g, const
 
 // Borrow a device weight already owned by the target residency (embedding/head).
 const void* forward_weight(DenseResidency& dense, const std::string& name, int& type);
+void forward_session_changed(DenseResidency& dense);
 struct IndexerCache* forward_indexer(DenseResidency& dense);
 void forward_commit_device(DenseResidency& dense,const struct RoundVerdict* verdict,void* stream);
 void forward_commit_mirror(DenseResidency& dense,KvCache& cache,const struct RoundVerdict& verdict);

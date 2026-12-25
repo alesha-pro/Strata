@@ -211,6 +211,17 @@ int serve_loop(const ServeState& s) {
         std::fprintf(stderr,"HY4_FLASH_MTP enabled draft_tokens=%d verification=sample_and_match\n",s.draft_tokens);
     }
     ConversationCache conversations(s.conversation_cache_mib, s.conversation_cache_slots);
+    const char* slots = std::getenv("STRATA_HY41_SESSION_SLOTS");
+    if (slots && *slots) {
+        try {
+            if (slots[1] || slots[0] < '0' || slots[0] > '4')
+                throw std::invalid_argument("expected a value from 0 to 4");
+            if (*slots > '1') conversations.reserve(s, *slots - '0');
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "hy4-flash session slots: %s\n", e.what());
+            return 2;
+        }
+    }
     if (s.conversation_cache_mib > 0 && s.conversation_cache_slots > 0)
         std::printf("INFO conversation_cache_mib=%d conversation_cache_slots=%d\n",
                     s.conversation_cache_mib, s.conversation_cache_slots);
@@ -325,6 +336,17 @@ int serve_loop(const ServeState& s) {
         std::vector<std::int32_t> step = ids;
         if (ignore_eos) sc.excluded_token = s.g->eos_token_id;
         Sampler sampler(sc);
+        // RNG continuity is explicit. Ordinary requests always use their own seed.
+        if (line.find(" continue_rng=1 ") != std::string::npos) {
+            uint64_t rng = 0;
+            if (gpu_sampling || !reuse || !conversations.restored_rng(rng)) {
+                std::printf("ERR continue_rng requires a complete saved prefix and host sampling\n");
+                std::fflush(stdout);
+                cached.clear();
+                continue;
+            }
+            sampler.restore_state(rng);
+        }
 #if defined(STRATA_HY4_FLASH_GPU_SAMPLER)
         if(gpu_sampler){auto resolved=sc;resolved.seed=sampler.seed();gpu_sampler->configure(resolved);}
 #endif
@@ -708,6 +730,7 @@ int serve_loop(const ServeState& s) {
             // The draft verifier may have used a different precision and
             // reduction tree for generated tokens. Never park those as prompt KV.
             if (peer::canonical_prompt() == 1) history.resize(std::min(history.size(), ids.size()));
+            conversations.finish(sampler.state());
             cached = std::move(history);
         } else {
             cached.clear();

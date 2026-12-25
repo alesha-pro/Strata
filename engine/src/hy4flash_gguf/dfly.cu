@@ -242,13 +242,17 @@ struct DflyDrafter::Impl {
 
     ~Impl() { release_binding(); if (arena) cudaFree(arena); }
 
-    void release_binding() {
-        head_screen.release();
-        if (stream) { cudaStreamSynchronize(stream); cudaStreamDestroy(stream); stream = nullptr; }
+    void invalidate_graphs() {
         for (auto& pair : graphs) for (auto& g : pair) {
             if (g.exec) cudaGraphExecDestroy(g.exec);
             g = {};
         }
+    }
+
+    void release_binding() {
+        head_screen.release();
+        if (stream) { cudaStreamSynchronize(stream); cudaStreamDestroy(stream); stream = nullptr; }
+        invalidate_graphs();
         if (scratch) { cudaFree(scratch); scratch = nullptr; }
 #ifdef STRATA_HY41_SM86_MOE
         head = {};
@@ -265,6 +269,7 @@ struct DflyDrafter::Impl {
 
 DflyDrafter::DflyDrafter() : p_(std::make_unique<Impl>()) {}
 DflyDrafter::~DflyDrafter() = default;
+void DflyDrafter::invalidate_graphs() { p_->invalidate_graphs(); }
 
 bool DflyDrafter::loaded() const { return p_->is_loaded; }
 bool DflyDrafter::bound() const { return p_->is_bound; }
