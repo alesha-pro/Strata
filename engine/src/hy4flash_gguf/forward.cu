@@ -313,7 +313,16 @@ bool expert_major_on() {
     }();
     // Smart prompts are opted in per call. A global layer-major flag must
     // never switch a verification, all-logits or diagnostic call.
-    return g_prompt_plan || (on && !smart::enabled() && !ep_pair());
+    if (g_prompt_plan) return true;
+    if (!on || smart::enabled()) return false;
+    if (!ep_pair()) return true;
+    // A partial two-card plan normally opts in per prompt. An explicit
+    // non-borrowed configuration instead sizes its team at startup.
+    static const bool fixed = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_BORROW");
+        return v && std::atoi(v) == 0;
+    }();
+    return fixed;
 }
 bool collecting_experts() { return g_layer_major && g_layer_major->super.tokens > 0; }
 int expert_major_width() {
