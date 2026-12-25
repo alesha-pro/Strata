@@ -10,6 +10,7 @@
 #include "strata/hy4flash_gguf/dfly_loop.hpp"
 #include "strata/hy4flash_gguf/forward.hpp"
 #include "strata/hy4flash_gguf/mat.hpp"
+#include "teacher_fp32.hpp"
 #include "strata/hy4flash_gguf/sampler.hpp"
 #include "strata/hy4flash_gguf/serve.hpp"
 #include "strata/hy4flash_gguf/mtp.hpp"
@@ -813,6 +814,20 @@ int run_impl(int argc, char** argv) {
     const int64_t vocab = g.vocab_size;
     const char* trace = flag_value(argc, argv, "--dump-router-trace");
     if (!trace) trace = std::getenv("STRATA_HY41_TRACE_DIR");
+    if (has_flag(argc, argv, "--hy41-teacher-fp32")) {
+#ifdef STRATA_HY41_SM86_MOE
+        const char* major = std::getenv("STRATA_HY4_FLASH_PREFILL_EXPERT_MAJOR");
+        if (!direct || serving || fo.host_reference || (!trace && !has_flag(argc, argv, "--hy41-all-logits")) ||
+            (major && std::atoi(major) != 0)) {
+            std::fprintf(stderr, "FP32 teacher requires direct batched logits or a trace with GPU experts and no expert-major packing\n");
+            return 2;
+        }
+        teacher_fp32 = true;
+#else
+        std::fprintf(stderr, "FP32 teacher needs STRATA_HY41_SM86_MOE\n");
+        return 2;
+#endif
+    }
     size_t decode_start = std::min<size_t>(4096, tokens.size());
     if (trace) {
         if (!direct || !*trace || serving || has_flag(argc, argv, "--dump-logits") || has_flag(argc, argv, "--ppl") ||
@@ -852,7 +867,10 @@ int run_impl(int argc, char** argv) {
         const int c = std::atoi(v);
         if (c > 0) prefill_chunk = c;
     }
-    if (!kv_cache_init(cache, g, reserve, prefill_chunk, err)) {
+    const bool kv_ok = teacher_fp32
+        ? kv_cache_init(cache, n_blocks, g.kv_lora_rank, g.rope_dim, reserve, kKvF32, err)
+        : kv_cache_init(cache, g, reserve, prefill_chunk, err);
+    if (!kv_ok) {
         std::fprintf(stderr, "\nhy4_flash: %s\n", err.c_str());
         return 2;
     }

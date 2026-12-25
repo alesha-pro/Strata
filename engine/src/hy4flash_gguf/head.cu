@@ -3,6 +3,7 @@
 #include "strata/hy4flash_gguf/attention.hpp"
 #include "strata/hy4flash_gguf/ihc.hpp"
 #include "strata/hy4flash_gguf/mat.hpp"
+#include "teacher_fp32.hpp"
 
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
@@ -127,6 +128,8 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
     if (logits_rows < 0) logits_rows = n_tok;
     if (logits_rows > n_tok) throw std::invalid_argument("output_head: too many logit rows");
     reduced += (std::size_t) (n_tok - logits_rows) * n_embd;
+    if (teacher_fp32)
+        return teacher_product(output_type, output, reduced, logits, n_embd, vocab, logits_rows, 1, stream);
     if (output_type != 30) own::quantize_act(reduced, q8, n_embd, logits_rows, stream);
     // Keep the output head on the matvec path to bound workspace use.
     if (output_type == 30)

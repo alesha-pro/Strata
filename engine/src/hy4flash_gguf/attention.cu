@@ -4,6 +4,7 @@
 #include "strata/hy4flash_gguf/window.hpp"
 
 #include "strata/hy4flash_gguf/mat.hpp"
+#include "teacher_fp32.hpp"
 #include "strata/hy4flash_gguf/prefill_moe.hpp"
 #include "pgemm/prompt_gemm.hpp"
 
@@ -507,6 +508,8 @@ void mla_absorb(const float* q, const void* wk_b, int wk_b_type, int qk_head, in
     // Respect the query and weight strides when indexing the per-head projections.
     launch_pdl(gather_heads_k, grid_for((long long) nope * n_head * n_tok), kBlock, 0,
                static_cast<cudaStream_t>(stream), q, gathered, qk_head, 0, nope, n_head, n_tok);
+    if (teacher_fp32)
+        return teacher_product(wk_b_type, wk_b, gathered, out, nope, kv_lora, n_tok, n_head, stream);
     quantize_cols(gathered, q8, nope, n_head * n_tok, stream);
 
     const std::size_t head_stride = wk_b_type == 30 ? (std::size_t) nope * kv_lora * 2 :
@@ -1767,7 +1770,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     // The same batched product as mla_absorb's: 73,728 launches and 184 ms on a 256-token prompt before.
     const std::size_t vq = grouped_mmq_scratch_bytes(wv_b_type, kv_lora, n_head, n_tok);
     const bool wv_batched =
-        pq == nullptr && vq != 0 && vq <= grouped_mmq_scratch_bytes(12, kv_lora, n_head, n_tok) &&
+        !teacher_fp32 && pq == nullptr && vq != 0 && vq <= grouped_mmq_scratch_bytes(12, kv_lora, n_head, n_tok) &&
         grouped_product_mmq(wv_b, wv_b_type, head_stride, latent, kv_lora, v_head, n_head, n_tok, head_out,
                             vsc, vq, stream);
     if (n_tok > 8) {
@@ -1777,7 +1780,9 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
                          kv_lora, v_head, n_head, n_tok,
                          wv_batched ? "BATCHED" : "on the per-head matvecs");
     }
-    if (wv_batched) {
+    if (teacher_fp32) {
+        teacher_product(wv_b_type, wv_b, latent, head_out, kv_lora, v_head, n_tok, n_head, stream);
+    } else if (wv_batched) {
         // nothing more
     } else if (pq != nullptr) {
         per_query_heads_product(wv_b_type, wv_b, head_stride, q8, q8_col, head_out, kv_lora, v_head,
@@ -1977,7 +1982,7 @@ void dense_ffn(const float* x, const void* w_gate, int w_gate_type, const void* 
         // w13: gate and up read the same activation and have the same shape, so one launch does both. The
         // GEMM has no such pair, so there it is two products over the one activation image - which costs
         // nothing extra, the weights being read once each either way.
-        if (mat_gemm_path(xi.mc, n_tok, kSiteFFNGU) || w_gate_type != w_up_type ||
+        if (teacher_fp32 || mat_gemm_path(xi.mc, n_tok, kSiteFFNGU) || w_gate_type != w_up_type ||
             !own::mmvq_pair(w_gate_type, w_gate, w_up, xi.q8, gate, up, n_embd, n_ff, n_tok,
                                        stream)) {
             mat_apply(xi, w_gate_type, w_gate, gate, n_embd, n_ff, n_tok, stream, kSiteFFNGU);
@@ -1992,7 +1997,7 @@ void dense_ffn(const float* x, const void* w_gate, int w_gate_type, const void* 
             own::quantize_act(gate, q8, n_ff, n_tok, stream);
             mat_apply(mat_staged(x_in.mc,gate,q8,n_ff,n_tok,stream),w_down_type,w_down,out,n_ff,n_embd,n_tok,stream,kSiteFFNDown);
         }
-    } else if (mat_gemm_path(x_in.mc, n_tok, kSiteFFNDown)) {
+    } else if (teacher_fp32 || mat_gemm_path(x_in.mc, n_tok, kSiteFFNDown)) {
         // GEMM consumes FP32 SwiGLU output. The fused quantizer supplies only Q8_1.
         launch_pdl(swiglu_plain_k, grid_for((long long) n_ff * n_tok), kBlock, 0,
                    static_cast<cudaStream_t>(stream), gate, up, (long long) n_ff * n_tok);
@@ -2578,7 +2583,7 @@ std::size_t latent_moe_scratch_bytes(int n_embd, int expert_dim, int expert_ff, 
         auto work = latent_moe_mmq_scratch_bytes(expert_dim, expert_ff, std::max(n_expert, mmq_slots), k, n_tok, mmq_rows);
 #ifdef STRATA_HY41_SM86_MOE
         if (expert_dim == sm86::D && expert_ff == sm86::D && k == sm86::K && n_expert == sm86::E)
-            work = std::max(work, sm86::scratch(n_tok));
+            work = std::max(work, sm86::scratch(n_tok, teacher_fp32));
 #endif
         b += work;
     }
@@ -2697,7 +2702,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     const bool native = expert_dim == sm86::D && expert_ff == sm86::D && k == sm86::K && n_expert == sm86::E &&
         w.gate_exps_type == w.up_exps_type && sm86::bytes(w.gate_exps_type) && sm86::bytes(w.down_exps_type) &&
         !w.draft_cpu && !w.host_parts && !w.team;
-    if (native) mmq_scratch_bytes = std::max(mmq_scratch_bytes, sm86::scratch(n_tok));
+    if (native) mmq_scratch_bytes = std::max(mmq_scratch_bytes, sm86::scratch(n_tok, teacher_fp32));
 #else
     constexpr bool native = false;
 #endif
@@ -2759,14 +2764,14 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     const auto shared_expert = [&](void* st, void* branch_q8) {
         // w13: gate and up read the same images of `cur` and have the same shape. The GEMM has no pair, so
         // there it is two products over one activation image.
-        if (mat_gemm_path(cur_im.mc, n_tok, kSiteShexpGU) || w.gate_shexp_type != w.up_shexp_type ||
+        if (teacher_fp32 || mat_gemm_path(cur_im.mc, n_tok, kSiteShexpGU) || w.gate_shexp_type != w.up_shexp_type ||
             !own::mmvq_pair(w.gate_shexp_type, w.gate_shexp, w.up_shexp, cur_im.q8, sh_gate,
                                        sh_up, n_embd, expert_ff, n_tok, st)) {
             mat_apply(cur_im, w.gate_shexp_type, w.gate_shexp, sh_gate, n_embd, expert_ff, n_tok, st, kSiteShexpGU);
             mat_apply(cur_im, w.up_shexp_type, w.up_shexp, sh_up, n_embd, expert_ff, n_tok, st, kSiteShexpGU);
         }
         // Produce FP32 SwiGLU output for GEMM and Q8_1 output for matvec.
-        if (mat_gemm_path(cur_im.mc, n_tok, kSiteShexpDn)) {
+        if (teacher_fp32 || mat_gemm_path(cur_im.mc, n_tok, kSiteShexpDn)) {
             launch_pdl(swiglu_plain_k, grid_for((long long) expert_ff * n_tok), kBlock, 0,
                        static_cast<cudaStream_t>(st), sh_gate, sh_up, (long long) expert_ff * n_tok);
             const MatIn h = mat_stage(cur_im.mc, sh_gate, branch_q8, expert_ff, n_tok, st, kSiteShexpDn);
@@ -2912,7 +2917,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     auto native_parts = [&](ExpertGroup planes, const int* map) {
         planes.index = nullptr;
         sm86::run(planes, w.gate_exps_type, w.down_exps_type, routed_in, ids, map,
-                  parts, n_tok, swiglu_clamp, mmq_scratch, stream);
+                  parts, n_tok, swiglu_clamp, mmq_scratch, stream, teacher_fp32);
         return true;
     };
     if (!batched && w.hybrid) {
@@ -3321,7 +3326,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
 #ifdef STRATA_HY41_SM86_MOE
         if (native) {
             sm86::run(grp, w.gate_exps_type, w.down_exps_type, routed_in + t*expert_dim, nullptr,
-                      nullptr, parts + t*k*expert_dim, 1, swiglu_clamp, mmq_scratch, stream);
+                      nullptr, parts + t*k*expert_dim, 1, swiglu_clamp, mmq_scratch, stream, teacher_fp32);
             if (early_shared && phase == 0) shared_expert(stream, q8_sh);
             continue;
         }

@@ -1,5 +1,6 @@
 // src/hy4flash_gguf/mat.cu - see include/strata/hy4flash_gguf/mat.hpp.
 #include "strata/hy4flash_gguf/mat.hpp"
+#include "teacher_fp32.hpp"
 
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #ifdef STRATA_HY41_SM86_MOE
@@ -485,8 +486,12 @@ bool dense_mmq(MatCtx* mc, int ggml_type, const void* w, const float* x, float* 
 static bool mat_sgemm(MatCtx* mc, const float* w, const float* x, float* y, std::int64_t n_in,
                       std::int64_t n_out, int T, void* stream, bool allow_tf32);
 
+#include "teacher_product.inc"
+
 void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int64_t n_in,
                std::int64_t n_out, int T, void* stream, unsigned site) {
+    if (teacher_fp32 && ggml_type != 0)
+        return teacher_product(ggml_type, w, x.f32, y, int(n_in), int(n_out), T, 1, stream);
 #ifdef STRATA_HY41_SM86_MOE
     if (x.packed_draft) {
         if (ggml_type != 8 || !x.q8 || T < 1 || T > 7)

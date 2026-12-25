@@ -25,7 +25,7 @@ constexpr int block_bytes(int t) {
     }
 }
 constexpr size_t bytes(int t) { return size_t(D) * D / 256 * block_bytes(t); }
-size_t scratch(int m);
+size_t scratch(int m, bool fp32 = false);
 
 // Planes must be at least two-byte aligned. ids[m,16] are router expert ids,
 // slot_of[512] optionally maps them into a larger pool. Negative slots skip
@@ -33,7 +33,7 @@ size_t scratch(int m);
 // planes.index can instead supply m*16 physical slots
 // directly (including masked hit / miss phases). No host sync or allocation.
 void run(ExpertGroup planes, int gu, int dn, const float* x, const int* ids, const int* slot_of,
-         float* parts, int m, float clamp, void* workspace, void* stream);
+         float* parts, int m, float clamp, void* workspace, void* stream, bool fp32 = false);
 void combine(const float* parts, const float* weights, float* y, int m, void* stream);
 // Expert-major prompt: one packed row per token. Each 64-column tile indexes
 // the current batch's list of original (token, rank) entries. Only the FP16

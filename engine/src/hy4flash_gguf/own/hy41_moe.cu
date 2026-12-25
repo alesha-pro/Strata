@@ -345,6 +345,8 @@ __global__ void reduce(const float* parts,const float* weights,float* y) {
     y[i]=sum;
 }
 
+#include "teacher_moe.inc"
+
 struct Layout {
     int* pairs;
     int* size;
@@ -353,16 +355,16 @@ struct Layout {
     void *x,*h;
     size_t bytes;
 
-    Layout(int m,void* base) {
+    Layout(int m,void* base,bool fp32=false) {
         int n=m*K;
-        capacity=m<=16 ? std::min(n,E) : E+n/(m<FirstMma ? 16 : 64);
+        capacity=m<=16 ? std::min(n,E) : E+n/((fp32 || m<FirstMma) ? 16 : 64);
         // Integers keep the same sizing code valid with a null base.
         uintptr_t p=reinterpret_cast<uintptr_t>(base);
         pairs=reinterpret_cast<int*>(p);
         size=reinterpret_cast<int*>(p+n*4);
         tiles=reinterpret_cast<Tile*>(p+n*4+4);
         size_t off=(n*4+4+capacity*sizeof(Tile)+15)&~size_t(15);
-        size_t step=m<FirstMma ? B*sizeof(Q8) : D*sizeof(half);
+        size_t step=fp32 ? D*sizeof(float) : m<FirstMma ? B*sizeof(Q8) : D*sizeof(half);
         x=reinterpret_cast<void*>(p+off);
         h=reinterpret_cast<void*>(p+off+m*step);
         bytes=off+(m+n)*step;
@@ -392,7 +394,7 @@ void project(int type, ExpertGroup planes, int m, const int* ids, const int* map
 }
 } // namespace
 
-size_t scratch(int m) { return Layout(m,nullptr).bytes; }
+size_t scratch(int m,bool fp32) { return Layout(m,nullptr,fp32).bytes; }
 
 void pack_prompt(const float* x,void* half_input,int m,void* stream) {
     to_half<<<m*D/256,256,0,static_cast<cudaStream_t>(stream)>>>(x,static_cast<half*>(half_input));
@@ -412,13 +414,29 @@ void run_sorted(ExpertGroup planes, int gu, int dn, void* half_input, int* pairs
 }
 
 void run(ExpertGroup planes,int gu,int dn,const float* x,const int* ids,const int* slot_of,
-         float* parts,int m,float clamp,void* workspace,void* stream) {
+         float* parts,int m,float clamp,void* workspace,void* stream,bool fp32) {
     if (m<1 || m>65536 || (!ids && m!=1) || !bytes(gu) || !bytes(dn) || !workspace ||
         !planes.gate || !planes.up || !planes.down || planes.gate_stride<bytes(gu) ||
         planes.up_stride<bytes(gu) || planes.down_stride<bytes(dn))
         throw std::invalid_argument("invalid Hy4.1 expert parameters");
     auto st=static_cast<cudaStream_t>(stream);
-    Layout l(m,workspace);
+    Layout l(m,workspace,fp32);
+    if (fp32) {
+        if (!ids || gu != dn || (gu != 16 && gu != 18))
+            throw std::invalid_argument("FP32 teacher needs batched Maya-S IQ2_XXS or IQ3_XXS experts");
+        route<<<1,E,0,st>>>(ids,slot_of,planes.index,m*K,16,l.pairs,l.tiles,l.size);
+        const auto project_both = [&](auto format) {
+            constexpr int T = decltype(format)::value;
+            auto* hidden = static_cast<float*>(l.h);
+            teacher_tile<T,true><<<dim3(D/32,l.capacity),128,0,st>>>(
+                planes,l.tiles,l.size,l.pairs,x,hidden,parts,clamp);
+            teacher_tile<T,false><<<dim3(D/64,l.capacity),128,0,st>>>(
+                planes,l.tiles,l.size,l.pairs,hidden,nullptr,parts,clamp);
+        };
+        if (gu == 16) project_both(std::integral_constant<int,16>{});
+        else project_both(std::integral_constant<int,18>{});
+        return;
+    }
     if (m>1) route<<<1,E,0,st>>>(ids,slot_of,planes.index,m*K,m<FirstMma?16:64,l.pairs,l.tiles,l.size);
     if (m<FirstMma) quant<<<m*D/256,256,0,st>>>(x,static_cast<Q8*>(l.x));
     else to_half<<<m*D/256,256,0,st>>>(x,static_cast<half*>(l.x));
