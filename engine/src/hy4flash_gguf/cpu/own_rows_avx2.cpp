@@ -6,6 +6,8 @@
 #define OWN_VNNI 0
 #include "own_rows_x86.inc"
 #include "own/lowbit.hpp"
+#include "own/swiglu_math.hpp"
+#include <initializer_list>
 
 namespace strata::hy4_flash::cpu::own_rows {
 namespace {
@@ -124,6 +126,33 @@ void dot_lowbit(const uint8_t* w, size_t stride, int64_t k, const void* const* a
 } // namespace
 
 void quant_q8_1_avx2(const float* x, std::int64_t k, void* out) { quant_vector<true>(x, k, out); }
+
+// Same operations as own_silu. Keep the uncommon exp underflow and
+// overflow cases on the scalar implementation, including a two-step 2^128.
+void swiglu_avx2(const float* gate, const float* up, float* out, int n, float clamp) {
+    const auto c=[](float x){return _mm256_set1_ps(x);};
+    for (int j=0;j<n;j+=8) {
+        const auto g=_mm256_min_ps(_mm256_loadu_ps(gate+j),c(clamp));
+        const auto u=_mm256_max_ps(_mm256_min_ps(_mm256_loadu_ps(up+j),c(clamp)),c(-clamp));
+        const auto x=_mm256_xor_ps(g,c(-0.f));
+        if (_mm256_movemask_ps(_mm256_cmp_ps(x,c(87.f),_CMP_GT_OQ))) {
+            for (int i=j;i<j+8;++i)
+                out[i]=own::own_silu(std::fmin(gate[i],clamp))*std::fmax(-clamp,std::fmin(up[i],clamp));
+            continue;
+        }
+        const auto k=_mm256_floor_ps(_mm256_add_ps(_mm256_mul_ps(x,c(1.44269504088896341f)),c(.5f)));
+        auto r=_mm256_fnmadd_ps(k,c(.693145751953125f),x);
+        r=_mm256_fnmadd_ps(k,c(1.42860677e-06f),r);
+        auto p=c(1.9875691500e-4f);
+        for (float a:{1.3981999507e-3f,8.3334519073e-3f,4.1665795894e-2f,1.6666665459e-1f,.5f})
+            p=_mm256_fmadd_ps(p,r,c(a));
+        const auto y=_mm256_add_ps(_mm256_fmadd_ps(p,_mm256_mul_ps(r,r),r),c(1.f));
+        const auto scale=_mm256_castsi256_ps(_mm256_slli_epi32(
+            _mm256_add_epi32(_mm256_cvttps_epi32(k),_mm256_set1_epi32(127)),23));
+        const auto den=_mm256_add_ps(c(1.f),_mm256_mul_ps(y,scale));
+        _mm256_storeu_ps(out+j,_mm256_mul_ps(_mm256_div_ps(g,den),u));
+    }
+}
 
 bool weighted_half_avx2(const float* parts, const float* weights, uint32_t mask, int dim, uint16_t* sums) {
     __m128i bad = _mm_setzero_si128();

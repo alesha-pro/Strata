@@ -101,8 +101,15 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         }
         dot(gate, f.gu_row, f.n_embd, act + t0, nn, r0, r1, gp);
         dot(up, f.gu_row, f.n_embd, act + t0, nn, r0, r1, up_);
-        for (int t = 0; t < nn; ++t)
+        for (int t = 0; t < nn; ++t) {
+#if defined(STRATA_OWN_ROWS_X86)
+            if (f.q8_1 && k.tier!=rows::Tier::Scalar && f.swiglu_clamp==10.f && (r1-r0)%8==0) {
+                rows::swiglu_avx2(g[t]+r0,u[t]+r0,ff[t0+t]+r0,r1-r0,f.swiglu_clamp);
+                continue;
+            }
+#endif
             for (int r = r0; r < r1; ++r) ff[t0 + t][r] = swiglu(g[t][r], u[t][r], f.swiglu_clamp);
+        }
     }
 }
 

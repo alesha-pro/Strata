@@ -82,6 +82,7 @@ const Kernels& scalar_kernels();
 const Kernels& avx2_kernels();
 void quant_q8_1_avx2(const float* x, std::int64_t k, void* out);
 DotRowsFn lowbit_avx2(int type);
+void swiglu_avx2(const float* gate, const float* up, float* out, int n, float clamp);
 bool weighted_half_avx2(const float* parts, const float* weights, uint32_t mask, int dim, uint16_t* sums);
 const Kernels& vnni_kernels();
 #endif

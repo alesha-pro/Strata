@@ -5,6 +5,7 @@
 #include "strata/quant/dequant.hpp"
 #include "strata/quant/fp16.hpp"
 #include "own/act_format.hpp"
+#include "own/swiglu_math.hpp"
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -151,6 +152,17 @@ static void split_test(bool q8_1) {
 int main() try {
     for (int type : {11,16,17,18,21,22}) rows_test(type);
     activation_test();
+#if defined(STRATA_OWN_ROWS_X86)
+    if (rows::best().tier!=rows::Tier::Scalar) {
+        float g[8192],u[8192],y[8192];
+        for (int j=0;j<8192;++j) { g[j]=(j-7000)*.0137f; u[j]=13.f*std::sin(j*.021f); }
+        rows::swiglu_avx2(g,u,y,8192,10.f);
+        for (int j=0;j<8192;++j) {
+            float gold=own::own_silu(std::fmin(10.f,g[j]))*std::fmin(10.f,std::fmax(-10.f,u[j]));
+            require(!std::memcmp(&gold,y+j,sizeof(float)),"vector SwiGLU drift");
+        }
+    }
+#endif
     split_test(false);
     split_test(true);
     std::printf("smart rows: %s, 6 formats x 8 widths, rule E and Q8_1 masked sums OK\n",rows::best().name);
