@@ -39,6 +39,8 @@ struct PhaseTime {
 struct Geometry;
 struct DflyCapture {
     enum class Mode { prefill_tail, verify_window };
+    enum class Execution { eager, capture, replay };
+    Execution execution = Execution::eager; ///< last successful target pass
     // ---- set by the caller before `init` / each pass
     Mode mode = Mode::verify_window;
     std::vector<int> sel_blocks;     ///< block ids whose selection is kept; each must be a sparse block

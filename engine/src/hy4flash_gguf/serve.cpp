@@ -453,6 +453,14 @@ int serve_loop(const ServeState& s) {
             dfly_propose_ms = st.propose_ms;
             dfly_verify_ms = st.verify_ms;
             if (offload_stats && produced) {
+                for (int w = 1; w <= DflyDrafter::kMaxK + 1; ++w) {
+                    const auto& cost = st.width[w];
+                    if (!cost.eager && !cost.captures && !cost.replays) continue;
+                    std::fprintf(stderr, "HY4_FLASH_DFLY_WIDTH w=%d eager=%ld eager_ms=%.3f "
+                                 "captures=%ld capture_ms=%.3f replays=%ld replay_ms=%.3f\n",
+                                 w, cost.eager, cost.eager_ms, cost.captures, cost.capture_ms,
+                                 cost.replays, cost.replay_ms);
+                }
                 const auto fresh = ids.size() - reuse;
                 prompt_cost.record(before_prompt, before_decode, fresh, (fresh+chunk-1)/chunk, st.prefill_ms);
                 const auto steps = st.rounds + st.ar_steps;

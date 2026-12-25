@@ -6647,6 +6647,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             // Every copy above is on `stream` and the sync above succeeded, so the capture is complete.
             DflyCapture& d = *opt.dfly;
             const bool tail = d.mode == DflyCapture::Mode::prefill_tail;
+            d.execution = verify_replay ? DflyCapture::Execution::replay :
+                          verify_capturing ? DflyCapture::Execution::capture : DflyCapture::Execution::eager;
             d.has_window = !tail;
             d.pos_begin = tail ? base_pos + nt - 1 : base_pos;
             d.n_rows = tail ? 1 : nt;

@@ -32,6 +32,11 @@ struct DflyStats {
     std::vector<long> reach, hit;              ///< per draft position: compared, matched
     std::map<std::pair<int, int>, long> kr;    ///< (kv, r) of each counted round
     double prefill_ms = 0, decode_ms = 0, propose_ms = 0, verify_ms = 0;
+    struct WidthCost {
+        long eager = 0, captures = 0, replays = 0;
+        double eager_ms = 0, capture_ms = 0, replay_ms = 0;
+    };
+    WidthCost width[DflyDrafter::kMaxK + 2]{}; // indexed by anchor + verified drafts
 };
 
 enum class DflyFinish { stop, length, nonfinite, cancel, error, restart_worker };
