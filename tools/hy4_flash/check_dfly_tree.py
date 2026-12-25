@@ -91,19 +91,21 @@ def run(args):
         try:
             while not read().startswith("READY "):
                 pass
-            result = batch(args.out, cases, args.arms)
+            result = 0 if args.deep_only else batch(args.out, cases, args.arms)
             if args.probe_case:
                 subset = [c for c in cases if c["name"] == args.probe_case]
                 if len(subset) != 1:
                     raise ValueError("choose one named case for width measurements")
                 result |= batch(args.out / "widths", subset, ["off", "t2", "t4", "t8"])
-            if args.wrap:
+            if args.wrap and not args.deep_only:
                 result |= batch(args.out / "wrap", json.loads(args.wrap.read_text()), args.arms)
             if args.prefix_ids:
                 prefix = [int(v) for v in args.prefix_ids.read_text().strip().split(",") if v][:args.prefix_count]
                 if args.prefix_count <= 0 or len(prefix) != args.prefix_count or len(prefix) % 4:
                     raise ValueError("supply a nonempty, four-aligned shared prefix with enough IDs")
                 result |= batch(args.out / "long", cases, args.arms, prefix)
+            if args.deep_only and args.wrap:
+                result |= batch(args.out / "wrap", json.loads(args.wrap.read_text()), args.arms)
         finally:
             if proc.poll() is None:
                 try:
@@ -236,6 +238,8 @@ if __name__ == "__main__":
     parser.add_argument("--wrap", type=Path, help="additional ring-wrap cases, each with its own tokens count")
     parser.add_argument("--prefix-ids", type=Path, help="repeat paired cases after a shared real token prefix (CSV)")
     parser.add_argument("--prefix-count", type=int, default=261632, help="shared prefix length for the long panel")
+    parser.add_argument("--deep-only", action="store_true",
+                        help="start with the full prefix, then run the optional wrap test without short probes")
     parser.add_argument("--tokens", type=int, default=24)
     parser.add_argument("--warmup", type=int, default=12)
     parser.add_argument("--seconds", type=float, default=0, help="stop between cases after the given budget")
@@ -247,5 +251,7 @@ if __name__ == "__main__":
         options.command.pop(0)
     if "off" not in options.arms or "--serve" not in options.command or len(set(options.arms)) != len(options.arms):
         parser.error("supply distinct arms including off and a plain --serve command")
+    if options.deep_only and (options.probe_case or not options.prefix_ids):
+        parser.error("--deep-only requires --prefix-ids and excludes --probe-case")
     options.deadline = time.monotonic() + options.seconds if options.seconds else 0
     raise SystemExit(run(options))
