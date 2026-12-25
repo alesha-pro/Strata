@@ -251,7 +251,10 @@ int main(int argc,char** argv) {
         CK(cudaStreamEndCapture(st,&graph));
         size_t nodes=0;
         CK(cudaGraphGetNodes(graph,nullptr,&nodes));
-        if (nodes!=2) {fprintf(stderr,"unexpected graph size %zu\n",nodes);return 7;}
+        const char* reuse=std::getenv("STRATA_HY41_MOE_REUSE");
+        const bool one=m>1 && reuse && !std::strcmp(reuse,"1") &&
+            ((gu==dn && (gu==16 || gu==18 || gu==22 || gu==12)) || (gu==11 && dn==12));
+        if (nodes!=(one ? 1u : 2u)) {fprintf(stderr,"unexpected graph size %zu\n",nodes);return 7;}
         CK(cudaGraphInstantiate(&executable,graph,nullptr,nullptr,0));
         auto replay=[&](const std::vector<float>& expected) {
             CK(cudaGraphLaunch(executable,st));

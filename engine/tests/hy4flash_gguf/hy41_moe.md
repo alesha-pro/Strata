@@ -29,6 +29,37 @@ It checks both routing orders and compares integer dense output against
 pedantic FP32 SGEMM. Pass `22 22 4096 synthetic` to cover IQ2_S. GGUF
 type 16 in the actual Maya-S file is IQ2_XXS.
 
+## Verify windows on GA102
+
+Set `STRATA_HY41_FUSED_MOE=1 STRATA_HY41_MOE_REUSE=1` to test the single
+cooperative node at widths 2 through 8. This requires CUDA cooperative
+launch support. Each replay builds the job list on the device. A job
+combines picks only if both the router ID and physical slot match.
+Negative slots leave the corresponding unweighted output untouched.
+Rank-local weighted output skips those slots, including on an empty
+rank. The fold keeps the top-16 order. Reserve `scratch(m)` after setting
+the options. The verify workspace includes the deterministic FP32 parts.
+
+The cooperative path handles type pairs 16/16, 18/18, 22/22, 11/12 and
+12/12. Other pairs and width 1 retain the regular path. When no experts
+repeat, synchronization can cost more than the weight traffic saved.
+Leave the option off for that workload.
+
+From the repository root, on the assigned devices, use the sample
+triplets from the routed benchmark. The last two arguments are the
+verify width and the number of experts common to every token.
+
+```sh
+nvcc -O3 -std=c++17 -arch=sm_86 -Iengine/include -Iengine/src/hy4flash_gguf \
+  engine/src/hy4flash_gguf/own/hy41_moe.cu engine/tests/hy4flash_gguf/sm86_moe_graph.cu -o graph
+STRATA_HY41_FUSED_MOE=1 STRATA_HY41_MOE_REUSE=1 ./graph 16 16 blk1-16-16-16.bin 8 5
+```
+
+The graph benchmark interleaves expert IDs across the visible GPUs.
+It first checks each rank against single-token calls. It reports the
+median CUDA event time on each rank, with the slowest median shown
+separately. Peer transfers and other layers are outside the interval.
+
 ## GGUF inventory
 
 Read GGUF v3 tensor directories at these revisions.

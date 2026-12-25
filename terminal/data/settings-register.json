@@ -17214,6 +17214,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY41_MOE_REUSE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/own/hy41_moe.cu",
+     "line": 369,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "hy4-flash",
+   "note": "Combine repeated physical expert slots into a cooperative verify graph node at widths 2 through 8. Requires STRATA_HY41_FUSED_MOE=1. Disabled by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY41_MOE_TC",
    "backends": [
     "cuda-hip"

@@ -4,6 +4,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <mma.h>
+#include <cooperative_groups.h>
 #include <stdexcept>
 #include <algorithm>
 #include <cstdlib>
@@ -175,8 +176,9 @@ __device__ inline float dot16(Codes w, const Q8& x, int h) {
 template<int T,bool GU,int N,bool Single=false>
 __device__ __forceinline__ void small_rows(Tile tile, const int* pairs, Ptr a, Ptr b,
         const Q8* x, Q8* hidden, float* parts, float clamp, float* tmp, bool local = false,
-        int start = 0) {
-    int t=threadIdx.x, lane=t%8, r=(Single ? start : blockIdx.x*32)+t/8;
+        int start = 0, int feature = -1) {
+    if (feature < 0) feature=blockIdx.x;
+    int t=threadIdx.x, lane=t%8, r=(Single ? start : feature*32)+t/8;
     constexpr int stride=6*block_bytes(T);
     float g[N]={},u[N]={};
     #pragma unroll 1
@@ -222,7 +224,7 @@ __device__ __forceinline__ void small_rows(Tile tile, const int* pairs, Ptr a, P
             __syncthreads();
         } else for (int j=t/32;j<tile.count;j+=8) {
             int p=pairs ? pairs[tile.start+j] : tile.start;
-            pack(tmp[j*32+t%32],hidden+p*B+blockIdx.x);
+            pack(tmp[j*32+t%32],hidden+p*B+feature);
         }
     }
 }
@@ -360,6 +362,15 @@ void window(ExpertGroup planes, int gu, int dn, const float* x, const int* ids,
 }
 
 #include "../sm86_moe_imma.cuh"
+#include "../sm86_moe_reuse.cuh"
+
+bool reuse_window() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HY41_MOE_REUSE");
+        return v && std::strcmp(v,"1")==0;
+    }();
+    return on;
+}
 
 enum class Mma { Normal, Int8, Half };
 Mma mma_mode() {
@@ -564,11 +575,19 @@ void weighted(ExpertGroup planes, int gu, int dn, const float* x, const int* ids
         !planes.gate || !planes.up || !planes.down || !bytes(gu) || !bytes(dn) ||
         planes.gate_stride < bytes(gu) || planes.up_stride < bytes(gu) || planes.down_stride < bytes(dn))
         throw std::invalid_argument("invalid Hy4.1 weighted window");
+    if (m>1 && reuse_window() && reuse::supported(gu,dn)) {
+        reuse::launch(planes,gu,x,ids,map,nullptr,weights,y,m,clamp,workspace,static_cast<cudaStream_t>(stream));
+        return;
+    }
     window(planes,gu,dn,x,ids,map,nullptr,weights,y,m,clamp,
            static_cast<Q8*>(workspace),static_cast<cudaStream_t>(stream));
 }
 
-size_t scratch(int m,bool fp32) { return Layout(m,nullptr,fp32).bytes; }
+size_t scratch(int m,bool fp32) {
+    const size_t bytes=Layout(m,nullptr,fp32).bytes;
+    // A larger prompt allocation can be reused for any smaller verify width.
+    return m>1 && !fp32 && reuse_window() ? std::max(bytes,sizeof(reuse::Plan)) : bytes;
+}
 
 void dense_int8(int type, const void* weight, const float* x, int inputs, int outputs,
                 int rows, float* y, void* packed, void* stream) {
@@ -618,7 +637,9 @@ void run(ExpertGroup planes,int gu,int dn,const float* x,const int* ids,const in
         throw std::invalid_argument("invalid Hy4.1 expert parameters");
     auto st=static_cast<cudaStream_t>(stream);
     if (m <= 8 && !fp32 && fused_window()) {
-        if (window_mode() == 2 && gu == dn && (gu == 16 || gu == 18)) {
+        if (m>1 && reuse_window() && reuse::supported(gu,dn)) {
+            reuse::launch(planes,gu,x,ids,slot_of,parts,nullptr,nullptr,m,clamp,workspace,st);
+        } else if (window_mode() == 2 && gu == dn && (gu == 16 || gu == 18)) {
             if (gu == 16) window_hit<16><<<m*K,1024,0,st>>>(planes,ids,slot_of,x,parts,clamp);
             else window_hit<18><<<m*K,1024,0,st>>>(planes,ids,slot_of,x,parts,clamp);
         } else {
