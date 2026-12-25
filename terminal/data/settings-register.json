@@ -19538,7 +19538,13 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 134,
+     "line": 144,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/engram_async.cuh",
+     "line": 63,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19793,7 +19799,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 914,
+     "line": 972,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19814,7 +19820,7 @@
    "last_date": "2026-12-25",
    "status": "research",
    "owner": "HY4 Flash",
-   "note": "Stage every cold expert and combine FP32 parts in router order for cross-rank checks.",
+   "note": "Accumulate expert outputs in router order for parity checks. Mode 2 reads cold weights through a mapped buffer in short windows.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -19993,7 +19999,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 1020,
+     "line": 1079,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20009,7 +20015,7 @@
    "doc_mentions": [],
    "status": "research",
    "owner": "HY4 Flash",
-   "note": "",
+   "note": "Load fully resident ranks concurrently in mode 1. Mode 2 copies expert planes directly to their slots, including ordered parity checks.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -21673,7 +21679,13 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 278,
+     "line": 297,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/peer_team.cu",
+     "line": 998,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21856,7 +21868,19 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 4227,
+     "line": 4681,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 6354,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/peer_team.cu",
+     "line": 971,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21872,7 +21896,7 @@
    "doc_mentions": [],
    "status": "research",
    "owner": "hy4-flash",
-   "note": "Record expert-major prefill CUDA events for diagnostic runs.",
+   "note": "Record CUDA events for expert-major prefill and report peer upload timing during diagnostic runs.",
    "retire_after": "",
    "retired_in": ""
   },
