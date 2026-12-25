@@ -5,6 +5,7 @@
 #include "peer_reduce.cuh"
 #include "peer_attention.hpp"
 #include "strata/hy4flash_gguf/attention.hpp"
+#include "strata/hy4flash_gguf/indexer.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/hy4flash_gguf/mat.hpp"
 #include "strata/hy4flash_gguf/cpu_experts.hpp"
@@ -25,6 +26,35 @@ template<class T> T* gpu(size_t n, const T* src = nullptr) {
     check(cudaMalloc(&p, n*sizeof(T)), "test buffer");
     if (src) check(cudaMemcpy(p, src, n*sizeof(T), cudaMemcpyHostToDevice), "upload");
     return p;
+}
+
+static void check_index(Team& team, int m, int live, int fmt, cudaStream_t s) {
+    // Uneven rank boundaries, the four-position tail and a non-vector-aligned
+    // pool count. At 256K the two-rank test crosses a local score stripe.
+    constexpr int cells = 2048, top = 511;
+    std::mt19937 gen(73);
+    std::vector<float> q(m*16*128), weights(m*16), keys(live*128);
+    for (auto* a : {&q, &weights, &keys})
+        for (float& f : *a) f = (int(gen()%4096)-2048)/2048.f;
+    std::vector<int32_t> pos(m), ref(m*cells), result(m*cells);
+    for (int t = 0; t < m; ++t) pos[t] = live*4-m+t;
+    auto* dq = gpu(q.size(),q.data());
+    auto* dw = gpu(weights.size(),weights.data());
+    auto* dk = gpu(keys.size(),keys.data());
+    auto* pooled = gpu<char>(live*indexer_pool_row_bytes(128,fmt));
+    auto* dp = gpu(pos.size(),pos.data());
+    auto* out = gpu<int32_t>(ref.size());
+    auto* scores = gpu<float>(size_t(live)*m);
+    indexer_quantize_pooled(dk,pooled,128,live,fmt,s);
+    indexer_score_and_select(dq,dw,pooled,fmt,scores,out,live,live,m,4,top,cells,dp,true,true,s);
+    check(cudaMemcpyAsync(ref.data(),out,ref.size()*4,cudaMemcpyDeviceToHost,s),"index reference");
+    check(cudaMemsetAsync(out,0x80,ref.size()*4,s),"poison selection");
+    team.index({dq,dw,pooled,dp,out,fmt,live,m,4,top,cells,true},s);
+    check(cudaMemcpyAsync(result.data(),out,result.size()*4,cudaMemcpyDeviceToHost,s),"index result");
+    check(cudaStreamSynchronize(s),"index join");
+    if (ref != result) throw std::runtime_error("EP index mismatch");
+    std::printf("index rows=%d pools=%d format=%d exact=%zu\n",m,live,fmt,result.size());
+    for (void* buf : std::vector<void*>{dq,dw,dk,pooled,dp,out,scores}) check(cudaFree(buf),"index free");
 }
 
 static void check_heads(Team& team, int heads, int window, cudaStream_t stream) {
@@ -272,6 +302,10 @@ int main() try {
     if (attention_mode() == 3) {
         check_heads(*team,32,0,s);
         check_heads(*team,64,128,s);
+    }
+    if (indexer_enabled(m) && !overlap) {
+        check_index(*team,257,535,kIdxQ8,s);
+        check_index(*team,1537,65535,kIdxF16,s);
     }
     const char* sequence = std::getenv("STRATA_HY4_FLASH_EP_WO");
     if (sequence && std::atoi(sequence) && !overlap) {

@@ -1,5 +1,6 @@
 #include "strata/hy4flash_gguf/indexer.hpp"
 #include "strata/kernels/tree_rows.cuh"
+#include "peer_team.hpp"
 #include "strata/hy4flash_gguf/round_state.hpp"
 
 #include "strata/hy4flash_gguf/attention.hpp"
@@ -948,6 +949,14 @@ bool fast_indexer_enabled() {
 
 }  // namespace
 
+bool peer::indexer_enabled(int rows) {
+    static const bool enabled = [] {
+        const auto* flag = std::getenv("STRATA_HY4_FLASH_EP_INDEXER");
+        return flag && std::atoi(flag) && fast_indexer_enabled();
+    }();
+    return enabled && rows >= 256;
+}
+
 int indexer_format_default() {
     static const int fmt = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_INDEXER_FMT");
@@ -1202,7 +1211,7 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     float* iq = (float*) take((std::size_t) heads * kd * n_tok * sizeof(float));
     float* iqr = (float*) take((std::size_t) heads * kd * n_tok * sizeof(float));
     float* wgt = (float*) take((std::size_t) heads * n_tok * sizeof(float));
-    float* score = (float*) take((std::size_t) c.max_pool * n_tok * sizeof(float));
+    float* score = w.query_team ? nullptr : (float*) take((std::size_t) c.max_pool * n_tok * sizeof(float));
     int32_t* ppos = (int32_t*) take((std::size_t) std::max(n_tok / kp + 2, std::min(n_tok, 8)) * sizeof(int32_t));
     void* ikq8 = take((std::size_t) own::act_size(kd, n_tok) + 2048);
 
@@ -1295,6 +1304,15 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
 
     if (heads != 16 || kd != 128)
         throw std::invalid_argument("indexer_select: the score kernel is specialised for 16 heads of 128");
+    if (w.query_team) {
+        // Only ordinary contiguous prefill has a host-known final position.
+        // Each query still selects its causal prefix via its device position.
+        const int live = (base_pos + n_tok) / kp;
+        if (live < 1 || live > c.max_pool) throw std::invalid_argument("EP indexer pool extent");
+        w.query_team->index({iqr, wgt, c.pooled[layer], q_pos, sel_cells, c.format, live,
+                             n_tok, kp, plan.n_top, plan.n_sel, plan.select_tail}, stream);
+        return;
+    }
     // Grid-stride over the live pool count read on device (fixed grid for CUDA Graph replay).
     const int sms = std::max(1, idx_sm_count());
     const bool fast_idx = fast_indexer_enabled() && !reference;

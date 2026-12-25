@@ -8,6 +8,7 @@
 namespace strata::hy4_flash {
 
 struct MatCtx;
+namespace peer { class Team; }
 
 /// The compressed indexer selects visible KV rows for sparse attention.
 struct IndexerWeights {
@@ -24,6 +25,7 @@ struct IndexerWeights {
     const float* k_norm = nullptr;        ///< [key_dim]
     const float* compressor_norm = nullptr;  ///< [key_dim]
     const float* ape = nullptr;            ///< [key_dim, kpool]
+    peer::Team* query_team = nullptr;      ///< Prefill only. The team supplies score storage.
 };
 
 /// Storage format for cached pooled indexer keys (`IndexerCache::pooled`).

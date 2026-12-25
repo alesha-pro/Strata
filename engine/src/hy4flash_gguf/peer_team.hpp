@@ -10,6 +10,16 @@
 namespace strata::hy4_flash::peer {
 
 struct AttentionTile;
+struct IndexTile {
+    const float *queries, *weights;
+    const void* pools;
+    const int32_t* positions;
+    int32_t* selection;
+    int format, live, rows, pool, top, cells;
+    bool tail;
+};
+
+bool indexer_enabled(int rows);
 
 struct MeshUnavailable : std::runtime_error {
     MeshUnavailable() : std::runtime_error("EP peer mesh failed the capability or data check") {}
@@ -47,6 +57,7 @@ public:
     virtual bool project_prompt(int block, int type, const void* weight, const uint16_t* input,
                                 float* output, int in, int cols, int rows, void* stream) = 0;
     virtual void attend(const AttentionTile& tile, void* stream) = 0;
+    virtual void index(const IndexTile& tile, void* stream) = 0;
     // Count the rows of a resident whole-pass replay, which bypasses moe().
     virtual Stats finish(int replay_rows = 0) = 0;
 };

@@ -6935,12 +6935,19 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             probe("before the indexer");
             const IndexerPlan plan = indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, base_pos, nt);
             if (ilayer >= 0) {
+                const bool peer_scores = wk.team && !opt.exact_columns && !opt.picture && !window_decode &&
+                    !token_replay && peer::indexer_enabled(nt) && g.idx_heads == 16 && g.idx_key_dim == 128;
                 S ix_sc = sc_pool.get(Scratch::kIndexerSc,
                                       indexer_scratch_bytes(g.idx_heads, g.idx_key_dim, g.idx_kpool, nt,
-                                                            wk.idx->max_pool, plan.n_sel));
+                                                            peer_scores ? 0 : wk.idx->max_pool, plan.n_sel));
                 S ix_sel = sc_pool.get(Scratch::kIndexerSel,
                                        (std::size_t) (window_decode ? std::max(1,max_sel) : (plan.n_sel > 0 ? plan.n_sel : 1)) * nt * 4);
+                if (!ix_sc.p || !ix_sel.p) {
+                    err = "forward_prefill: indexer scratch allocation failed at block " + std::to_string(il);
+                    return false;
+                }
                 IndexerWeights iw{};
+                if (peer_scores) iw.query_team = wk.team.get();
                 iw.attn_k = ix_k.p;            iw.attn_k_type = ix_k.type;
                 iw.attn_q_b = ix_qb.p;         iw.attn_q_b_type = ix_qb.type;
                 iw.proj = ix_pr.p;             iw.proj_type = ix_pr.type;

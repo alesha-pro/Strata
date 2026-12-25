@@ -10,6 +10,7 @@
 #include "pgemm/dense_gemm.hpp"
 #include "../moe/expert_predictor.h"
 #include "strata/hy4flash_gguf/attention.hpp"
+#include "strata/hy4flash_gguf/indexer.hpp"
 #include "strata/hy4flash_gguf/cpu_experts.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #ifdef STRATA_HY41_SM86_MOE
@@ -250,14 +251,13 @@ template<int R> class Group final : public Team {
     bool prefetch = false;
     int tile = max_tile;
 
-    void init_rank(int g, size_t stage) {
+    void init_rank(int g, size_t stage, bool fallback) {
         Rank& r = a[g];
         select(g);
         // A single aligned DMA packet for prefill, with a variable-length
         // activation tail. Stable addresses are also used by decode graphs.
         auto* packet = r.alloc<float>(tile*(dim + 2*picks));
         r.ids = reinterpret_cast<int32_t*>(packet);
-        r.index = r.alloc<int32_t>(tile*picks);
         r.weights = packet + tile*picks;
         r.input = packet + tile*2*picks;
         if (root && !g) {
@@ -268,10 +268,16 @@ template<int R> class Group final : public Team {
         inputs.weights[g] = r.weights;
         inputs.ids[g] = r.ids;
         r.parts = r.alloc<float>(tile*dim*picks);
-        r.gate = r.alloc<float>(fallback_tile*dim*picks);
-        r.up = r.alloc<float>(fallback_tile*dim*picks);
-        r.q = r.alloc<uint8_t>(own::act_size(dim,fallback_tile*picks));
-        r.hidden = r.alloc<uint8_t>(own::act_size(dim,fallback_tile*picks));
+        if (fallback) {
+            r.index = r.alloc<int32_t>(tile*picks);
+            r.gate = r.alloc<float>(fallback_tile*dim*picks);
+            r.up = r.alloc<float>(fallback_tile*dim*picks);
+            r.q = r.alloc<uint8_t>(own::act_size(dim,fallback_tile*picks));
+            r.hidden = r.alloc<uint8_t>(own::act_size(dim,fallback_tile*picks));
+        } else {
+            // Only the window's output projection uses the Q8 input buffer.
+            r.q = r.alloc<uint8_t>(own::act_size(16384,window));
+        }
         r.staging = r.alloc<uint8_t>(stage);
         if ((prefetch || live_slots || (!g && predictor)) && stage) {
             check(cudaStreamCreateWithFlags(&r.copy, cudaStreamNonBlocking), "EP cold DMA");
@@ -1075,7 +1081,8 @@ public:
             sums_host = a[0].template alloc<uint16_t>(window*dim, true);
             cpu_dev = a[0].template alloc<uint16_t>(window*dim);
         }
-        for (int g = 0; g < R; ++g) init_rank(g, stage[g]);
+        const bool fallback = !std::all_of(layers.begin(), layers.end(), use_sm86);
+        for (int g = 0; g < R; ++g) init_rank(g, stage[g], fallback);
         const auto* parallel = std::getenv("STRATA_HY4_FLASH_EP_UPLOAD");
         if (parallel && std::atoi(parallel) && (std::accumulate(caps.begin(), caps.end(), 0) == experts ||
                                                 (ordered && std::atoi(parallel) == 2))) {
@@ -1156,6 +1163,67 @@ public:
                 latent + off*dim, static_cast<cudaStream_t>(stream), stage_all,
                 off + step >= rows && it != blocks.end() ? &it->second : nullptr, predicted);
         if (timing && rows > window) routed->mark(static_cast<cudaStream_t>(stream));
+    }
+
+    void index(const IndexTile& x, void* stream) override {
+        Restore restore;
+        auto main = static_cast<cudaStream_t>(stream);
+        // No MoE reads its parts until this selection and the ensuing attention
+        // have joined the main stream. Reuse them for the score matrix instead
+        // of reserving rows * context/4 scores on the primary.
+        constexpr int width = 16*128;
+        const int stride = (x.live + 3) & ~3;
+        const size_t capacity = size_t(tile)*picks*dim;
+        const size_t key_bytes = x.live * indexer_pool_row_bytes(128, x.format);
+        const size_t key_words = ((key_bytes + 15) / 16) * 4;
+        const size_t row_words = size_t(stride) + width + 16 + x.cells + 1;
+        if (x.rows < R || x.live < 1 || x.cells < 1 || capacity < row_words)
+            throw std::invalid_argument("EP indexer tile exceeds scratch");
+        select(0);
+        fork(main);
+        for (int g = R-1; g >= 0; --g) {
+            select(g);
+            auto s = a[g].stream;
+            float* base = a[g].parts;
+            const void* keys = x.pools;
+            size_t room = capacity;
+            // Replicate the compact pooled prefix once per layer. For an
+            // unusually small arena, reads may use the verified peer mapping.
+            if (g && key_words + row_words <= room) {
+                check(cudaMemcpyPeerAsync(base, g, x.pools, 0, key_bytes, s), "EP pooled keys");
+                keys = base;
+                base += key_words;
+                room -= key_words;
+            }
+            const int end = (g+1)*x.rows/R;
+            const int step = int(room / (g ? row_words : size_t(stride)));
+            for (int start = g*x.rows/R; start < end; start += step) {
+                const int m = std::min(step, end-start);
+                const float* q = x.queries + start*width;
+                const float* w = x.weights + start*16;
+                const int32_t* pos = x.positions + start;
+                int32_t* dst = x.selection + start*x.cells;
+                int32_t* out = dst;
+                if (g) {
+                    auto* local_q = base + size_t(m)*stride;
+                    auto* local_w = local_q + m*width;
+                    auto* local_p = reinterpret_cast<int32_t*>(local_w + m*16);
+                    out = local_p + m;
+                    check(cudaMemcpyPeerAsync(local_q, g, q, 0, m*width*sizeof(float), s), "EP index query");
+                    check(cudaMemcpyPeerAsync(local_w, g, w, 0, m*16*sizeof(float), s), "EP index weight");
+                    check(cudaMemcpyPeerAsync(local_p, g, pos, 0, m*sizeof(int32_t), s), "EP index position");
+                    q = local_q;
+                    w = local_w;
+                    pos = local_p;
+                }
+                indexer_score_and_select(q, w, keys, x.format, base, out, stride, x.live, m,
+                                         x.pool, x.top, x.cells, pos, x.tail, true, s);
+                check(cudaPeekAtLastError(), "EP index score and selection");
+                if (g) check(cudaMemcpyPeerAsync(dst, 0, out, g, size_t(m)*x.cells*sizeof(int32_t), s),
+                             "EP index result");
+            }
+        }
+        join(main);
     }
 
     void attend(const AttentionTile& x, void* stream) override {
