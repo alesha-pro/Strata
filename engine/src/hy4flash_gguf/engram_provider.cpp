@@ -529,7 +529,7 @@ EngramProviderMode engram_provider_mode() {
     return mode;
 }
 
-EngramProviderMode engram_provider_resolve_mode(uint64_t required_bytes, bool direct_weights) {
+EngramProviderMode engram_provider_resolve_mode(uint64_t required_bytes) {
     const char* v = std::getenv("STRATA_HY4_FLASH_ENGRAM_PROVIDER");
     if (v == nullptr || v[0] == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "0") == 0)
         return EngramProviderMode::Off;
@@ -537,7 +537,6 @@ EngramProviderMode engram_provider_resolve_mode(uint64_t required_bytes, bool di
     if (std::strcmp(v, "direct") == 0) return EngramProviderMode::Direct;
     if (std::strcmp(v, "auto") != 0 && std::strcmp(v, "1") != 0 && std::strcmp(v, "on") != 0)
         return EngramProviderMode::Off;
-    if (direct_weights) return EngramProviderMode::Direct;
     // Ram needs the table resident plus room for the rest of the process; fall back to Direct when it will not fit.
     constexpr uint64_t kHeadroom = (uint64_t) 16 << 30;
     if (required_bytes > std::numeric_limits<uint64_t>::max() - kHeadroom) return EngramProviderMode::Direct;

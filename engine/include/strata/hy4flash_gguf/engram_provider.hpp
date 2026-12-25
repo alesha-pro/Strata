@@ -45,9 +45,10 @@ enum class EngramProviderMode {
 /// so a build or run without the variable takes the original path.
 EngramProviderMode engram_provider_mode();
 /// Resolve the provider mode for forward.cu. Explicit "ram"/"direct" behave like engram_provider_mode();
-/// "auto", "1" or "on" pick Direct when the caller is in low-RAM/--hy41-direct mode or when the host cannot hold
-/// the table plus a 16 GiB headroom, and Ram otherwise. Unset/off/0 stay Off so the default path is unchanged.
-EngramProviderMode engram_provider_resolve_mode(uint64_t required_bytes, bool direct_weights);
+/// "auto", "1" or "on" pick Ram when the host can hold the table plus a 16 GiB headroom, and Direct only when
+/// it cannot. The direct GGUF weight loader (--hy41-direct) does not force the O_DIRECT provider. Unset/off/0
+/// stay Off so the default path is unchanged.
+EngramProviderMode engram_provider_resolve_mode(uint64_t required_bytes);
 const char* engram_provider_mode_name(EngramProviderMode mode);
 
 enum class EngramRowFormat {

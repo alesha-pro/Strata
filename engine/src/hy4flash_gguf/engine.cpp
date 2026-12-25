@@ -711,7 +711,6 @@ int run_impl(int argc, char** argv) {
         return 2;
     }
 
-    fo.low_ram_direct = direct;
     std::vector<uint16_t> engram_scales;
     if (scale_file) {
         if (!direct || g.engram_table_type != 43) {

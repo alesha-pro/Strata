@@ -524,26 +524,25 @@ void test_resolve_mode() {
         else setenv("STRATA_HY4_FLASH_ENGRAM_PROVIDER", v, 1);
     };
     set(nullptr);
-    CHECK(engram_provider_resolve_mode(1024, false) == EngramProviderMode::Off);
+    CHECK(engram_provider_resolve_mode(1024) == EngramProviderMode::Off);
     set("");
-    CHECK(engram_provider_resolve_mode(1024, false) == EngramProviderMode::Off);
+    CHECK(engram_provider_resolve_mode(1024) == EngramProviderMode::Off);
     set("off");
-    CHECK(engram_provider_resolve_mode(1024, false) == EngramProviderMode::Off);
+    CHECK(engram_provider_resolve_mode(1024) == EngramProviderMode::Off);
     set("0");
-    CHECK(engram_provider_resolve_mode(1024, false) == EngramProviderMode::Off);
+    CHECK(engram_provider_resolve_mode(1024) == EngramProviderMode::Off);
     set("bogus");
-    CHECK(engram_provider_resolve_mode(1024, false) == EngramProviderMode::Off);
+    CHECK(engram_provider_resolve_mode(1024) == EngramProviderMode::Off);
     set("ram");
-    CHECK(engram_provider_resolve_mode(std::numeric_limits<uint64_t>::max(), true) == EngramProviderMode::Ram);
+    CHECK(engram_provider_resolve_mode(std::numeric_limits<uint64_t>::max()) == EngramProviderMode::Ram);
     set("direct");
-    CHECK(engram_provider_resolve_mode(1024, false) == EngramProviderMode::Direct);
+    CHECK(engram_provider_resolve_mode(1024) == EngramProviderMode::Direct);
     for (const char* v : {"auto", "1", "on"}) {
         set(v);
-        CHECK(engram_provider_resolve_mode(1024, true) == EngramProviderMode::Direct);
-        CHECK(engram_provider_resolve_mode(std::numeric_limits<uint64_t>::max(), false) ==
+        // --hy41-direct is the direct GGUF weight loader, not a low-RAM signal: ample host RAM picks Ram.
+        CHECK(engram_provider_resolve_mode(1024) == EngramProviderMode::Ram);
+        CHECK(engram_provider_resolve_mode(std::numeric_limits<uint64_t>::max()) ==
               EngramProviderMode::Direct);
-        const EngramProviderMode m = engram_provider_resolve_mode(1024, false);
-        CHECK(m == EngramProviderMode::Ram || m == EngramProviderMode::Direct);
     }
     set(nullptr);
 }

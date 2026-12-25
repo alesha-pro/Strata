@@ -4678,7 +4678,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if (!wk.engram_provider_ready) {
             wk.engram_provider_ready = true;
             const uint64_t table_bytes = table_rows * (uint64_t) row_bytes;
-            const EngramProviderMode pm = engram_provider_resolve_mode(table_bytes, opt.low_ram_direct);
+            const EngramProviderMode pm = engram_provider_resolve_mode(table_bytes);
             if (pm != EngramProviderMode::Off) {
                 std::string table_path, e;
                 uint64_t physical_base = 0;

@@ -131,7 +131,6 @@ struct ForwardOptions {
     const Hooks* hooks = nullptr;
     bool host_reference = false;
     const uint16_t* engram_scales = nullptr; // borrowed host BF16, one per global FP8 row
-    bool low_ram_direct = false;            // --hy41-direct: low-RAM shard path, picked by provider "auto"
 };
 
 /// Preload the ordinary host copy or seed the bounded GPU/RAM pools before the first request.
