@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Gate greedy DFly arms on identical token IDs before reporting decode throughput.
+
+Pass bare engine argv after -- (including --serve, model, context and a fixed
+expert budget). Input is a JSON list of tokenized dialogs. Each has 'prompt',
+'interrupt' (an unrelated conversation) and 'followup' (tokens after answer 1,
+including any turn delimiters and tool result). Use a new output directory.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import queue
+import random
+import re
+import subprocess
+import threading
+
+
+def run(args, label, flags, extra, cases):
+    env = {**os.environ, "STRATA_HY4_FLASH_SUFFIX": "0", **extra}
+    for key in ("STRATA_HY4_FLASH_DFLY_K_SEQ", "STRATA_HY4_FLASH_DFLY_KV_SEQ"):
+        env.pop(key, None)
+    results = []
+    responses = queue.Queue()
+    with (args.out / f"{label}.stderr").open("w") as err, (args.out / f"{label}.stdout").open("w") as log:
+        proc = subprocess.Popen(args.command + flags, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=err, text=True, bufsize=1, env=env)
+
+        def pump():
+            for line in proc.stdout:
+                log.write(line)
+                log.flush()
+                responses.put(line.strip())
+            responses.put(None)
+
+        def read():
+            line = responses.get(timeout=args.timeout)
+            if line is None or line.startswith("ERR "):
+                raise RuntimeError(f"{label} failed ({line}), see {err.name}")
+            return line
+
+        def generate(prompt, count):
+            proc.stdin.write(f"GEN {count} temperature=0 seed=42 ignore_eos=1 " + ",".join(map(str, prompt)) + "\n")
+            proc.stdin.flush()
+            ids = []
+            while True:
+                line = read()
+                if line.startswith("T "):
+                    ids.append(int(line.split()[1]))
+                elif line.startswith("DONE "):
+                    _, n, p, _, ms, finish, accepted, offered, reuse = line.split()
+                    if len(ids) != count or int(n) != count or int(p) != len(prompt) or finish != "length":
+                        raise RuntimeError(f"{label} incomplete {line}")
+                    return dict(ids=ids, ms=float(ms), accepted=int(accepted), offered=int(offered), reuse=int(reuse))
+
+        thread = threading.Thread(target=pump, daemon=True)
+        thread.start()
+        try:
+            while not read().startswith("READY "):
+                pass
+            for case in cases:
+                first = generate(case["prompt"], args.tokens)
+                generate(case["interrupt"], 1)
+                follow = case["prompt"] + first["ids"] + case["followup"]
+                second = generate(follow, args.tokens)
+                if second["reuse"] <= len(case["prompt"]) or second["reuse"] % 4:
+                    raise RuntimeError(f"{label} did not restore answer 1 from a parked session")
+                results.extend([first, second])
+                (args.out / f"{label}.json").write_text(json.dumps(results) + "\n")
+        finally:
+            if proc.poll() is None:
+                try:
+                    proc.stdin.write("QUIT\n")
+                    proc.stdin.flush()
+                    proc.wait(timeout=15)
+                except (OSError, subprocess.TimeoutExpired):
+                    proc.kill()
+                    proc.wait()
+            thread.join(timeout=10)
+            if proc.returncode:
+                raise RuntimeError(f"{label} exited {proc.returncode}, see {err.name}")
+    stderr = Path(err.name).read_text()
+    if stderr.count("conversation cache: restored") < len(cases):
+        raise RuntimeError(f"{label} missing A/B/A restoration evidence")
+    if flags:
+        stats = re.findall(r"HY4_FLASH_DFLY_STATS rounds=(\d+) accepted=(\d+) offered=(\d+) one_row=(\d+) fallbacks=(\d+)", stderr)
+        if len(stats) != 3 * len(cases) or any(int(s[4]) for s in stats):
+            raise RuntimeError(f"{label} missing stats or neural failure")
+        if "HY4_FLASH_DFLY_PROPOSAL_GRAPH captured" not in stderr:
+            raise RuntimeError(f"{label} graph inactive")
+        if label == "hybrid" and "HY4_FLASH_SUFFIX rounds=" not in stderr:
+            raise RuntimeError("no suffix hits, include a repeated edit")
+        for row, stat in zip(results, (s for i, s in enumerate(stats) if i % 3 != 1)):
+            steps, accepted, offered, single, _ = map(int, stat)
+            if (accepted, offered) != (row["accepted"], row["offered"]) or offered <= accepted:
+                raise RuntimeError(f"{label} missing rejection coverage")
+            row["steps"] = steps + single
+            if row["steps"] + accepted != len(row["ids"]) - 1:
+                raise RuntimeError(f"{label} inconsistent step accounting")
+    return results
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--draft", type=Path, required=True)
+    parser.add_argument("--cases", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--tokens", type=int, default=400)
+    parser.add_argument("--timeout", type=int, default=1200)
+    parser.add_argument("--seed", type=int, default=41)
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if args.command[:1] == ["--"]:
+        args.command.pop(0)
+    if "--serve" not in args.command or "--draft" in args.command or "--mtp" in args.command:
+        parser.error("pass the plain --serve command after --")
+    cases = json.loads(args.cases.read_text())
+    if not cases or args.tokens < 16:
+        parser.error("need at least one dialog and 16 generated tokens")
+    for case in cases:
+        for key in ("prompt", "interrupt", "followup"):
+            if not case[key] or not all(type(t) is int and t >= 0 for t in case[key]):
+                parser.error(f"invalid {key} token IDs")
+        if case["prompt"] == case["interrupt"]:
+            parser.error("interrupt should use an unrelated prompt")
+    args.out.mkdir(parents=True, exist_ok=False)
+    arms = [("off", [], {})]
+    graph = {"STRATA_HY4_FLASH_DFLY_PROPOSAL_GRAPH": "1"}
+    draft = ["--draft", "dfly", "--draft-model", str(args.draft.resolve()), "--draft-max"]
+    for k in range(4, 8):
+        arms.append((f"k{k}", draft + [str(k)], graph))
+    for floor in ("0.35", "0.50", "0.65"):
+        arms.append((f"p{floor}", draft + ["7", "--draft-window", "confidence"],
+                     {**graph, "STRATA_HY4_FLASH_DFLY_GATE": f"p_min={floor}"}))
+    arms.append(("hybrid", draft + ["7"], {**graph, "STRATA_HY4_FLASH_SUFFIX": "1"}))
+    random.Random(args.seed).shuffle(arms)
+    (args.out / "order.json").write_text(json.dumps(arms) + "\n")
+    runs = {name: run(args, name, flags, env, cases) for name, flags, env in arms}
+    report = {}
+    for name, rows in runs.items():
+        for i, (ref, row) in enumerate(zip(runs["off"], rows)):
+            if ref["ids"] != row["ids"]:
+                at = next(j for j, pair in enumerate(zip(ref["ids"], row["ids"])) if pair[0] != pair[1])
+                raise RuntimeError(f"{name} case {i // 2} turn {i % 2 + 1} differs at token {at}")
+        ms = sum(row["ms"] for row in rows)
+        steps = sum(row.get("steps", args.tokens - 1) for row in rows)
+        offered = sum(row["offered"] for row in rows)
+        accepted = sum(row["accepted"] for row in rows)
+        report[name] = dict(accepted=accepted, offered=offered, acceptance=accepted / offered if offered else None,
+                            step_ms=ms / steps, net_tps=1000 * len(rows) * (args.tokens - 1) / ms)
+    (args.out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    main()

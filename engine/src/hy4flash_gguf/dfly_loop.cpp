@@ -1,6 +1,7 @@
 // src/hy4flash_gguf/dfly_loop.cpp - the one Dfly request loop. See include/strata/hy4flash_gguf/dfly_loop.hpp.
 #include "strata/hy4flash_gguf/dfly_loop.hpp"
 
+#include "strata/hy4flash_gguf/dfly_suffix.hpp"
 #include "strata/hy4flash_gguf/geometry.hpp"
 #include "strata/hy4flash_gguf/indexer.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
@@ -65,6 +66,33 @@ const char* dfly_finish_name(DflyFinish f) {
     case DflyFinish::restart_worker: return "restart_worker";
     }
     return "?";
+}
+
+bool dfly_rewind(DenseResidency& res, KvCache& cache, const DflyCapture& cap, int new_len, std::string& err) {
+    auto* index = forward_indexer(res);
+    if (index == nullptr) { err = "dfly_rewind: no indexer cache"; return false; }
+    if (!cap.valid || !cap.has_window) { err = "dfly_rewind: the capture holds no verify window"; return false; }
+    IndexerCache& c = *index;
+    const int end = cap.pos_begin + cap.n_rows;
+    if (new_len < cap.pos_begin || new_len > end) {
+        err = "dfly_rewind: " + std::to_string(new_len) + " is outside [" + std::to_string(cap.pos_begin) + "," +
+              std::to_string(end) + "]";
+        return false;
+    }
+    if (cache.len != end || c.valid_pos != end) {
+        err = "dfly_rewind: the cache is not at the end of the pass this capture came from";
+        return false;
+    }
+    // Linear KV rows at and after new_len are dead. The sparse indexer also
+    // keeps a partial pool, so restoring just the position loses live rows.
+    if (cap.win_start < 0 || cap.win_start > cap.pos_begin ||
+        cap.win_rows != end - cap.win_start || cap.win_rows > cap.capacity_rows + cap.kpool - 1) {
+        err = "dfly_rewind: inconsistent captured indexer window";
+        return false;
+    }
+    if (new_len != end && !indexer_restore_window(c, cap.vg, cap.win_start, end, new_len, err)) return false;
+    cache.len = new_len;
+    return true;
 }
 
 bool dfly_runtime_init(DflyRuntime& rt, const Geometry& g, std::string& err) {
@@ -165,6 +193,9 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     // ---- the prompt, chunked EXACTLY as the caller's plain path does, so the cache and the first row are the
     // same: whole chunks while more than a chunk is left, then the rest with logits and the tail capture.
     const auto t_pf = std::chrono::steady_clock::now();
+    const char* suffix_option = std::getenv("STRATA_HY4_FLASH_SUFFIX");
+    DflySuffix suffix(suffix_option && std::atoi(suffix_option) != 0 && kseq.ks.empty() && kvseq.ks.empty());
+    suffix.index(prompt, N + req.max_new);
     const int chunk = prefill_chunk_max();
     int done = reuse;
     while (N - done > chunk) {
@@ -249,7 +280,10 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         if (!kseq.ks.empty()) k = std::min(cap, kseq.at(round_index));
         bool fell_back = false;
         double propose_ms = 0.0;
-        if (k > 0) {
+        const int copied = suffix.propose(history, k, draft);
+        if (copied) {
+            k = copied;
+        } else if (k > 0) {
             const auto tp = std::chrono::steady_clock::now();
             const DflyResult r = rt.drafter.propose(xa, a, ctx, k, draft, conf, err);
             propose_ms = ms_since(tp);
@@ -266,15 +300,16 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         // How many of the k drafts the verify takes: all of them, or the confidence gate's (or the hook's) prefix.
         int kv = k;
         if (k > 0 && !kvseq.ks.empty()) kv = std::min(k, kvseq.at(round_index));
-        else if (k > 0 && req.window == DflyWindow::confidence) kv = gate.choose(conf, k);
+        else if (!copied && k > 0 && req.window == DflyWindow::confidence) kv = gate.choose(conf, k);
         ++round_index;
         const int w = kv + 1;
         std::vector<int32_t> inputs{xa};
         for (int j = 0; j < kv; ++j) inputs.push_back(draft[j]);
         // The verify consumes the proposal: the same anchor and context, a prefix of the rows it wrote.
-        if (k > 0 && !rt.drafter.consume_pending(a, w, ctx.generation, err))
+        if (!copied && k > 0 && !rt.drafter.consume_pending(a, w, ctx.generation, err))
             return fail("dfly: the verify does not match the pending proposal: " + err);
 
+        if (kv && rt.prefetch) rt.prefetch(history, inputs);
         // ---- the verify: one exact pass, every row's logits, the window captured
         ForwardOptions co = fo;
         co.history = &history;   // the committed sequence; the window's own tokens come from `inputs`
@@ -321,10 +356,15 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         const double round_ms = ms_since(t_round);
         // Only a round that ran what the window chose teaches it; a fallback paid for a proposal it did not use,
         // and a forced (test hook) round was not the window's choice.
-        if (req.window == DflyWindow::confidence && k > 0 && !fell_back && kseq.ks.empty() && kvseq.ks.empty())
+        if (!copied && req.window == DflyWindow::confidence && k > 0 && !fell_back && kseq.ks.empty() && kvseq.ks.empty())
             gate.observe(conf, kv, m, r, round_ms - propose_ms, round_ms);
 
         // ---- committed: only now statistics and output (`history` took each pick as it was made)
+        if (copied) {
+            ++st.copied_rounds;
+            st.copied_offered += kv;
+            st.copied_accepted += r;
+        }
         st.drafted += k;
         if (kv < k) ++st.gated;
         if (kv > 0) {
@@ -347,10 +387,11 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             // drafted slot (k of them; the verify took w - 1) and the round's wall time.
             char cs[64] = "-";
             int o = 0;
-            for (int j = 0; j < k && o < (int) sizeof cs - 8; ++j)
+            for (int j = 0; !copied && j < k && o < (int) sizeof cs - 8; ++j)
                 o += std::snprintf(cs + o, sizeof cs - (std::size_t) o, j ? ",%.4f" : "%.4f", (double) conf[j]);
             const char* lim = cap == req.k_max ? "max" : (remaining - 1 <= cap ? "budget" : "boundary");
-            const char* why = fell_back                                ? "fallback"
+            const char* why = copied                                   ? "suffix"
+                              : fell_back                                ? "fallback"
                               : !kseq.ks.empty() || !kvseq.ks.empty()  ? "seq"
                               : kv < k                                 ? "gate"
                               : req.window != DflyWindow::fixed        ? "policy"

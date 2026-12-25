@@ -42,6 +42,7 @@ struct DflyGateConfig {
     /// Per-slot Platt calibration on logit(confidence).
     std::array<double, kDflyPolicySlots> a{0.896, 0.857, 0.776, 0.776, 0.776, 0.776, 0.776, 0.776};
     std::array<double, kDflyPolicySlots> b{-0.655, -0.553, -0.224, -0.224, -0.224, -0.224, -0.224, -0.224};
+    double p_min = 0.0;         ///< optional calibrated per-slot floor, including the first round
     double eta = 0.05;          ///< learning rate of the per-request bias; 0: the offline fit only
     double bias_limit = 2.0;    ///< |bias| stays below this (in logits)
     double rate_decay = 0.9;    ///< lambda: decayed tokens over decayed ms, per round

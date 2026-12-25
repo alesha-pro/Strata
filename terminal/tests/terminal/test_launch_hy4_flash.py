@@ -286,6 +286,19 @@ def test_dfly_selects_external_worker_and_budgets_its_weights(tmp_path):
     s.draft_tokens = 6
     with pytest.raises(ValueError, match="1..5"):
         hy4_flash.defaults(s, computer())
+    with mock.patch("tools.gguf_reader.GGUFFile") as reader:
+        reader.return_value.metadata = {"general.architecture": "hy_v4_next_dfly",
+                                        "hy_v4_next_dfly.schema_version": 2}
+        reader.return_value.tensors = [mock.Mock(type_id=8)]
+        s.draft_tokens = 7
+        with pytest.raises(ValueError, match="DFly2.1"):
+            hy4_flash.defaults(s, computer())
+        current = tmp_path / "dfly21-strata"
+        current.write_bytes(wide.read_bytes() + b" expected DFly2.1 with seven proposals")
+        current.chmod(0o755)
+        s.engine_path = str(current)
+        hy4_flash.defaults(s, computer())
+        assert s.draft_tokens == 7 and s.drafting == "dfly"
 
 
 def test_explicit_dfly_needs_weights_and_can_switch_a_saved_preset():

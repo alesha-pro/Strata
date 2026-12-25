@@ -199,6 +199,18 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME hy4_flash_dfly_load COMMAND hy4_flash_dfly_load)
   set_tests_properties(hy4_flash_dfly_load PROPERTIES SKIP_RETURN_CODE 77)
 
+  if(UNIX)
+    # Optional real draft + shared E/O with synthetic target context.
+    add_executable(hy4_flash_dfly21_proposal EXCLUDE_FROM_ALL
+        tests/hy4flash_gguf/dfly21_proposal_test.cpp src/hy4flash_gguf/dfly.cu
+        src/hy4flash_gguf/dfly_loop.cpp src/hy4flash_gguf/conversation_cache.cpp)
+    target_include_directories(hy4_flash_dfly21_proposal PRIVATE src/hy4flash_gguf)
+    target_compile_definitions(hy4_flash_dfly21_proposal PRIVATE
+        dfly_target_weights=dfly_fixture_weights forward_prefill=dfly_fixture_forward
+        forward_indexer=dfly_fixture_indexer dense_experts_complete=dfly_fixture_complete)
+    target_link_libraries(hy4_flash_dfly21_proposal PRIVATE strata_hy4_flash strata_artifact CUDA::cudart)
+  endif()
+
   add_executable(hy4_flash_ihc_parity tests/hy4flash_gguf/ihc_parity.cu src/hy4flash_gguf/ihc.cu
                  src/hy4flash_gguf/mat.cu src/hy4flash_gguf/attention.cu src/hy4flash_gguf/prefill_moe.cu)
   target_include_directories(hy4_flash_ihc_parity PRIVATE ${_strata_gpu_include_directories})

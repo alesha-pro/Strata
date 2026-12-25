@@ -6088,25 +6088,6 @@ bool dfly_target_weights(const DenseResidency& res, DflyTargetWeights& out, std:
     return true;
 }
 
-bool dfly_rewind(DenseResidency& res, KvCache& cache, const DflyCapture& cap, int new_len, std::string& err) {
-    if (res.work == nullptr || res.work->idx == nullptr) { err = "dfly_rewind: no indexer cache"; return false; }
-    if (!cap.valid || !cap.has_window) { err = "dfly_rewind: the capture holds no verify window"; return false; }
-    IndexerCache& c = *res.work->idx;
-    const int end = cap.pos_begin + cap.n_rows;
-    if (new_len < cap.pos_begin || new_len > end) {
-        err = "dfly_rewind: " + std::to_string(new_len) + " is outside [" + std::to_string(cap.pos_begin) + "," +
-              std::to_string(end) + "]";
-        return false;
-    }
-    if (cache.len != end || c.valid_pos != end) {
-        err = "dfly_rewind: the cache is not at the end of the pass this capture came from";
-        return false;
-    }
-    if (new_len != end && !indexer_restore_window(c, cap.vg, cap.win_start, end, new_len, err)) return false;
-    cache.len = new_len;
-    return true;
-}
-
 DflyResetResult dfly_abort_reset(DenseResidency& res, KvCache& cache, std::string& err) {
     if (strata::hy4_flash::own::device_sync() != cudaSuccess) {
         cudaGetLastError();

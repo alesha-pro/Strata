@@ -42,14 +42,14 @@ bool dfly_context_from_capture(const DflyCapture& cap, int row, const std::array
 class DflyDrafter {
 public:
     static constexpr int kLayers = 5;
-    static constexpr int kMaxK = 5;   ///< the scratch is sized for the anchor and these candidates
+    static constexpr int kMaxK = 7;   ///< the scratch is sized for the anchor and these candidates
 
     DflyDrafter();
     ~DflyDrafter();
     DflyDrafter(const DflyDrafter&) = delete;
     DflyDrafter& operator=(const DflyDrafter&) = delete;
 
-    /// Read and check the file (schema v1: keys, 92 tensor names, shapes and types) against the target's
+    /// Read and check the file (schemas v1 and v2: keys, tensor names, shapes and types) against the target's
     /// geometry, and upload the weights. No target state is touched.
     bool load(const std::string& path, const Geometry& target, std::string& err);
 

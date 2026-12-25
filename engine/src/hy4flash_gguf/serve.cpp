@@ -358,7 +358,7 @@ int serve_loop(const ServeState& s) {
             req.max_new = max_new;
             req.k_max = s.dfly_k_max;
             req.window = s.dfly_window;
-            req.stop_tokens = &s.stop_tokens;
+            req.stop_tokens = &stop_tokens;
             req.sampler = sc;
             req.draft_path = *s.dfly_model;
             req.tail_last_row_only = true;   // run_target's prompt rule: the last row's logits only
@@ -403,6 +403,9 @@ int serve_loop(const ServeState& s) {
             }
             drafts_offered = st.offered;
             drafts_accepted = st.accepted;
+            if (st.copied_rounds)
+                std::fprintf(stderr, "HY4_FLASH_SUFFIX rounds=%ld accepted=%ld offered=%ld\n",
+                             st.copied_rounds, st.copied_accepted, st.copied_offered);
             dfly_rounds = st.rounds;
             dfly_one_row = st.ar_steps;
             dfly_fallbacks = st.fallbacks;

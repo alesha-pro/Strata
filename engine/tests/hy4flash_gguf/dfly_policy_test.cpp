@@ -1,6 +1,8 @@
 // tests/hy4flash_gguf/dfly_policy_test.cpp - the confidence-gated Dfly window, host only (no device, no model).
 #include "strata/hy4flash_gguf/dfly_policy.hpp"
 
+#include "strata/hy4flash_gguf/dfly_suffix.hpp"
+
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -20,6 +22,29 @@ void check(bool ok, const char* what) {
 int main() {
     using namespace strata::hy4_flash;
 
+    {
+        DflyGateConfig cfg;
+        std::string err;
+        check(dfly_gate_config_parse("p_min=0.5,a=1,b=0", cfg, err), "floor parses");
+        check(!dfly_gate_config_parse("p_min=1.1", cfg, err) && cfg.p_min == 0.5, "invalid floor");
+        DflyConfidenceGate gate(cfg, nullptr);
+        const float conf[] = {0.9f, 0.8f, 0.4f, 1.f};
+        check(gate.choose(conf, 4) == 2, "first weak slot cuts off the entire suffix");
+        check(gate.choose(conf + 2, 2) == 0, "weak first slot");
+    }
+    {
+        DflySuffix index(true);
+        std::vector<int32_t> h{10,11,12,13,14,15,16,17,18,19,20,21,22,23,10,11,12,13,14};
+        int32_t out[7]{};
+        check(index.propose(h, 7, out) == 7 && std::equal(out, out + 7, h.begin() + 5), "prompt hit");
+        check(index.propose(h, 5, out) == 0, "short budget falls back");
+        h.insert(h.end(), {15,16,99});
+        check(index.propose(h, 7, out) == 0, "rejected tail was never indexed");
+        h.insert(h.end(), {13,14,15,16,99,31,32,33,34,35,36,37,13,14,15,16,99});
+        check(index.propose(h, 6, out) == 6 && out[0] == 31 && out[5] == 36, "output hit");
+        DflySuffix fresh(true);
+        check(fresh.propose({13,14,15,16,99}, 7, out) == 0, "no stale suffix on next turn");
+    }
     // --draft-window's names.
     {
         DflyWindow w = DflyWindow::fixed;

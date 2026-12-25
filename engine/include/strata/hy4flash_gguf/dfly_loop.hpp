@@ -21,6 +21,7 @@ struct DenseResidency;
 struct DflyStats {
     // Rounds with kv > 0 drafts verified whose verify and rewind completed (the acceptance rate's definition).
     long rounds = 0, offered = 0, accepted = 0, round_outputs = 0;
+    long copied_rounds = 0, copied_offered = 0, copied_accepted = 0;
     long drafted = 0;      ///< drafts proposed; more than `offered` when the confidence gate cut a verify
     long gated = 0;        ///< rounds whose verify the confidence gate cut below the drafts (kv < k)
     long ar_steps = 0;     ///< one-row verifies: k = 0 by budget, by the engaged boundary or after a
@@ -44,6 +45,9 @@ struct DflyRuntime {
     /// The confidence window's measured cost of a round minus its proposal, by kv. It describes the card, so
     /// requests share it.
     DflyWindowCosts verify_costs;
+    // Optional token lookahead. Both spans are borrowed. The anchor ends
+    // history and begins the verify rows. Prefetch must never commit rows.
+    std::function<void(const std::vector<int32_t>&, const std::vector<int32_t>&)> prefetch;
     /// false after a failure (`dfly_generate` reset the target to 0, or the worker must restart). A request
     /// then needs `cache.len == 0`; a caller that has put the cache back into a known state some other way
     /// (serve restoring a parked conversation whole) may set it true again.

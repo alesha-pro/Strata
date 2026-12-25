@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <stdexcept>
 
@@ -45,11 +46,11 @@ __global__ void iota_k(int32_t* p, int n) {
 
 /// Row j of the drafter's key list: the target's selection for the source row (`n_ctx` cells, -1 padded, all
 /// <= a-1), then the block rows a .. a+j, then -1. The kernel enforces causality on its own as well.
-__global__ void sel_rows_k(const int32_t* ctx, int n_ctx, int a, int w, int32_t* rows) {
+__global__ void sel_rows_k(const int32_t* ctx, int n_ctx, const int32_t* pos, int w, int32_t* rows) {
     const int j = blockIdx.x, width = n_ctx + w;
     for (int t = threadIdx.x; t < width; t += blockDim.x) {
         const int b = t - n_ctx;
-        rows[(long long) j * width + t] = t < n_ctx ? ctx[t] : (b <= j ? a + b : -1);
+        rows[(long long) j * width + t] = t < n_ctx ? ctx[t] : (b <= j ? pos[b] : -1);
     }
 }
 
@@ -87,7 +88,7 @@ enum LayerT {
 };
 enum GlobalT {
     G_OUT_NORM, G_F_ENORM, G_F_HNORM, G_F_EH, G_F_GATE, G_C_HNORM, G_C_ENORM, G_C_GATE, G_C_UP, G_C_DOWN, G_CONF_W,
-    G_CONF_B, G_COUNT
+    G_CONF_B, G_GATE1, G_GATE2, G_LC_OUT, G_LC_SCALE, G_COUNT
 };
 const char* kGlobalNames[] = {
     "output_norm.weight", "dfly_fusion_enorm.weight", "dfly_fusion_hnorm.weight", "dfly_fusion_eh.weight",
@@ -95,6 +96,21 @@ const char* kGlobalNames[] = {
     "dfly_correction_gate.weight", "dfly_correction_up.weight", "dfly_correction_down.weight",
     "dfly_confidence.weight", "dfly_confidence.bias",
 };
+
+constexpr int kRank = 128;
+const char* kGlobalNames21[] = {
+    "output_norm.weight", "dfly_fusion_enorm.weight", "dfly_fusion_hnorm.weight", "dfly_fusion_eh.weight",
+    "dfly_fusion_gate.weight", "dfly_logit_correction_hnorm.weight", "dfly_logit_correction_enorm.weight",
+    "dfly_logit_correction_gate.weight", "dfly_logit_correction_up.weight", "dfly_logit_correction_down.weight",
+    "dfly_confidence.weight", "dfly_confidence.bias", "dfly_fusion_gate1.weight", "dfly_fusion_gate2.weight",
+    "dfly_logit_correction_out.weight", "dfly_logit_correction_slot_scale.weight",
+};
+static_assert(sizeof(kGlobalNames21) / sizeof(*kGlobalNames21) == G_COUNT);
+static_assert(sizeof(kGlobalNames) / sizeof(*kGlobalNames) == G_GATE1);
+
+__global__ void scale_rank_k(float* rank, const float* scale, int slot) {
+    rank[threadIdx.x] *= scale[slot];
+}
 
 struct Expect {
     std::string name;
@@ -165,7 +181,7 @@ struct DflyDrafter::Impl {
     struct Wt { const void* p = nullptr; int type = 0; };
     Wt layer[5][L_COUNT];
     Wt glob[G_COUNT];
-    bool is_loaded = false;
+    bool is_loaded = false, v21 = false;
 
     // ---- the binding
     const DenseResidency* res = nullptr;
@@ -183,6 +199,13 @@ struct DflyDrafter::Impl {
     std::vector<int32_t> host_pq;                 // MlaPerQuery's two arrays for this round, staged
     std::array<int32_t, DflyDrafter::kMaxK> host_ids{};
     std::array<uint32_t, DflyDrafter::kMaxK * kernels::kNonfiniteBlocks> host_flags{};
+    struct ProposalGraph {
+        cudaGraphExec_t exec = nullptr;
+        int selections = -1;
+    };
+    ProposalGraph graphs[kRows][2]{};
+    float* source_hidden = nullptr;
+    int32_t* source_sel = nullptr;
     bool pq_ok = false;                           // the attention takes every query in one call a stage
     std::size_t emb_row_bytes = 0;                // one row of the target's token_embd
 
@@ -199,6 +222,7 @@ struct DflyDrafter::Impl {
     float *f_in = nullptr, *f_delta = nullptr;
     void *proj_sc = nullptr, *abs_sc = nullptr, *att_sc = nullptr, *out_sc = nullptr;
     float *absorbed = nullptr, *kqv = nullptr, *gate = nullptr, *up = nullptr;
+    float* lc_logits = nullptr;
     float *c_in = nullptr, *cg = nullptr, *cu = nullptr, *c_delta = nullptr, *h_corr = nullptr, *logits = nullptr,
           *conf = nullptr;
 
@@ -206,6 +230,10 @@ struct DflyDrafter::Impl {
 
     void release_binding() {
         if (stream) { cudaStreamSynchronize(stream); cudaStreamDestroy(stream); stream = nullptr; }
+        for (auto& pair : graphs) for (auto& g : pair) {
+            if (g.exec) cudaGraphExecDestroy(g.exec);
+            g = {};
+        }
         if (scratch) { cudaFree(scratch); scratch = nullptr; }
         scratch_bytes = 0;
         res = nullptr; cache = nullptr; tw = DflyTargetWeights{};
@@ -296,7 +324,7 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
                        kv_lora = u(A + "attention.kv_lora_rank"), key_len = u(A + "attention.key_length"),
                        val_len = u(A + "attention.value_length"), k_mla = u(A + "attention.key_length_mla"),
                        v_mla = u(A + "attention.value_length_mla"), n_rot = u(A + "rope.dimension_count"),
-                       top_k = u(A + "target_index_top_k"), n_corr = u(A + "hidden_correction_length"),
+                       top_k = u(A + "target_index_top_k"), n_corr = u(A + (schema == 2 ? "logit_correction_length" : "hidden_correction_length")),
                        mask = u("tokenizer.ggml.mask_token_id");
         const bool causal = u(A + "attention.causal", MetaType::BOOL) != 0;
         const bool has_conf = u(A + "has_confidence_head", MetaType::BOOL) != 0;
@@ -307,14 +335,24 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
         const strata::MetaValue* toks = key("tokenizer.ggml.tokens");
         if (!bad.empty()) { err = P + bad.front(); return false; }
 
-        // ---- schema v1 semantics, then this build's limits, then agreement with the target
+        // ---- schema semantics, then this build's limits, then agreement with the target
         const auto need = [&](bool ok, const std::string& what) { if (!ok) bad.push_back(what); };
-        need(schema == 1, "schema_version " + std::to_string(schema) + ", expected 1");
+        need(schema == 1 || schema == 2, "unsupported schema_version " + std::to_string(schema));
+        m.v21 = schema == 2;
+        if (m.v21) {
+            need(str(A + "dfly_version") == "2.1" && block_size == 8 && u(A + "max_draft_tokens") == 7,
+                 "expected DFly2.1 with seven proposals");
+            need(u(A + "sample_from_anchor", MetaType::BOOL) && u(A + "has_logit_correction", MetaType::BOOL) &&
+                 !u(A + "has_hidden_correction", MetaType::BOOL) && u(A + "confidence_head_with_lc", MetaType::BOOL) &&
+                 u(A + "logit_correction_rank") == kRank && u(A + "logit_correction_num_slots") == 7 &&
+                 n_corr == 3072 && n_ff == 9216 && q_lora == 1024 && k_mla == 256 && v_mla == 256,
+                 "unsupported DFly2.1 projection or correction geometry");
+        }
         need(block_size >= 2, "block_size " + std::to_string(block_size) + " must be >= 2");
         if (block_size >= 2) m.max_drafts = (int) std::min<uint64_t>(block_size - 1, kMaxK);
         need(causal, "attention.causal is false; only the causal schema is supported");
         need(has_conf, "has_confidence_head is false");
-        need(fusion == "slot0", "mtp_fusion '" + fusion + "', expected 'slot0'");
+        need(fusion == (m.v21 ? "fuse012" : "slot0"), "unsupported mtp_fusion " + fusion);
         need(rope_layout == "norm_adjacent", "rope_layout '" + rope_layout + "', expected 'norm_adjacent'");
         need(n_layer == 5, "block_count " + std::to_string(n_layer) + ", expected 5");
         need(n_head_kv == 1, "head_count_kv must be 1");
@@ -353,9 +391,15 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
                 "attention.q_lora_rank", "attention.kv_lora_rank", "attention.key_length", "attention.value_length",
                 "attention.key_length_mla", "attention.value_length_mla", "rope.dimension_count", "rope.freq_base",
                 "attention.layer_norm_rms_epsilon", "target_kv_layers", "target_index_layers", "target_index_top_k",
-                "hidden_correction_length", "has_confidence_head", "mtp_fusion", "rope_layout",
+                "has_confidence_head", "mtp_fusion", "rope_layout",
                 "source_mrope_sections"};
-            bool ok = false;
+            bool ok = !m.v21 && kv.first == A + "hidden_correction_length";
+            if (m.v21) {
+                for (const char* k : {"dfly_version", "max_draft_tokens", "has_hidden_correction",
+                                      "has_logit_correction", "logit_correction_length", "logit_correction_rank",
+                                      "logit_correction_num_slots", "confidence_head_with_lc", "sample_from_anchor"})
+                    ok = ok || kv.first == A + k;
+            }
             for (const char* k : known) ok = ok || kv.first == A + k;
             need(ok, "unknown key " + kv.first);
         }
@@ -367,7 +411,7 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
         m.eps = eps; m.rope_base = rope_base; m.vocab = g.vocab_size; m.t_kpool = g.idx_kpool;
         for (int i = 0; i < 5; ++i) m.file_layers[(std::size_t) i] = (int) kv_layers[(std::size_t) i];
 
-        // ---- the 92 tensors: names, types, shapes, and nothing else
+        // ---- the 92 (v1) or 96 (v2) tensors: names, types, shapes, and nothing else
         const uint64_t E = n_embd, H = n_head;
         std::vector<Expect> want;
         for (int i = 0; i < 5; ++i) {
@@ -392,20 +436,27 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
             };
             want.insert(want.end(), l.begin(), l.end());
         }
-        const std::vector<Expect> gl = {
-            {kGlobalNames[G_OUT_NORM], kF32, {E}},
-            {kGlobalNames[G_F_ENORM], kF32, {E}},
-            {kGlobalNames[G_F_HNORM], kF32, {E}},
-            {kGlobalNames[G_F_EH], kQ8_0, {2 * E, E}},
-            {kGlobalNames[G_F_GATE], kF32, {E}},
-            {kGlobalNames[G_C_HNORM], kF32, {E}},
-            {kGlobalNames[G_C_ENORM], kF32, {E}},
-            {kGlobalNames[G_C_GATE], kQ8_0, {2 * E, n_corr}},
-            {kGlobalNames[G_C_UP], kQ8_0, {2 * E, n_corr}},
-            {kGlobalNames[G_C_DOWN], kQ8_0, {n_corr, E}},
-            {kGlobalNames[G_CONF_W], kF32, {E}},
-            {kGlobalNames[G_CONF_B], kF32, {1}},
+        const auto names = m.v21 ? kGlobalNames21 : kGlobalNames;
+        std::vector<Expect> gl = {
+            {names[G_OUT_NORM], kF32, {E}},
+            {names[G_F_ENORM], kF32, {E}},
+            {names[G_F_HNORM], kF32, {E}},
+            {names[G_F_EH], kQ8_0, {2 * E, E}},
+            {names[G_F_GATE], kF32, {E}},
+            {names[G_C_HNORM], kF32, {E}},
+            {names[G_C_ENORM], kF32, {E}},
+            {names[G_C_GATE], kQ8_0, {2 * E, n_corr}},
+            {names[G_C_UP], kQ8_0, {2 * E, n_corr}},
+            {names[G_C_DOWN], kQ8_0, {n_corr, m.v21 ? kRank : E}},
+            {names[G_CONF_W], kF32, {E + (m.v21 ? kRank : 0)}},
+            {names[G_CONF_B], kF32, {1}},
         };
+        if (m.v21) {
+            gl.push_back({names[G_GATE1], kF32, {E}});
+            gl.push_back({names[G_GATE2], kF32, {E}});
+            gl.push_back({names[G_LC_OUT], kQ8_0, {kRank, (uint64_t) g.vocab_size}});
+            gl.push_back({names[G_LC_SCALE], kF32, {7}});
+        }
         want.insert(want.end(), gl.begin(), gl.end());
         if (f.tensors().size() != want.size()) {
             err = P + std::to_string(f.tensors().size()) + " tensors, expected " + std::to_string(want.size());
@@ -427,7 +478,8 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
                 return false;
             }
             const uint64_t bytes = tensor_payload_bytes(*t);
-            if (bytes == 0 || t->offset + bytes + f.data_start() > f.file_size()) {
+            const uint64_t payload = f.file_size() - f.data_start();
+            if (bytes == 0 || t->offset > payload || bytes > payload - t->offset) {
                 err = P + x.name + " lies outside the file";
                 return false;
             }
@@ -456,8 +508,8 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
                 const std::string n = "blk." + std::to_string(i) + "." + kLayerNames[l] + ".weight";
                 m.layer[i][l] = {(char*) m.arena + offset[n], (int) f.find(n)->type};
             }
-        for (int gi = 0; gi < G_COUNT; ++gi)
-            m.glob[gi] = {(char*) m.arena + offset[kGlobalNames[gi]], (int) f.find(kGlobalNames[gi])->type};
+        for (int gi = 0; gi < (int) gl.size(); ++gi)
+            m.glob[gi] = {(char*) m.arena + offset[names[gi]], (int) f.find(names[gi])->type};
     } catch (const std::exception& e) {
         err = P + e.what();
         return false;
@@ -525,6 +577,8 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
     const auto f4 = [](long long c) { return (std::size_t) c * 4; };
     plan = {
         {(void**) &m.d_pos, f4(W)},
+        {(void**) &m.source_hidden, f4(n)},
+        {(void**) &m.source_sel, f4(5LL * m.max_sel)},
         {(void**) &m.d_pq, f4(W + (long long) W * m.n_head)}, {(void**) &m.d_ids, f4(DflyDrafter::kMaxK)},
         {(void**) &m.d_flags, f4((long long) DflyDrafter::kMaxK * kernels::kNonfiniteBlocks)},
         {&m.arg_sc, (std::size_t) kernels::argmax_rows_scratch_bytes(1)},
@@ -551,8 +605,9 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         {(void**) &m.c_in, f4(2 * n)}, {&m.c_q8, own::act_size(2 * n, 1)},
         {(void**) &m.cg, f4(m.n_corr)}, {(void**) &m.cu, f4(m.n_corr)},
         {&m.cff_q8, own::act_size(m.n_corr, 1)},
-        {(void**) &m.c_delta, f4(n)}, {(void**) &m.h_corr, f4(n)}, {&m.h_q8, own::act_size(n, 1)},
-        {(void**) &m.logits, f4(m.vocab)}, {(void**) &m.conf, f4(DflyDrafter::kMaxK)},
+        {(void**) &m.c_delta, f4(n)}, {(void**) &m.h_corr, f4(n + kRank)}, {&m.h_q8, own::act_size(n, W)},
+        {(void**) &m.logits, f4((long long) m.vocab * (m.v21 ? W : 1))},
+        {(void**) &m.lc_logits, f4(m.v21 ? m.vocab : 0)}, {(void**) &m.conf, f4(DflyDrafter::kMaxK)},
     };
     std::size_t total = 0;
     for (auto& e : plan) total += (e.second + 255) & ~(std::size_t) 255;
@@ -653,7 +708,9 @@ DflyResult DflyDrafter::propose(int32_t anchor, int a, const DflyContext& ctx, i
 
 DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx, int k, int32_t* draft,
                                   float* confidence, std::string& err) {
-    const int n = n_embd, w = k + 1;
+    // Schema 2 predicts the first proposal from the anchor row itself.
+    // The target still verifies k+1 inputs including the anchor.
+    const int n = n_embd, w = v21 ? k : k + 1;
     cudaStream_t s = stream;
     std::string e;
     const auto check = [&](cudaError_t c, const char* what) {
@@ -681,103 +738,177 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         pq.head_of = d_pq + w;
     }
 
-    // ---- x = E([anchor, MASK x k]); fusion into row 0 only
-    own::dequant_f32(tw.token_embd_type, tw.token_embd, anchor, 1, n, e0, s);
-    check(cudaMemcpyAsync(x, e0, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "embedding");
-    for (int j = 1; j < w; ++j)
-        check(cudaMemcpyAsync(x + (std::size_t) j * n, emask, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s),
-              "mask embedding");
-    own::rms_norm_block(e0, F(G_F_ENORM), f_in, 1, n, eps, s);            // E first
-    own::rms_norm_block(ctx.hidden, F(G_F_HNORM), f_in + n, 1, n, eps, s); // then H
-    own::quantize_act(f_in, f_q8, 2 * n, 1, s);
-    own::mmvq(glob[G_F_EH].type, glob[G_F_EH].p, f_q8, f_delta, 2 * n, n, 1, s);
-    gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x, f_delta, F(G_F_GATE), n);
-
-    // ---- five layers
-    const float kq_scale = 1.0f / std::sqrt((float) qk);
-    for (int i = 0; i < 5; ++i) {
-        const Wt* L = layer[i];
-        const int blk = layers[(std::size_t) i];
-        norm_q8(x, (const float*) L[L_ATTN_NORM].p, u, u_q8, w, n);
-        const MatIn u_in = mat_q8_only(u_q8, n);
-        MlaProjected pj{};
-        mla_project(u, L[L_Q_A].p, L[L_Q_A].type, (const float*) L[L_Q_A_NORM].p, L[L_Q_B].p, L[L_Q_B].type,
-                    L[L_KV_A].p, L[L_KV_A].type, (const float*) L[L_KV_NORM].p, n, q_lora, kv_lora, qk, n_rot,
-                    n_head, w, d_pos, eps, rope_base, proj_sc, pj, u_in, s);
-        // The block's latents go to the target's rows [a, a+w) of this layer: past cache.len, so dead tail
-        // that the same-window verify overwrites before anything reads it.
-        if (!kv_cache_append(*cache, blk, a, pj.kv_cmpr, pj.k_pe, w, e, s)) throw std::runtime_error(e);
-        if (ctx.engaged)
-            sel_rows_k<<<w, kThreads, 0, s>>>(ctx.sel[(std::size_t) i], ctx.n_sel, a, w, d_sel);
-        const int width = ctx.engaged ? ctx.n_sel + w : 0;
-        // Every query as a decode step at its position would run it: in one call a stage (MlaPerQuery), the
-        // same arithmetic as the call-a-query loop below, which is kept for a geometry that has no such call.
-        if (pq_ok) {
-            mla_absorb(pj.q, L[L_K_B].p, L[L_K_B].type, qk, nope, kv_lora, n_head, w, absorbed, abs_sc, s, &pq);
-            mla_attention(absorbed, pj.q_pe, cache->kv_cmpr[(std::size_t) blk], cache->k_pe[(std::size_t) blk],
-                          kv_format(*cache), (const float*) L[L_SINKS].p, L[L_V_B].p, L[L_V_B].type, kv_lora, n_rot, v_head,
-                          n_head, w, a + w, d_pos, d_kv_pos, /*causal_window=*/0, kq_scale, kqv, att_sc, s,
-                          max_tokens, nullptr, ctx.engaged ? d_sel : nullptr, width, max_sel, &pq);
-        } else
-        for (int j = 0; j < w; ++j) {
-            float* abs_j = absorbed + (std::size_t) j * kv_lora * n_head;
-            mla_absorb(pj.q + (std::size_t) j * qk * n_head, L[L_K_B].p, L[L_K_B].type, qk, nope, kv_lora, n_head,
-                       1, abs_j, abs_sc, s);
-            mla_attention(abs_j, pj.q_pe + (std::size_t) j * n_rot * n_head, cache->kv_cmpr[(std::size_t) blk],
-                          cache->k_pe[(std::size_t) blk], kv_format(*cache), (const float*) L[L_SINKS].p, L[L_V_B].p,
-                          L[L_V_B].type, kv_lora, n_rot, v_head, n_head, 1, a + j + 1, d_pos + j, d_kv_pos,
-                          /*causal_window=*/0, kq_scale, kqv + (std::size_t) j * v_head * n_head, att_sc, s,
-                          max_tokens, nullptr, ctx.engaged ? d_sel + (std::size_t) j * width : nullptr, width,
-                          max_sel);
-        }
-        // gate(u) on the head-wide value, wo, then the DRAFTER's post_attention_norm
-        mla_output(kqv, u, L[L_GATE].p, L[L_GATE].type, L[L_WO].p, L[L_WO].type, (const float*) L[L_POST_NORM].p, n,
-                   v_head * n_head, w, eps, attn_out, out_sc, s, u_in);
-        kernels::add_inplace(x, attn_out, (int64_t) w * n, s);
-        // the MLP: no post-FFN norm, so not dense_ffn
-        norm_q8(x, (const float*) L[L_FFN_NORM].p, t, t_q8, w, n);
-        if (L[L_FFN_GATE].type != L[L_FFN_UP].type ||
-            !own::mmvq_pair(L[L_FFN_GATE].type, L[L_FFN_GATE].p, L[L_FFN_UP].p, t_q8, gate, up, n, n_ff,
-                                       w, s)) {
-            own::mmvq(L[L_FFN_GATE].type, L[L_FFN_GATE].p, t_q8, gate, n, n_ff, w, s);
-            own::mmvq(L[L_FFN_UP].type, L[L_FFN_UP].p, t_q8, up, n, n_ff, w, s);
-        }
-        own::swiglu_quantize_act(gate, up, ff_q8, n_ff, w, s);
-        own::mmvq(L[L_FFN_DOWN].type, L[L_FFN_DOWN].p, ff_q8, ffn_out, n_ff, n, w, s);
-        kernels::add_inplace(x, ffn_out, (int64_t) w * n, s);
+    // Copy the changing capture row before launching the graph. Neither the
+    // selected row nor its owner is stable across a rollback or a new turn.
+    const char* option = std::getenv("STRATA_HY4_FLASH_DFLY_PROPOSAL_GRAPH");
+    const bool graph = v21 && option && std::atoi(option) != 0;
+    if (graph && !pq_ok) throw std::runtime_error("DFly proposal graph needs per-query attention");
+    const int selections = ctx.engaged ? ctx.n_sel : 0;
+    if (graph) {
+        check(cudaMemcpyAsync(source_hidden, ctx.hidden, n * sizeof(float), cudaMemcpyDeviceToDevice, s), "hidden");
+        if (ctx.engaged) for (int i = 0; i < 5; ++i)
+            check(cudaMemcpyAsync(source_sel + i * max_sel, ctx.sel[i], selections * sizeof(int32_t),
+                                  cudaMemcpyDeviceToDevice, s), "selection");
     }
-    own::rms_norm_block(x, F(G_OUT_NORM), hs, w, n, eps, s);
+    own::dequant_f32(tw.token_embd_type, tw.token_embd, anchor, 1, n, e0, s);
+    auto enqueue = [&] {
+        // ---- x = E([anchor, MASK ...]); fuse the same projection through each trained gate
+        check(cudaMemcpyAsync(x, e0, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "embedding");
+        for (int j = 1; j < w; ++j)
+            check(cudaMemcpyAsync(x + (std::size_t) j * n, emask, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s),
+                  "mask embedding");
+        own::rms_norm_block(e0, F(G_F_ENORM), f_in, 1, n, eps, s);            // E first
+        own::rms_norm_block(graph ? source_hidden : ctx.hidden, F(G_F_HNORM), f_in + n, 1, n, eps, s); // then H
+        own::quantize_act(f_in, f_q8, 2 * n, 1, s);
+        own::mmvq(glob[G_F_EH].type, glob[G_F_EH].p, f_q8, f_delta, 2 * n, n, 1, s);
+        gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x, f_delta, F(G_F_GATE), n);
 
-    // Keep correction-head picks on device. Break argmax ties by lowest ID.
-    for (int j = 1; j <= k; ++j) {
-        const float* hj = hs + (std::size_t) j * n;
-        const float* prev = j == 1 ? e0 : eprev;
-        own::rms_norm_block(hj, F(G_C_HNORM), c_in, 1, n, eps, s);       // H first
-        own::rms_norm_block(prev, F(G_C_ENORM), c_in + n, 1, n, eps, s); // then E
-        own::quantize_act(c_in, c_q8, 2 * n, 1, s);
-        own::mmvq(glob[G_C_GATE].type, glob[G_C_GATE].p, c_q8, cg, 2 * n, n_corr, 1, s);
-        own::mmvq(glob[G_C_UP].type, glob[G_C_UP].p, c_q8, cu, 2 * n, n_corr, 1, s);
-        own::swiglu_quantize_act(cg, cu, cff_q8, n_corr, 1, s);
-        own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, c_delta, n_corr, n, 1, s);
-        check(cudaMemcpyAsync(h_corr, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "h copy");
-        kernels::add_inplace(h_corr, c_delta, n, s);
-        if (tw.output_type == 30) {
-            // The shared BF16 head consumes the original F32 activation, as in the target.
-            own::bf16_gemv_cols(h_corr, static_cast<const uint16_t*>(tw.output), logits,
-                                             n, vocab, 1, s);
-        } else {
-            own::quantize_act(h_corr, h_q8, n, 1, s);
-            own::mmvq(tw.output_type, tw.output, h_q8, logits, n, vocab, 1, s);
+        if (v21 && w > 1) gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x + n, f_delta, F(G_GATE1), n);
+        if (v21 && w > 2) gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x + 2 * n, f_delta, F(G_GATE2), n);
+
+        // ---- five layers
+        const float kq_scale = 1.0f / std::sqrt((float) qk);
+        for (int i = 0; i < 5; ++i) {
+            const Wt* L = layer[i];
+            const int blk = layers[(std::size_t) i];
+            norm_q8(x, (const float*) L[L_ATTN_NORM].p, u, u_q8, w, n);
+            const MatIn u_in = mat_q8_only(u_q8, n);
+            MlaProjected pj{};
+            mla_project(u, L[L_Q_A].p, L[L_Q_A].type, (const float*) L[L_Q_A_NORM].p, L[L_Q_B].p, L[L_Q_B].type,
+                        L[L_KV_A].p, L[L_KV_A].type, (const float*) L[L_KV_NORM].p, n, q_lora, kv_lora, qk, n_rot,
+                        n_head, w, d_pos, eps, rope_base, proj_sc, pj, u_in, s);
+            // The block's latents go to the target's rows [a, a+w) of this layer: past cache.len, so dead tail
+            // that the same-window verify overwrites before anything reads it.
+            if (!kv_cache_append_dev(*cache, blk, d_pos, pj.kv_cmpr, pj.k_pe, w, e, s)) throw std::runtime_error(e);
+            if (ctx.engaged)
+                sel_rows_k<<<w, kThreads, 0, s>>>(graph ? source_sel + i * max_sel : ctx.sel[i], selections, d_pos, w, d_sel);
+            const int width = ctx.engaged ? ctx.n_sel + w : 0;
+            // Every query as a decode step at its position would run it: in one call a stage (MlaPerQuery), the
+            // same arithmetic as the call-a-query loop below, which is kept for a geometry that has no such call.
+            if (pq_ok) {
+                mla_absorb(pj.q, L[L_K_B].p, L[L_K_B].type, qk, nope, kv_lora, n_head, w, absorbed, abs_sc, s, &pq);
+                mla_attention(absorbed, pj.q_pe, cache->kv_cmpr[(std::size_t) blk], cache->k_pe[(std::size_t) blk],
+                              kv_format(*cache), (const float*) L[L_SINKS].p, L[L_V_B].p, L[L_V_B].type, kv_lora, n_rot, v_head,
+                              n_head, w, graph ? max_tokens : a + w, d_pos, d_kv_pos, /*causal_window=*/0, kq_scale, kqv, att_sc, s,
+                              max_tokens, nullptr, ctx.engaged ? d_sel : nullptr, width, max_sel, &pq);
+            } else
+            for (int j = 0; j < w; ++j) {
+                float* abs_j = absorbed + (std::size_t) j * kv_lora * n_head;
+                mla_absorb(pj.q + (std::size_t) j * qk * n_head, L[L_K_B].p, L[L_K_B].type, qk, nope, kv_lora, n_head,
+                           1, abs_j, abs_sc, s);
+                mla_attention(abs_j, pj.q_pe + (std::size_t) j * n_rot * n_head, cache->kv_cmpr[(std::size_t) blk],
+                              cache->k_pe[(std::size_t) blk], kv_format(*cache), (const float*) L[L_SINKS].p, L[L_V_B].p,
+                              L[L_V_B].type, kv_lora, n_rot, v_head, n_head, 1, a + j + 1, d_pos + j, d_kv_pos,
+                              /*causal_window=*/0, kq_scale, kqv + (std::size_t) j * v_head * n_head, att_sc, s,
+                              max_tokens, nullptr, ctx.engaged ? d_sel + (std::size_t) j * width : nullptr, width,
+                              max_sel);
+            }
+            // gate(u) on the head-wide value, wo, then the DRAFTER's post_attention_norm
+            mla_output(kqv, u, L[L_GATE].p, L[L_GATE].type, L[L_WO].p, L[L_WO].type, (const float*) L[L_POST_NORM].p, n,
+                       v_head * n_head, w, eps, attn_out, out_sc, s, u_in);
+            kernels::add_inplace(x, attn_out, (int64_t) w * n, s);
+            // the MLP: no post-FFN norm, so not dense_ffn
+            norm_q8(x, (const float*) L[L_FFN_NORM].p, t, t_q8, w, n);
+            if (L[L_FFN_GATE].type != L[L_FFN_UP].type ||
+                !own::mmvq_pair(L[L_FFN_GATE].type, L[L_FFN_GATE].p, L[L_FFN_UP].p, t_q8, gate, up, n, n_ff,
+                                           w, s)) {
+                own::mmvq(L[L_FFN_GATE].type, L[L_FFN_GATE].p, t_q8, gate, n, n_ff, w, s);
+                own::mmvq(L[L_FFN_UP].type, L[L_FFN_UP].p, t_q8, up, n, n_ff, w, s);
+            }
+            own::swiglu_quantize_act(gate, up, ff_q8, n_ff, w, s);
+            own::mmvq(L[L_FFN_DOWN].type, L[L_FFN_DOWN].p, ff_q8, ffn_out, n_ff, n, w, s);
+            kernels::add_inplace(x, ffn_out, (int64_t) w * n, s);
         }
-        kernels::argmax_rows(logits, 1, vocab, arg_sc, d_ids + (j - 1), s);
-        kernels::logits_nonfinite_rows(logits, 1, vocab, d_flags + (std::size_t) (j - 1) * kernels::kNonfiniteBlocks, s);
-        // The confidence head consumes the corrected hidden state.
-        confidence_k<<<1, kThreads, 0, s>>>(h_corr, F(G_CONF_W), F(G_CONF_B), conf + (j - 1), n);
-        if (j < k) {
-            row_by_id_k<<<blocks_for((int) emb_row_bytes), kThreads, 0, s>>>(
-                (const uint8_t*) tw.token_embd, emb_row_bytes, d_ids + (j - 1), vocab, emb_row);
-            own::dequant_f32(tw.token_embd_type, emb_row, 0, 1, n, eprev, s);
+        own::rms_norm_block(x, F(G_OUT_NORM), hs, w, n, eps, s);
+
+        // The uncorrected head is independent of previous picks in DFly2.1.
+        // Read the large shared matrix once per column group.
+        if (v21) {
+            if (tw.output_type == 30) {
+                // The BF16 kernel decomposes non-powers of two into separate
+                // matrix reads. Pad the last columns in our 8-row scratch so
+                // K=7 needs one read instead of three (4 + 2 + 1).
+                const int cols = k <= 2 ? k : k <= 4 ? 4 : 8;
+                if (cols > k)
+                    check(cudaMemsetAsync(hs + k * n, 0, (cols - k) * n * sizeof(float), s), "head padding");
+                own::bf16_gemv_cols(hs, static_cast<const uint16_t*>(tw.output), logits, n, vocab, cols, s);
+            } else {
+                own::quantize_act(hs, h_q8, n, k, s);
+                own::mmvq(tw.output_type, tw.output, h_q8, logits, n, vocab, k, s);
+            }
         }
+
+        // Keep correction-head picks on device. Break argmax ties by lowest ID.
+        for (int j = 1; j <= k; ++j) {
+            const float* hj = hs + (std::size_t) (v21 ? j - 1 : j) * n;
+            float* scores = logits + (v21 ? (std::size_t) (j - 1) * vocab : 0);
+            const float* prev = j == 1 ? e0 : eprev;
+            own::rms_norm_block(hj, F(G_C_HNORM), c_in, 1, n, eps, s);       // H first
+            own::rms_norm_block(prev, F(G_C_ENORM), c_in + n, 1, n, eps, s); // then E
+            own::quantize_act(c_in, c_q8, 2 * n, 1, s);
+            if (!v21 || !own::mmvq_pair(kQ8_0, glob[G_C_GATE].p, glob[G_C_UP].p, c_q8, cg, cu, 2 * n, n_corr, 1, s)) {
+                own::mmvq(glob[G_C_GATE].type, glob[G_C_GATE].p, c_q8, cg, 2 * n, n_corr, 1, s);
+                own::mmvq(glob[G_C_UP].type, glob[G_C_UP].p, c_q8, cu, 2 * n, n_corr, 1, s);
+            }
+            own::swiglu_quantize_act(cg, cu, cff_q8, n_corr, 1, s);
+            if (v21) {
+                // Confidence sees the concatenated hidden and slot-scaled residual.
+                float* rank = h_corr + n;
+                check(cudaMemcpyAsync(h_corr, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "lc hidden");
+                own::mmvq(kQ8_0, glob[G_C_DOWN].p, cff_q8, rank, n_corr, kRank, 1, s);
+                scale_rank_k<<<1, kRank, 0, s>>>(rank, F(G_LC_SCALE), j - 1);
+                own::quantize_act(rank, c_q8, kRank, 1, s);
+                own::mmvq(kQ8_0, glob[G_LC_OUT].p, c_q8, lc_logits, kRank, vocab, 1, s);
+                kernels::add_inplace(scores, lc_logits, vocab, s);
+            } else {
+                own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, c_delta, n_corr, n, 1, s);
+                check(cudaMemcpyAsync(h_corr, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "h copy");
+                kernels::add_inplace(h_corr, c_delta, n, s);
+                if (tw.output_type == 30) {
+                    // The shared BF16 head consumes the original F32 activation, as in the target.
+                    own::bf16_gemv_cols(h_corr, static_cast<const uint16_t*>(tw.output), logits,
+                                                     n, vocab, 1, s);
+                } else {
+                    own::quantize_act(h_corr, h_q8, n, 1, s);
+                    own::mmvq(tw.output_type, tw.output, h_q8, logits, n, vocab, 1, s);
+                }
+            }
+            kernels::argmax_rows(scores, 1, vocab, arg_sc, d_ids + (j - 1), s);
+            kernels::logits_nonfinite_rows(scores, 1, vocab, d_flags + (std::size_t) (j - 1) * kernels::kNonfiniteBlocks, s);
+            confidence_k<<<1, kThreads, 0, s>>>(h_corr, F(G_CONF_W), F(G_CONF_B), conf + (j - 1), n + (v21 ? kRank : 0));
+            if (j < k) {
+                row_by_id_k<<<blocks_for((int) emb_row_bytes), kThreads, 0, s>>>(
+                    (const uint8_t*) tw.token_embd, emb_row_bytes, d_ids + (j - 1), vocab, emb_row);
+                own::dequant_f32(tw.token_embd_type, emb_row, 0, 1, n, eprev, s);
+            }
+        }
+    };
+    if (!graph) {
+        enqueue();
+    } else {
+        auto& entry = graphs[k][ctx.engaged ? 1 : 0];
+        if (!entry.exec || entry.selections != selections) {
+            if (entry.exec) {
+                check(cudaGraphExecDestroy(entry.exec), "dispose previous shape");
+                entry = {};
+            }
+            cudaGraph_t captured = nullptr;
+            check(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "begin DFly capture");
+            try {
+                enqueue();
+            } catch (...) {
+                cudaStreamEndCapture(s, &captured);
+                if (captured) cudaGraphDestroy(captured);
+                throw;
+            }
+            check(cudaStreamEndCapture(s, &captured), "end DFly capture");
+            const auto rc = cudaGraphInstantiate(&entry.exec, captured, nullptr, nullptr, 0);
+            cudaGraphDestroy(captured);
+            check(rc, "instantiate DFly graph");
+            entry.selections = selections;
+            std::fprintf(stderr, "HY4_FLASH_DFLY_PROPOSAL_GRAPH captured k=%d selections=%d\n", k, selections);
+        }
+        check(cudaGraphLaunch(entry.exec, s), "launch DFly graph");
     }
     check(cudaMemcpyAsync(host_ids.data(), d_ids, (std::size_t) k * 4, cudaMemcpyDeviceToHost, s), "draft copy");
     check(cudaMemcpyAsync(host_flags.data(), d_flags, (std::size_t) k * kernels::kNonfiniteBlocks * 4,

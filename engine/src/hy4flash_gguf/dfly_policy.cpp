@@ -88,7 +88,10 @@ bool dfly_gate_config_parse(const std::string& spec, DflyGateConfig& c, std::str
         }
         double v = 0.0;
         if (!parse_number(val, v)) { err = "'" + item + "': not a number"; return false; }
-        if (key == "eta") {
+        if (key == "p_min") {
+            if (v < 0.0 || v > 1.0) { err = "p_min must be in [0, 1]"; return false; }
+            t.p_min = v;
+        } else if (key == "eta") {
             if (v < 0.0 || v > 1.0) { err = "eta must be in [0, 1]"; return false; }
             t.eta = v;
         } else if (key == "bias_limit") {
@@ -101,7 +104,7 @@ bool dfly_gate_config_parse(const std::string& spec, DflyGateConfig& c, std::str
             if (v <= 0.0 || v > 1.0) { err = key + " must be in (0, 1]"; return false; }
             (key == "alpha" ? t.costs.cost_alpha : t.costs.cost_alpha_up) = v;
         } else {
-            err = "unknown key '" + key + "' (a, b, eta, bias_limit, rate_decay, alpha, alpha_up)";
+            err = "unknown key '" + key + "' (a, b, p_min, eta, bias_limit, rate_decay, alpha, alpha_up)";
             return false;
         }
     }
@@ -122,6 +125,12 @@ double DflyConfidenceGate::rate() const { return ms_ > 0.0 ? tok_ / ms_ : 0.0; }
 
 int DflyConfidenceGate::choose(const float* conf, int k) {
     k = std::clamp(k, 0, kDflyPolicySlots);
+    for (int i = 0; i < k; ++i) {
+        if (!std::isfinite(conf[i]) || (c_.p_min > 0.0 && p(i, conf[i]) < c_.p_min)) {
+            k = i;
+            break;
+        }
+    }
     const double lambda = rate();
     if (k == 0 || !(lambda > 0.0)) return k;   // the request's first round verifies everything: it sets lambda
     const auto cost = [&](int kv) {
