@@ -44,7 +44,8 @@ for key, token in slots:
 
     def test_simple(self):
         worker = """
-assert input().startswith('GEN 1 ')
+line = input()
+assert line.startswith('GEN 1 ') and ' ckpt=0 ' in line
 print('RESUME 4')
 print('T 23')
 print('DONE 1 6 0 0 length 0 0 4',flush=True)
@@ -57,7 +58,7 @@ print('DONE 1 6 0 0 length 0 0 4',flush=True)
                     for invalid in ([], [True], [-1], [2**32]):
                         with self.assertRaises(ValueError):
                             server.engine.submit(dict(ids=invalid, max_tokens=1))
-                    reply = request(server.server_port, [1] * 6, 1)
+                    reply = request(server.server_port, [1] * 6, 1, keep_turn=False)
                     self.assertEqual((reply["reuse"], reply["ids"]), (4, [23]))
                     self.assertEqual(p.wait(timeout=5), 0)
                 finally:

@@ -4,10 +4,11 @@ import json
 import time
 
 
-def request(port, ids, count, reuse=True, barrier=None):
-    body = json.dumps(dict(ids=ids, max_tokens=count, cache_prompt=reuse, ignore_eos=True),
+def request(port, ids, count, reuse=True, barrier=None, *, keep_turn=True):
+    body = json.dumps(dict(ids=ids, max_tokens=count, cache_prompt=reuse, ignore_eos=True,
+                           keep_turn=keep_turn),
                       separators=(",", ":")).encode()
-    c = http.client.HTTPConnection("127.0.0.1", port, timeout=240)
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=900)
     start = time.monotonic_ns()
     if barrier:
         barrier.wait()
@@ -43,15 +44,17 @@ def switch(port, ids, depth, new=128, count=128):
         raise ValueError("need a pool-aligned depth and enough input tokens")
     a = ids[:depth]
     b = list(reversed(a))
-    def run(label, prompt, n):
-        result = request(port, prompt, n)
+    def run(label, prompt, n, keep=True):
+        result = request(port, prompt, n, keep_turn=keep)
         print(json.dumps(dict(case=label, **result)), flush=True)
         return result
     run("A", a, 1)
-    ref = run("A+tail", ids[:depth+new], count)
-    # Rewind the live cache to A, so the return cannot reuse the answer or tail.
-    run("A-rewind", a, 1)
-    run("B", b, 1)
+    # ckpt=0 parks the original A before evaluating the reference tail and
+    # discards the continuation. Neither its answer nor its tail can be reused.
+    ref = run("A+tail", ids[:depth+new], count, keep=False)
+    cold = run("B", b, 1)
+    if cold["reuse"]:
+        raise RuntimeError("B was expected to have a disjoint prefix")
     back = run("A-return", ids[:depth+new], count)
     if ref["ids"] != back["ids"] or back["reuse"] != depth or ref["reuse"] != depth:
         raise RuntimeError("snapshot prefix or output mismatch")

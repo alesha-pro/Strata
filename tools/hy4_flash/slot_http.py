@@ -54,8 +54,9 @@ class Engine:
             raise ValueError("invalid input IDs")
         if type(count) is not int or not 0 < count <= 1048576:
             raise ValueError("invalid max_tokens")
-        line = "GEN %d temperature=0 ignore_eos=%d cache_prompt=%d %s\n" % (
-            count, bool(body.get("ignore_eos")), bool(body.get("cache_prompt", True)), ",".join(map(str, ids)))
+        line = "GEN %d temperature=0 ignore_eos=%d cache_prompt=%d ckpt=%d %s\n" % (
+            count, bool(body.get("ignore_eos")), bool(body.get("cache_prompt", True)),
+            bool(body.get("keep_turn", True)), ",".join(map(str, ids)))
         with self.lock:
             if self.closed or len(self.waiting) >= self.slots:
                 return None
