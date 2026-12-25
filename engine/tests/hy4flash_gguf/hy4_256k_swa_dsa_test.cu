@@ -511,20 +511,22 @@ bool run_dsa_indexer_quality_and_speed(cudaStream_t stream) {
     {
         constexpr int rows = 8;
         int32_t pos[rows];
-        for (int t = 0; t < rows; ++t) pos[t] = kCtx - rows + t;
-        CUDA_CHECK(cudaMemcpy(d_q_pos, pos, sizeof(pos), cudaMemcpyHostToDevice));
         std::vector<int32_t> aligned(rows * kTopK), carry(rows * kTopK);
-        for (int extra : {0, 1}) {
-            indexer_score_and_select(d_iqr, d_wgt, d_pooled_f16, kIdxF16, d_score_cmp, d_sel_cmp,
-                                     kMaxPools + extra, kMaxPools, rows, kPool, kTopPools, kTopK,
-                                     d_q_pos, true, true, stream);
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            auto& dst = extra ? carry : aligned;
-            CUDA_CHECK(cudaMemcpy(dst.data(), d_sel_cmp, dst.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        for (int end : {2056, 2304, kCtx}) {
+            for (int t = 0; t < rows; ++t) pos[t] = end - rows + t;
+            CUDA_CHECK(cudaMemcpy(d_q_pos, pos, sizeof(pos), cudaMemcpyHostToDevice));
+            for (int extra : {0, 1}) {
+                indexer_score_and_select(d_iqr, d_wgt, d_pooled_f16, kIdxF16, d_score_cmp, d_sel_cmp,
+                                         kMaxPools + extra, end / kPool, rows, kPool, kTopPools, kTopK,
+                                         d_q_pos, true, true, stream);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                auto& dst = extra ? carry : aligned;
+                CUDA_CHECK(cudaMemcpy(dst.data(), d_sel_cmp, dst.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            }
+            std::printf("  Radix selection, depth %d, 8 rows, stride %d vs %d: %s\n",
+                        end, kMaxPools, kMaxPools + 1, aligned == carry ? "PASS" : "FAIL");
+            all_ok &= aligned == carry;
         }
-        std::printf("  Radix selection, 8 rows, stride %d vs %d: %s\n",
-                    kMaxPools, kMaxPools + 1, aligned == carry ? "PASS" : "FAIL");
-        all_ok &= aligned == carry;
     }
 
     // Helper: compute KL(P_ref || P_fmt) over softmax of selected pool scores (proxy for DSA attention distribution).

@@ -738,7 +738,11 @@ __global__ __launch_bounds__(kSelectBlock) void select_radix_k(const float* __re
     __syncthreads();
     find_bucket(2048);
     const uint32_t b1 = s_cut;
-    if (hist[b1] == 1u) {
+    // All warps must finish reading the current histogram and bucket
+    // index before any lane starts the next pass or publishes a prefix.
+    const bool unique1 = hist[b1] == 1u;
+    __syncthreads();
+    if (unique1) {
         if (threadIdx.x == 0) { s_shift = 21; s_cut = b1; }
         __syncthreads();
     } else {
@@ -761,7 +765,9 @@ __global__ __launch_bounds__(kSelectBlock) void select_radix_k(const float* __re
         find_bucket(2048);
         const uint32_t b2 = s_cut;
         const uint32_t p2 = (b1 << 11) | b2;
-        if (hist[b2] == 1u) {
+        const bool unique2 = hist[b2] == 1u;
+        __syncthreads();
+        if (unique2) {
             if (threadIdx.x == 0) { s_shift = 10; s_cut = p2; }
             __syncthreads();
         } else {
