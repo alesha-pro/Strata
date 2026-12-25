@@ -5,6 +5,9 @@
 
 #include "strata/ngram/ple_reader.hpp"
 
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -104,7 +107,6 @@ struct Mapped {
         base = static_cast<uint8_t*>(p);
         ptr = base + (offset - aligned);
         length = len;
-        if (random) (void) ::madvise(base, length, MADV_RANDOM);
         if (prefetch) {
             // Fault the whole range in once at open so the first random row of a page does not pay a page fault.
 #ifdef MADV_POPULATE_READ
@@ -114,6 +116,7 @@ struct Mapped {
             (void) ::madvise(base, length, MADV_WILLNEED);
 #endif
         }
+        if (random) (void) ::madvise(base, length, MADV_RANDOM);
         if (lock) {
             if (::mlock(base, length) != 0) {
                 error = "Engram provider: mlock " + path + " failed: " + std::strerror(errno) +
@@ -257,9 +260,23 @@ struct EngramRowProvider::Impl {
         dequant_row(*tab, src, (uint64_t) row, dst, hd);
     }
 
+    void prefetch_row(int64_t id) const {
+#if defined(__x86_64__) || defined(__i386__)
+        const Table* t = find_table(id);
+        if (!t) return;
+        const auto at = uint64_t(id) - t->desc.row_base;
+        auto src = reinterpret_cast<const char*>(t->rows.ptr + at * t->desc.row_bytes);
+        _mm_prefetch(src, _MM_HINT_T0);
+        if (t->desc.row_bytes > 64) _mm_prefetch(src + 64, _MM_HINT_T0);
+        if (t->scales_host) _mm_prefetch(reinterpret_cast<const char*>(t->scales_host + id), _MM_HINT_T0);
+        else if (t->has_scales) _mm_prefetch(reinterpret_cast<const char*>(t->scales.ptr + at * 2), _MM_HINT_T0);
+#endif
+    }
+
     void run_task(const Task& t) {
         const auto start = Clock::now();
         for (int i = t.begin; i < t.end; ++i) {
+            if (mode == EngramProviderMode::AsyncRam && i + 12 < t.end) prefetch_row(t.ids[i + 12]);
             const int64_t row = t.ids[i];
             float* dst = t.out + (std::size_t) i * (std::size_t) t.head_dim;
             if (t.raw != nullptr) {
@@ -378,14 +395,16 @@ struct EngramRowProvider::Impl {
         tickets.fetch_add(1, std::memory_order_relaxed);
         rows.fetch_add((uint64_t) n_rows, std::memory_order_relaxed);
         raw_bytes.fetch_add(bytes, std::memory_order_relaxed);
-        if (mode == EngramProviderMode::Ram) {
-            if (n_rows <= 64) {
+        if (mode == EngramProviderMode::Ram || mode == EngramProviderMode::AsyncRam) {
+            if (n_rows <= 64 || (mode == EngramProviderMode::AsyncRam && n_rows <= 128)) {
                 // Decode-sized batch: decode inline so issue returns with the rows complete. Waking a worker costs
                 // more than the decode, and the caller can already launch the layer on the GPU.
                 auto p = std::make_shared<Pending>();
                 const auto start = Clock::now();
-                for (int i = 0; i < n_rows; ++i)
+                for (int i = 0; i < n_rows; ++i) {
+                    if (mode == EngramProviderMode::AsyncRam && i + 12 < n_rows) prefetch_row(ids[i + 12]);
                     decode_ram_row(ids[i], out + (std::size_t) i * (std::size_t) head_dim, head_dim);
+                }
                 unpack_ns.fetch_add(
                     (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count(),
                     std::memory_order_relaxed);
@@ -445,7 +464,7 @@ struct EngramRowProvider::Impl {
             error = "Engram provider: invalid ticket";
             return false;
         }
-        if (mode == EngramProviderMode::Ram) {
+        if (mode == EngramProviderMode::Ram || mode == EngramProviderMode::AsyncRam) {
             std::shared_ptr<Pending> p;
             {
                 std::lock_guard<std::mutex> lk(ticket_mu);
@@ -522,6 +541,7 @@ struct EngramRowProvider::Impl {
 EngramProviderMode engram_provider_mode() {
     static const EngramProviderMode mode = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_ENGRAM_PROVIDER");
+        if (v && !std::strcmp(v, "async-ram")) return EngramProviderMode::AsyncRam;
         if (v != nullptr && std::strcmp(v, "ram") == 0) return EngramProviderMode::Ram;
         if (v != nullptr && std::strcmp(v, "direct") == 0) return EngramProviderMode::Direct;
         return EngramProviderMode::Off;
@@ -533,6 +553,7 @@ EngramProviderMode engram_provider_resolve_mode(uint64_t required_bytes) {
     const char* v = std::getenv("STRATA_HY4_FLASH_ENGRAM_PROVIDER");
     if (v == nullptr || v[0] == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "0") == 0)
         return EngramProviderMode::Off;
+    if (!std::strcmp(v, "async-ram")) return EngramProviderMode::AsyncRam;
     if (std::strcmp(v, "ram") == 0) return EngramProviderMode::Ram;
     if (std::strcmp(v, "direct") == 0) return EngramProviderMode::Direct;
     if (std::strcmp(v, "auto") != 0 && std::strcmp(v, "1") != 0 && std::strcmp(v, "on") != 0)
@@ -560,6 +581,7 @@ EngramProviderMode engram_provider_resolve_mode(uint64_t required_bytes) {
 
 const char* engram_provider_mode_name(EngramProviderMode mode) {
     switch (mode) {
+    case EngramProviderMode::AsyncRam: return "async-ram";
     case EngramProviderMode::Ram: return "ram";
     case EngramProviderMode::Direct: return "direct";
     default: return "off";
@@ -645,7 +667,7 @@ bool EngramRowProvider::open(const std::vector<EngramTableFile>& tables_in, int 
         for (const EngramTableFile& d : descs) {
             Table t;
             t.desc = d;
-            const bool random = options.mode == EngramProviderMode::Ram;
+            const bool random = options.mode == EngramProviderMode::Ram || options.mode == EngramProviderMode::AsyncRam;
             if (!t.rows.map(d.path, d.offset, d.n_rows * (uint64_t) d.row_bytes, options.lock, options.prefetch,
                             random, error))
                 break;

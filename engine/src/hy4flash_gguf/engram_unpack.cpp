@@ -138,6 +138,32 @@ void engram_dequant_q8_0_row_avx2(const uint8_t* src, int n, float* dst) {
 #endif
 }
 
+#if defined(__x86_64__) || defined(__i386__)
+__attribute__((target("avx2,f16c")))
+static void f8_half(const uint8_t* src, int n, float scale, uint16_t* dst) {
+    const auto factor = _mm256_set1_ps(scale);
+    const float* table = f8_values().data();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const auto bytes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + i));
+        const auto v = _mm256_i32gather_ps(table, _mm256_cvtepu8_epi32(bytes), 4);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i),
+                         _mm256_cvtps_ph(_mm256_mul_ps(v, factor), _MM_FROUND_TO_NEAREST_INT));
+    }
+    for (; i < n; ++i) dst[i] = _cvtss_sh(table[src[i]] * scale, _MM_FROUND_TO_NEAREST_INT);
+}
+#endif
+
+bool engram_f8_to_half(const uint8_t* src, int n, uint16_t scale, uint16_t* out) {
+#if defined(__x86_64__) || defined(__i386__)
+    if (engram_provider_avx2() && __builtin_cpu_supports("f16c")) {
+        f8_half(src, n, engram_bf16_to_f32(scale), out);
+        return true;
+    }
+#endif
+    return false;
+}
+
 bool engram_provider_avx2() {
 #if defined(__x86_64__) || defined(__i386__)
     static const bool available = [] {

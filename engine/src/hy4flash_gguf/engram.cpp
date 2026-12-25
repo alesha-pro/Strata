@@ -110,6 +110,33 @@ bool engram_row_ids(const EngramHashParams& p, const int32_t* tokens, const int3
     return true;
 }
 
+bool engram_tree_row_ids(const EngramHashParams& p, const int32_t* tokens, const int32_t* parent,
+                         int count, const int32_t* history, int history_len, std::vector<int64_t>& ids,
+                         std::vector<float>& valid, std::string& err) {
+    if (count < 1 || count > 8 || !tokens || !parent || history_len < 0 ||
+        (history_len && !history) || p.ngram_size != 3) {
+        err = "Engram tree needs 1..8 nodes, trigram parameters and a committed history";
+        return false;
+    }
+    int32_t prev[16]{}, pos[8]{};
+    for (int i = 0; i < count; ++i) {
+        int ancestor = parent[i], depth = 0;
+        while (ancestor != -1) {
+            if (ancestor < 0 || ancestor >= count || ++depth >= count) {
+                err = "Engram tree has a cycle or an invalid parent";
+                return false;
+            }
+            if (depth <= 2) prev[2 * i + 2 - depth] = tokens[ancestor];
+            ancestor = parent[ancestor];
+        }
+        // The hash only distinguishes 0, 1 and at least 2 previous positions.
+        pos[i] = depth + (history_len > 2 ? 2 : history_len);
+        for (int j = depth; j < 2 && j - depth < history_len; ++j)
+            prev[2 * i + 1 - j] = history[history_len - 1 - (j - depth)];
+    }
+    return engram_row_ids(p, tokens, pos, prev, nullptr, count, ids, valid, err);
+}
+
 bool engram_token_map_load(const std::string& pack_dir, std::vector<int32_t>& out, std::string& err) {
     const std::string path = pack_dir + "/engram_token_map.bin";
     std::FILE* f = std::fopen(path.c_str(), "rb");

@@ -30,6 +30,12 @@ bool engram_row_ids(const EngramHashParams& p, const int32_t* tokens, const int3
                     const uint8_t* is_embd, int64_t n_tok, std::vector<int64_t>& ids,
                     std::vector<float>& valid, std::string& err);
 
+/// One to eight arbitrary nodes. A parent of -1 follows history[history_len-1].
+/// Pass the committed length after a rewind. Output stays in node order.
+bool engram_tree_row_ids(const EngramHashParams& p, const int32_t* tokens, const int32_t* parent,
+                         int count, const int32_t* history, int history_len, std::vector<int64_t>& ids,
+                         std::vector<float>& valid, std::string& err);
+
 /// Read the packed int32 token remapping from engram_token_map.bin.
 bool engram_token_map_load(const std::string& pack_dir, std::vector<int32_t>& out, std::string& err);
 

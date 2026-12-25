@@ -39,6 +39,7 @@ enum class EngramProviderMode {
     Off,
     Ram,
     Direct,
+    AsyncRam,
 };
 
 /// Reads STRATA_HY4_FLASH_ENGRAM_PROVIDER: "ram", "direct", anything else (or unset) is Off. The default is Off,
@@ -164,6 +165,9 @@ void engram_dequant_q8_0_row(const uint8_t* src, int n, float* dst);
 void engram_dequant_f8_e4m3_plain_row_avx2(const uint8_t* src, int n, float* dst);
 void engram_dequant_f8_e4m3_row_avx2(const uint8_t* src, int n, float scale, float* dst);
 void engram_dequant_q8_0_row_avx2(const uint8_t* src, int n, float* dst);
+/// Optional rounded binary16 output. Returns false without writing if AVX2/F16C
+/// is unavailable. The FP32 lookup path must not round before its RMS reduction.
+bool engram_f8_to_half(const uint8_t* src, int n, uint16_t scale, uint16_t* out);
 /// True when the running CPU executes the AVX2 paths (x86 with AVX2/FMA; false on aarch64 and older x86).
 bool engram_provider_avx2();
 
