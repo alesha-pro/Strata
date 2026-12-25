@@ -14,9 +14,11 @@
 #ifdef STRATA_HY41_SM86_MOE
 #include "own/hy41_moe.hpp"
 #endif
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <sstream>
 
 namespace strata::hy4_flash::peer {
@@ -294,6 +296,47 @@ template<int R> class Group final : public Team {
                   r.alloc<__half2>(tile*dim/2), r.sent, r.gathered, r.stream,
                   r.alloc<float>(tile*dim), b.error};
         check(cudaDeviceSynchronize(), "EP setup");
+    }
+
+    // One worker per device for fully resident models. Keep both the GGUF
+    // mapping and the rank's staging area alive until the last DMA drains.
+    void upload_resident(int g, size_t total) {
+        select(g);
+        Rank& r = a[g];
+        auto* next = r.alloc<uint8_t>(total);
+        auto* maps = r.alloc<int32_t>(blocks.size()*experts);
+        size_t largest = 0;
+        for (const auto& it : blocks)
+            for (size_t n : it.second.layer.stride)
+                largest = std::max(largest, n*it.second.plan.resident[g]);
+        struct Plane {
+            uint8_t* ptr = nullptr;
+            ~Plane() { if (ptr) cudaFreeHost(ptr); }
+        } plane;
+        check(cudaHostAlloc(&plane.ptr, largest, cudaHostAllocDefault), "EP upload staging");
+        for (auto& it : blocks) {
+            auto& b = it.second;
+            auto& local = b.local[g];
+            const int hot = b.plan.resident[g];
+            local.planes = next;
+            local.hot = group(b.layer, next, hot);
+            local.slots = maps;
+            Map slots;
+            slots.fill(-1);
+            for (int k = 0; k < 3; ++k) {
+                const size_t n = b.layer.stride[k];
+                for (int e = 0; e < experts; ++e) if (b.plan.owner[e] == g) {
+                    slots[e] = b.plan.slot[e];
+                    std::memcpy(plane.ptr + n*slots[e], b.layer.data[k] + n*e, n);
+                }
+                check(cudaMemcpyAsync(next, plane.ptr, n*hot, cudaMemcpyHostToDevice,
+                                      r.stream), "EP resident weights");
+                check(cudaStreamSynchronize(r.stream), "EP upload completion");
+                next += n*hot;
+            }
+            check(cudaMemcpy(maps, slots.data(), sizeof(slots), cudaMemcpyHostToDevice), "EP resident map");
+            maps += experts;
+        }
     }
 
     void upload(Block& b, int g) {
@@ -890,7 +933,22 @@ public:
             cpu_dev = a[0].template alloc<uint16_t>(window*dim);
         }
         for (int g = 0; g < R; ++g) init_rank(g, stage[g]);
-        for (auto& it : blocks) for (int g = 0; g < R; ++g) upload(it.second, g);
+        const auto* parallel = std::getenv("STRATA_HY4_FLASH_EP_UPLOAD");
+        if (parallel && std::atoi(parallel) && std::accumulate(caps.begin(), caps.end(), 0) == experts) {
+            const auto start = std::chrono::steady_clock::now();
+            std::future<void> workers[R];
+            for (int g = 0; g < R; ++g) {
+                const size_t bytes = size_t(caps[g])*stride;
+                workers[g] = std::async(std::launch::async, [this,g,bytes] { upload_resident(g, bytes); });
+                stats.slots += caps[g]*blocks.size();
+                stats.bytes += bytes;
+            }
+            for (auto& w : workers) w.get();
+            const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+            std::fprintf(stderr, "HY4_FLASH_EP_UPLOAD ranks=%d seconds=%.3f\n", R, elapsed.count());
+        } else {
+            for (auto& it : blocks) for (int g = 0; g < R; ++g) upload(it.second, g);
+        }
         std::fprintf(stderr, "HY4_FLASH_EP ranks=%d slots=%d bytes=%zu tp_output=%d cpu=%d tile=%d ordered=%d live_slots=%d\n",
                      R, stats.slots, stats.bytes, int(tp), int(bool(pool)), tile, int(ordered), live_slots);
     }

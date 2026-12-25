@@ -96,6 +96,9 @@ to zero to return to ordinary EP.
   HY4_FLASH_EP_TIMING reports attention and FFN intervals. The project, index,
   KV/attention/value and output intervals are inside attention. Routed time
   includes transport and falls inside the FFN interval. Do not sum them twice.
+- STRATA_HY4_FLASH_EP_UPLOAD=1 loads all-resident models with one host
+  worker and a reusable pinned staging plane per rank. Models with a cold
+  tier keep the serial uploader.
 - STRATA_HY4_FLASH_EP_DSA_STAGE=1 serves tiered sparse prompts directly from
   the recent ring until it wraps. After wrapping, one layer of compressed KV
   is copied to GPU0 for all queries. Budget an extra 672 bytes per reserved
