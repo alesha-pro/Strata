@@ -3211,9 +3211,15 @@ struct Scratch {
     }
 };
 
+// Tiered DSA reserves a gather buffer even for short contexts. Use its
+// physical row count for MLA scratch only. Indexer rows use logical KV.
+int attention_stride(int kv_stride, const KvCache* cache) {
+    return cache ? std::max(kv_stride, cache->dsa_gather_max_rows) : kv_stride;
+}
+
 std::array<std::size_t,Scratch::kCount> prefill_workspace_plan(Gguf& gg, const Geometry& g,
         int nt, int kv_stride, int base_pos, int head_rows, int mmq_slots, bool full_rows, int logit_rows,
-        bool plan_grouped = false) {
+        const KvCache* cache, bool plan_grouped = false) {
     std::array<std::size_t,Scratch::kCount> z{};
     const auto take=[&](int id,std::size_t n){z[id]=std::max(z[id],n);};
     const int d=g.hidden_dim,hc=g.hc_mult,kr=g.kv_lora_rank,qr=g.q_lora_rank,rot=g.rope_dim;
@@ -3241,7 +3247,7 @@ std::array<std::size_t,Scratch::kCount> prefill_workspace_plan(Gguf& gg, const G
         take(Scratch::kAbsorbSc,mla_absorb_scratch_bytes(qh-rot,nt,h));
         take(Scratch::kAbsorbed,4ull*kr*nt*h);
         const int win=l.attention==Attention::Sliding?g.sliding_window:0;
-        take(Scratch::kAttnSc,mla_attention_scratch_bytes(kr,vh,h,nt,kv_stride,sel,false,win));
+        take(Scratch::kAttnSc,mla_attention_scratch_bytes(kr,vh,h,nt,attention_stride(kv_stride, cache),sel,false,win));
         take(Scratch::kKqv,4ull*vh*h*nt);take(Scratch::kOutSc,mla_output_scratch_bytes(d,vh*h,nt));
         if(sel>0 && g.idx_kpool>0){
             const int max_nsel=g.idx_top_k+g.idx_kpool;
@@ -3637,7 +3643,7 @@ int prefill_prompt_chunk(const Geometry& g, ForwardOptions& opt, std::size_t tok
     const auto reserve = opt.dense->bytes ? GiB : 5*GiB;
     const auto spare = outside > reserve ? outside - reserve : 0;
     auto plan = prefill_workspace_plan(gg, g, tile, opt.cache->max_tokens, opt.cache->len,
-        kGemmT, (int)(arena / smallest), true, kGemmT, true);
+        kGemmT, (int)(arena / smallest), true, kGemmT, opt.cache, true);
     plan[Scratch::kPos] = std::max(plan[Scratch::kPos], (std::size_t)opt.cache->max_tokens * 4);
     std::size_t scratch = 0;
     for (auto bytes : plan) scratch += (bytes + 255) & ~std::size_t(255);
@@ -3732,7 +3738,7 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
                 // MTP prefill needs a hidden row per prompt token, including on a later layer.
                 const int head_rows=opt.hidden_all_rows?std::max(nt,kGemmT):kGemmT;
                 plan=prefill_workspace_plan(gg,g,nt,opt.cache->max_tokens,base_pos,head_rows,
-                    (int)(opt.expert_vram_bytes/smallest),true,kGemmT);
+                    (int)(opt.expert_vram_bytes/smallest),true,kGemmT,opt.cache);
                 plan[Scratch::kPos]=std::max(plan[Scratch::kPos],(std::size_t)opt.cache->max_tokens*4);
                 for(auto n:plan)scratch_need+=(n+255)&~std::size_t(255);
                 if (collecting_experts()) layer_need = g_layer_major->super_bytes;
@@ -4054,7 +4060,7 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
         if (!opt.cache) throw std::invalid_argument("EP needs a reserved KV cache");
         const int ctx = opt.cache->max_tokens;
         const int ct = std::min(ctx, prefill_chunk_max());
-        const auto plan = prefill_workspace_plan(file, g, ct, ctx, 0, kGemmT, g.n_experts, false, kGemmT);
+        const auto plan = prefill_workspace_plan(file, g, ct, ctx, 0, kGemmT, g.n_experts, false, kGemmT, opt.cache);
         size_t work = 0;
         for (auto bytes : plan) work += (bytes + 255) & ~size_t(255);
         int64_t heads = 0;
@@ -4696,7 +4702,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if (!wk.persistent_prewarmed) {
             const auto plan = prefill_workspace_plan(gg, g, DenseResidency::Work::kPersistentMaxM, kv_stride,
                                                      base_pos, DenseResidency::Work::kPersistentMaxM, 0, true,
-                                                     DenseResidency::Work::kPersistentMaxM);
+                                                     DenseResidency::Work::kPersistentMaxM, opt.cache);
             for (int i = 0; i < Scratch::kCount; ++i) {
                 if (plan[i] > 0) sc_pool.get(i, plan[i]);
             }
@@ -4921,7 +4927,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             const int head_rows = opt.hidden_all_rows || (opt.hidden_out && !opt.logits_last_only)
                 ? std::max(ct,min_head_rows) : min_head_rows;
             const auto plan=prefill_workspace_plan(gg,g,ct,kv_stride,base_pos,head_rows,slots,
-                                                  layer_major_on() || wk.slices.complete,logit_rows);
+                                                  layer_major_on() || wk.slices.complete,logit_rows,opt.cache);
             // Scratch growth constructs the replacement before freeing the old slot. Account for
             // that transient as well as final growth, rather than silently exceeding the budget.
             std::size_t need=0,overlap=0;
@@ -6143,8 +6149,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                              nt >= 2 && nt <= kGemmT);
         // Sized by the RESERVED context, not by how long the sequence is now: a buffer that grows every
         // token is a buffer that moves, and a captured graph holds the pointer it saw.
-        // Gathered DSA slots can exceed a short reserved context.
-        const int attn_stride = opt.cache ? std::max(kv_stride, opt.cache->dsa_gather_max_rows) : kv_stride;
+        const int attn_stride = attention_stride(kv_stride, opt.cache);
         S at_sc = sc_pool.get(Scratch::kAttnSc,
                               std::max(mla_attention_scratch_bytes(kv_lora, v_head, n_head, nt, attn_stride,
                                                                    max_sel, false, window),
