@@ -313,6 +313,15 @@ __global__ void heads(const unsigned char* weights, const float* x, float* y, in
             int high = (b[128+i*32+l] >> (g*2)) & 3;
             int scale = (signed char)b[192+(k/16)%16];
             f = ((low+16*high-32)*scale)*__half2float(*reinterpret_cast<const half*>(b+208));
+        } else if constexpr (Type == 12) {
+            const unsigned char* b = weights + ((size_t)row*(K/256)+k/256)*144;
+            int j=(k/32)%8;
+            const unsigned char* sc=b+4;
+            int scale=j<4 ? sc[j]&63 : (sc[j+4]&15) | ((sc[j-4]>>6)<<4);
+            int bias=j<4 ? sc[j+4]&63 : (sc[j+4]>>4) | ((sc[j]>>6)<<4);
+            int q=(b[16+32*(j/2)+k%32]>>(4*(j&1)))&15;
+            const half* d=reinterpret_cast<const half*>(b);
+            f=(scale*q)*__half2float(d[0])-bias*__half2float(d[1]);
         } else {
             const unsigned char* b = weights + ((size_t)row*(K/32)+k/32)*34;
             f = (signed char)b[2+k%32]*__half2float(*reinterpret_cast<const half*>(b));
@@ -364,6 +373,7 @@ inline bool product(const void* w, int type, const float* x, float* y, int k, in
     if (!mode || (mode==2 && T<=8) || T<2 || n%16 || !supported()) return false;
     auto p=static_cast<const unsigned char*>(w);
     if (k==512 && type==14) bmm<512,14>(p,x,y,n,H,T,s);
+    else if (k==512 && type==12 && mode==3) bmm<512,12>(p,x,y,n,H,T,s);
     else if (k==512 && type==8) bmm<512,8>(p,x,y,n,H,T,s);
     else if (k==192 && type==8) bmm<192,8>(p,x,y,n,H,T,s);
     else return false;

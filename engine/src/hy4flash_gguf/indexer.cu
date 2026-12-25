@@ -933,7 +933,7 @@ void select_rows(const float* scores, int* cells, int stride, int n_sel, int kp,
         const char* p = std::getenv("STRATA_HY41_SAMPLED_TOPK");
         return p && std::atoi(p) != 0;
     }();
-    auto fn = sample && stride >= 4096 && own::compute_major() >= 8
+    auto fn = sample && stride >= 12288 && own::compute_major() >= 8
             ? select_radix_k<true> : select_radix_k<false>;
     fn<<<tokens, kSelectBlock, 0, stream>>>(scores, cells, stride, n_sel, kp, top, positions, tail);
 }

@@ -34,7 +34,8 @@ template<class F> float us(F fn) {
 static std::mt19937 gen(91);
 static float rnd() { return (int(gen()%255)-127)/128.f; }
 
-static void run(int n,int T,bool sparse,bool q8,bool bench,bool tree=false,bool paged=false) {
+static void run(int n,int T,bool sparse,bool q8,bool bench,bool tree=false,bool paged=false,
+                int window=512,bool gathered=false) {
     int H=sparse?32:64, S=T>32?1:4, L=sparse?n:4096, B=q8?544:1024;
     const int K=std::min(n,2048);
     Buffer<float> qa(H*T*512),qr(H*T*64),part(H*T*S*512),md(H*T*S*2);
@@ -59,7 +60,7 @@ static void run(int n,int T,bool sparse,bool q8,bool bench,bool tree=false,bool 
         }
     }
     for(int t=0;t<T;++t) {
-        qp[t]=n-T+t; lens[t]=qp[t]+1;
+        qp[t]=(gathered ? 0 : n-T)+t; lens[t]=gathered ? n : qp[t]+1;
         for(int k=0;k<K;++k)sel[t*K+k]=k%29==2?-1:int((long long)k*n/K);
     }
     qa.put(); qr.put(); pe.put(); lat.put(); qp.put(); lens.put(); sel.put();
@@ -90,7 +91,7 @@ static void run(int n,int T,bool sparse,bool q8,bool bench,bool tree=false,bool 
     if(q8){a.lat_scales=lat.p+512;a.scale_stride=272;}
     a.pe=pe.p; a.pe_stride=64;
     if(sparse){a.sel=sel.p;a.sel_tok=a.n_sel=K;}
-    else {a.kv_pos_linear=true;a.window=512;a.ring_mask=4095;}
+    else {a.kv_pos_linear=true;a.window=window;a.ring_mask=4095;}
     if(paged) {a.page_table=pages.p;a.page_size=16;a.pt_tok=0;}
     a.part=part.p; a.pmd=md.p; a.n_split=S; a.precision=sk::MlaPrecision::kTcFast;
     auto f=[&](){if(!launch(a,nullptr,tree?masks.p:nullptr))throw std::runtime_error("unexpected fallback");};
@@ -112,7 +113,7 @@ static void run(int n,int T,bool sparse,bool q8,bool bench,bool tree=false,bool 
             for(int i=0;i<512;++i)got[i]+=w*part[(id+s)*512+i];
         }
         double sum=0;
-        for(int j=sparse?0:std::max(0,qp[t]-511);j<(sparse?K:qp[t]+1);++j) {
+        for(int j=sparse?0:std::max(0,qp[t]+1-window);j<(sparse?K:qp[t]+1);++j) {
             int r=sparse?sel[t*K+j]:j&4095;
             if(tree && j>=qp[0]) {
                 int i=t;
@@ -142,19 +143,24 @@ static void run(int n,int T,bool sparse,bool q8,bool bench,bool tree=false,bool 
         }
         kl=std::max(kl,d0/a0+log(b0/a0));
     }
-    printf("n=%d T=%d sparse=%d q8=%d max_abs=%.7g latent_softmax_KL=%.7g\n",n,T,sparse,q8,worst,kl);
+    printf("n=%d T=%d sparse=%d q8=%d window=%d gathered=%d tree=%d max_abs=%.7g latent_softmax_KL=%.7g\n",
+           n,T,sparse,q8,sparse ? 0 : window,gathered,tree,worst,kl);
     if(worst>0.001)throw std::runtime_error("partial mismatch");
 }
 
 static void projection(int K,int type,int T) {
     int N=K==192?512:256,H=2;
-    Buffer<unsigned char> w(H*N*(K/32)*(type==14?210:272)/8);
+    Buffer<unsigned char> w(H*N*(K/32)*(type==14?210:type==12?144:272)/8);
     Buffer<float> x(H*T*K),y(H*T*N);
     for(auto& z:x.h)z=rnd();
     for(auto& z:w.h)z=gen();
-    for(size_t i=0;i<w.h.size();i+=type==14?210:34) {
-        half scale=__float2half(type==14?0.000007f:0.0003f);
+    for(size_t i=0;i<w.h.size();i+=type==14?210:type==12?144:34) {
+        half scale=__float2half(type==14?0.000007f:type==12?0.00003f:0.0003f);
         memcpy(&w[i+(type==14?208:0)],&scale,2);
+        if(type==12) {
+            half dmin=__float2half(0.0002f);
+            memcpy(&w[i+2],&dmin,2);
+        }
     }
     w.put();x.put();
     if(!product(w.p,type,x.p,y.p,K,N,H,T,nullptr))throw std::runtime_error("BMM fallback");
@@ -172,6 +178,15 @@ static void projection(int K,int type,int T) {
                 int low=(b[u*64+j%64]>>(4*(j/64)))&15;
                 int hi=(b[128+u*32+j%32]>>(2*(j/32)))&3;
                 v=(low+16*hi-32)*(signed char)b[192+i%256/16];memcpy(&d,b+208,2);
+            } else if(type==12) {
+                auto b=&w[(i/256)*144];
+                half dm;memcpy(&d,b,2);memcpy(&dm,b+2,2);
+                int group=i%256/32;
+                int sc=group<4?b[4+group]%64:b[8+group]%16+16*(b[group]/64);
+                int mn=group<4?b[8+group]%64:b[8+group]/16+16*(b[4+group]/64);
+                int packed=b[16+(i%256/64)*32+i%32];
+                v=sc*(group%2?packed/16:packed%16);
+                ref-=mn*double(__half2float(dm))*x[(h*T+t)*K+k];
             } else {
                 auto b=&w[(i/32)*34];v=(signed char)b[2+i%32];memcpy(&d,b,2);
             }
@@ -187,7 +202,7 @@ static void projection(int K,int type,int T) {
 int main(int argc,char**) {
     setenv("STRATA_HY41_FLASH_MLA","1",1);
     setenv("STRATA_HY41_FLASH_VERIFY","1",1);
-    setenv("STRATA_HY41_FLASH_BMM","1",1);
+    setenv("STRATA_HY41_FLASH_BMM","3",1);
     if(argc>1) {
         for(int T:{512,128,16,8,1})for(bool sparse:{false,true})run(32768,T,sparse,true,true);
         return 0;
@@ -200,7 +215,10 @@ int main(int argc,char**) {
         run(32768,t,true,true,false);
     }
     run(4102,8,false,true,false,true,true);
+    run(4136,8,false,true,false,false,false,4096);
+    // Pre-filtered physical slots can exceed q_pos, including after a branch.
+    run(4096,8,true,true,false,false,false,0,true);
     for(int T:{2,8,16,129,512,4096}) {
-        projection(192,8,T); projection(512,14,T); projection(512,8,T);
+        projection(192,8,T); projection(512,14,T); projection(512,12,T); projection(512,8,T);
     }
 }
