@@ -1157,7 +1157,12 @@ void ExpertPredictor::process_mailbox_slot(int dst_block, const ExpertNetMailbox
         std::lock_guard<std::mutex> lk(stats_mu_);
         ++stats_.predictions_issued;
     }
-    if (!cfg_.enable_prefetch || !target_.enqueue_dma) return;
+    if (!cfg_.enable_prefetch) return;
+    if (target_.advise) {
+        target_.advise(dst_block, snap);
+        return;
+    }
+    if (!target_.enqueue_dma) return;
 
     int enqueued = 0;
     const int n = std::min(snap.count, kExpertNetMaxTopK);

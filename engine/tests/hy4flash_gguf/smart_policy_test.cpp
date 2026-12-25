@@ -17,6 +17,15 @@ int main() try {
     }
     int32_t ids[16];
     std::iota(ids,ids+16,4);
+    Hints hints;
+    const int32_t predicted[]={512,-1,4,511,19};
+    const float scores[]={1,1,0.1f,1,0.9f};
+    hints.publish(predicted,scores,5,6,0.15f);
+    const auto word=hints.take();
+    check(!hints.take() && Hints::contains(word,511) && !Hints::contains(word,4));
+    Policy guided(5,50,profile[1]);
+    check(!guided.observe(ids,16,true,2,word).encode()); // no speculative count
+    check(guided.observe(ids,16,true,2,word).incoming==19); // 511 never routed
     Policy p(5,50,profile[1]);
     check(p.size()==4 && p.capacity()==4 && p.pinned()==2);
     check(!p.observe(ids,16,true,2).encode());

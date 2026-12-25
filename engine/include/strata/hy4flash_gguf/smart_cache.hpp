@@ -23,7 +23,10 @@ struct Weights {
 };
 // Called on model load, before READY, so pinning does not delay the first decode row.
 void lock_planes(std::vector<Weights>& layers);
+struct Hints;
 struct Config {
+    std::shared_ptr<Hints[]> hints;
+    int hint_blocks=0;
     int pin_pct=50, min_picks=2, moves=8;
     int peer=-1;
     size_t peer_bytes=0;

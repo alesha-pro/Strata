@@ -4,6 +4,7 @@
 #include "strata/hy4flash_gguf/expert_heat.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <istream>
 #include <numeric>
@@ -16,6 +17,25 @@ namespace strata::hy4_flash::smart {
 constexpr int experts = 512;
 using Counts = std::array<uint64_t, experts>;
 using Slots = std::array<int16_t, experts>;
+
+// One atomic word per layer. Pack up to six IDs (+1, so zero is empty).
+// Late hints may affect the next tie. They never touch the live slot map.
+struct Hints {
+    std::atomic<uint64_t> word{0};
+    void publish(const int32_t* ids, const float* probs, int n, int limit, float threshold) {
+        uint64_t value=0;
+        for (int i=0, used=0; i<n && used<std::min(limit,6); ++i) {
+            if (ids[i]>=0 && ids[i]<experts && probs[i]>=threshold)
+                value |= uint64_t(ids[i]+1) << (10*used++);
+        }
+        word.store(value,std::memory_order_relaxed);
+    }
+    uint64_t take() { return word.exchange(0,std::memory_order_relaxed); }
+    static bool contains(uint64_t value,int id) {
+        for (;value;value>>=10) if (int(value&1023)==id+1) return true;
+        return false;
+    }
+};
 
 // W05: GGUF block number, expert ID, number of answer picks. Allow
 // concatenating profiles from different workloads. Reject bad/truncated rows.
@@ -78,7 +98,7 @@ public:
 
     // Each token contributes at most one observation per expert. Current
     // misses ALWAYS run on CPU. Spend a copy only on likely future reuse.
-    Patch observe(const int32_t* ids, int n, bool admit, int min_picks) {
+    Patch observe(const int32_t* ids, int n, bool admit, int min_picks, uint64_t hints=0) {
         if (n<=0 || n%16 || n>128) throw std::invalid_argument("invalid smart window");
         heat_.advance_tokens(n/16);
         int best=-1;
@@ -87,7 +107,12 @@ public:
             const int e=ids[i];
             if (e<0 || e>=experts) throw std::runtime_error("bad smart route");
             heat_.observe(e);
-            if (slot_[e]<0 && heat_.score(e)>most) { most=heat_.score(e); best=e; }
+            if (slot_[e]>=0) continue;
+            const auto score=heat_.score(e);
+            if (score>most || (hints && score==most && Hints::contains(hints,e) && !Hints::contains(hints,best))) {
+                most=score;
+                best=e;
+            }
         }
         if (!admit || busy() || best<0 || most<min_picks || pinned_==capacity_) return {};
         int pos=size_, victim=-1;

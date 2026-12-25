@@ -132,6 +132,8 @@ struct PrefetchTarget {
     std::function<std::size_t(int block, int expert, float prob, void* dma_stream, void* done_event)> enqueue_dma;
     // Optional notification when a prefetched expert's DMA event completes.
     std::function<void(int block, int expert)> on_landed;
+    // A cache with its own DMA lane can consume the ranked snapshot instead.
+    std::function<void(int block, const ExpertNetMailboxSlot&)> advise;
 };
 
 // Resident GPU model for Variant A (Cross-Layer Low-Rank MLP) and Variant B (SpecDec Union).

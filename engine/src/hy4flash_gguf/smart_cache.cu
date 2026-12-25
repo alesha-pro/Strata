@@ -221,6 +221,7 @@ struct SmartExpertCache::Impl {
     mutable std::mutex mutex;
     std::string error;
     Stats stats;
+    uint64_t hinted_layers=0, hinted_moves=0;
     bool initialized=false;
 
     Impl(CpuExperts& executor, const Config& config):cpu(executor),cfg(config) {}
@@ -241,6 +242,9 @@ struct SmartExpertCache::Impl {
             if (!f) std::fprintf(stderr,"HY4_FLASH_SMART_ERROR cannot save answer profile\n");
         }
         const auto& a=stats;
+        if (cfg.hints)
+            std::fprintf(stderr,"HY4_FLASH_SMART_HINTS layers=%llu matched_moves=%llu\n",
+                         (unsigned long long)hinted_layers,(unsigned long long)hinted_moves);
         std::fprintf(stderr,"HY4_FLASH_SMART_STATS layers=%llu picks=%llu hits=%llu pinned=%llu peer=%llu"
             " cpu_unique=%llu compute_ms=%.3f return_bytes=%llu scheduled=%llu committed=%llu evictions=%llu"
             " dma_bytes=%llu seed_bytes=%llu\n",
@@ -450,7 +454,12 @@ struct SmartExpertCache::Impl {
             if (!l.ordinal) ++round;
             const int quota=std::min(count,cfg.moves*nt);
             const bool admit=!cfg.freeze && (l.ordinal+round*quota)%count < unsigned(quota);
-            const auto move=policy.observe(f.ids,picks,admit,cfg.min_picks);
+            const uint64_t hints=cfg.hints && b<cfg.hint_blocks ? cfg.hints[b].take() : 0;
+            const auto move=policy.observe(f.ids,picks,admit,cfg.min_picks,hints);
+            if (hints) {
+                ++hinted_layers;
+                hinted_moves+=move.incoming>=0 && Hints::contains(hints,move.incoming);
+            }
             if (move.incoming>=0) (l.peer?peer:primary).push({&l,move});
             int jobs=0;
             uint64_t ns=0;

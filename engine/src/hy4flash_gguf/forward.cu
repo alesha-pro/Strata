@@ -950,6 +950,7 @@ struct ExpertSlices {
         uint64_t stamp = 0;
     };
     std::unique_ptr<strata::moe::ExpertPredictor> expert_net;
+    std::shared_ptr<smart::Hints[]> smart_hints;
     mutable std::mutex pf_mu;
     std::vector<PrefetchSlotEntry> pf_ring;
     uint64_t pf_stamp = 0;
@@ -1092,6 +1093,15 @@ struct ExpertSlices {
             }
             return total_b;
         };
+        if (smart::enabled()) {
+            const int blocks=int(pool_of.size());
+            smart_hints.reset(new smart::Hints[blocks]);
+            tgt.advise=[h=smart_hints,blocks,cfg](int b, const strata::moe::ExpertNetMailboxSlot& s) {
+                if (b>=0 && b<blocks)
+                    h[b].publish(s.ids,s.probs,std::min(s.count,strata::moe::kExpertNetMaxTopK),
+                                 cfg.max_prefetch_per_layer,cfg.prob_threshold);
+            };
+        }
         if (!pred->start_prefetch_worker(std::move(tgt), perr)) {
             std::fprintf(stderr, "HY4_FLASH_EXPERTNET worker failed: %s\n", perr.c_str());
             return true;
@@ -2002,6 +2012,8 @@ struct ExpertSlices {
             return false;
         }
         auto cfg=smart::config_from_env();
+        cfg.hints=smart_hints;
+        cfg.hint_blocks=int(pool_of.size());
         if (!prepare_smart_host(file,g,cfg.locked_ram,err)) return false;
         for (const auto& w:smart_host) if (w.block>=int(pool_of.size()) || pool_of[w.block]<0) {
             err="smart cache cannot cover this expert layout"; return false;
