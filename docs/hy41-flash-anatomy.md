@@ -225,6 +225,23 @@ full-context caches. Keep scratch and rollback of unverified positions separate.
 | Vision blocks, 27 x 16 | 16 heads; two layer norms with biases [1152]; Q/K/V/O [1152,1152] + bias [1152]; dense_h_to_4h [4304,1152] + bias [4304], dense_4h_to_h [1152,4304] + bias [1152] |
 | Projector, 6 | vit.perceive.image_newline [3072], norm [1152], proj weights [4608,1152,2,2] and [3072,4608,1,1] with biases [4608] and [3072]. Vision not in the text-only budget |
 
+### BF16 draft source for the K=7 packer
+
+The [Tencent index](https://huggingface.co/tencent/Hy4.1-flash/blob/e08355106a4203e212bc512c809912a28d2509ff/model.safetensors.index.json)
+maps every `model.dfly_layers.*` key to just
+[model-00132-of-00132.safetensors](https://huggingface.co/tencent/Hy4.1-flash/blob/e08355106a4203e212bc512c809912a28d2509ff/model-00132-of-00132.safetensors).
+That shard contains only the 91 BF16 tensors: 5 x 15 layer tensors, 6
+fusion, 7 correction, 2 confidence and 1 final norm. The payload is
+1,704,230,480 bytes (852,115,240 parameters); the file is 1,704,241,544
+bytes. Expected SHA-256:
+`0017e72ef2670e5b4ac205c8d5538b6ee4c6bd1ae5e94fc5c83c0fb61197e172`.
+
+Use that file directly for conversion. No other Tencent shards are needed
+to extract the draft weights. Inference still needs the target embedding,
+LM head, KV and selected indices. The BF16 shard is not interchangeable
+with a 96-tensor converted pack. No checked AngelSlim or Maya GGUF has
+the five DFly layers. Neither SPARK nor a NextN block supplies them.
+
 ## Physical formats and working set
 
 Values in GiB from GGUF block lengths, not unpacked allocations. Fixed is
@@ -247,6 +264,9 @@ Q3_K uses type 12 gate/up on 1..6,9..11,13..15,17,20,23,27,32,33,36.
 Q4_K_M uses type 14 down on 1..4,7,10,13,16,19,22,25,28,31,34,37..41.
 All four Angel split tables share LFS SHA-256
 `653156720fd560fea0f2c9b9cd5d25bef4b6946008d8624709e88bd3ad693ae3`.
+Complete pack bytes including the second shard and, for Maya, the sidecar:
+IQ2_AH 134,996,272,864; Q3_K 155,371,005,664; Maya S 117,651,385,120;
+Maya M 133,072,441,120. Two Maya trunks can share one table and scale file.
 Plan by actual GGML types, not the label. NVFP4 on sm_86 needs a suitable
 unpack/kernel path; its file size is not evidence of a speed advantage.
 
@@ -413,10 +433,11 @@ does not compare two engines. No GPU was used.
 - **SSD2:** under `/mnt/ssd2/models/hy4.1-flash/`, Maya trunk in
   `peasantsmith/Maya-S/`, Q3_K shard 1 in `AngelSlim/`.
 - **NVMe2:** under `/mnt/nvme2/models/hy4.1-flash/`, shared Maya table
-  and scales in `peasantsmith/Engram/`, AngelSlim Q3_K shard 2 and the
-  single-file SPARK in `AngelSlim/`. These files carry the randomly
-  addressed table. The three selected packs total 435,532,168,128 bytes
-  (405.62 GiB); no second Maya trunk or additional IQ2_AH download.
+  and scales in `peasantsmith/Engram/`, Q3_K shard 2 in `AngelSlim/`, and
+  only Tencent shard 132 in `tencent/DFly2.1/` for the hot drafter. Maya S,
+  Q3_K and this BF16 shard total 274,726,632,328 bytes (255.86 GiB).
+  SPARK transfer was cancelled; only its header sample is retained.
+  No second Maya trunk or additional IQ2_AH download.
 - **Verification:** `/mnt/nvme/projects/model-downloads/runs/20261225T111943Z-cd0564e9/w01.log`.
   Only a `verified` entry means full SHA-256 passed. For the first
   verified set, a single bounded CPU run writes `parity.log` in the run
