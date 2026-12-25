@@ -2813,7 +2813,10 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     int32_t* ids = w.collect ? w.collect->ids : (int32_t*) take((std::size_t) k * n_tok * sizeof(int32_t));
     int32_t* slots = (int32_t*) take((std::size_t) k * n_tok * sizeof(int32_t));
     float* rw = w.collect ? w.collect->weights : (float*) take((std::size_t) k * n_tok * f);
-    float* routed_in = (float*) take((std::size_t) expert_dim * n_tok * f);
+    // Write each routed projection at its final offset. Peers pack this
+    // FP32 image in the grouped launch, once per rank and superchunk.
+    float* routed_in = w.team && w.collect ? static_cast<float*>(w.collect->input) :
+        (float*) take((std::size_t) expert_dim * n_tok * f);
     // Match latent_moe_scratch_bytes(..., collect=true) in forward.cu.
     // A peer team owns its parts and expert workspace on each device.
     // Advancing past a second copy here moves latent beyond the allocation.
@@ -3045,11 +3048,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
 
     if (w.collect) {
         if (w.team) {
-            // Team::moe takes FP32 rows and packs once on each rank.
-            if (cudaMemcpyAsync(w.collect->input,routed_in,4ull*expert_dim*n_tok,cudaMemcpyDeviceToDevice,
-                                static_cast<cudaStream_t>(stream))!=cudaSuccess)
-                throw std::runtime_error("EP: cannot collect routed inputs");
-            shared_expert(stream,q8_sh);
+            shared_expert(stream, q8_sh);
             return;
         }
         // One rounded row per token, not one per (token, pick). The expert pass

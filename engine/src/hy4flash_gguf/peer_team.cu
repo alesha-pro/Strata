@@ -25,7 +25,7 @@
 
 namespace strata::hy4_flash::peer {
 namespace {
-constexpr int max_tile = 4096, fallback_tile = 256, window = 9;
+constexpr int max_tile = 8192, fallback_tile = 256, window = 9;
 
 bool use_sm86(const Layer& l) {
 #ifdef STRATA_HY41_SM86_MOE
@@ -113,7 +113,7 @@ struct Rank : Arena {
     std::map<int, char*> head_weights;
     std::pair<char*, size_t> head_work{}, head_kv{};
     cudaEvent_t sent{}, gathered{};
-    cudaStream_t copy{};
+    cudaStream_t copy{}, peer_copy{};
     cudaEvent_t staged{}, consumed{};
     int pending = -1;
 #ifdef STRATA_HY41_SM86_MOE
@@ -131,6 +131,10 @@ struct Rank : Arena {
         if (copy) {
             cudaStreamSynchronize(copy);
             cudaStreamDestroy(copy);
+        }
+        if (peer_copy) {
+            cudaStreamSynchronize(peer_copy);
+            cudaStreamDestroy(peer_copy);
         }
         if (staged) cudaEventDestroy(staged);
         if (consumed) cudaEventDestroy(consumed);
@@ -307,6 +311,11 @@ template<int R> class Group final : public Team {
         }
         check(cudaEventCreateWithFlags(&r.sent, cudaEventDisableTiming), "scatter event");
         check(cudaEventCreateWithFlags(&r.gathered, cudaEventDisableTiming), "gather event");
+        if (g && root) {
+            const char* v = std::getenv("STRATA_HY4_FLASH_EP_DMA");
+            if (v && std::atoi(v))
+                check(cudaStreamCreateWithFlags(&r.peer_copy, cudaStreamNonBlocking), "EP peer DMA stream");
+        }
         dma[g] = {r.alloc<__half2>(tile*dim/2), r.alloc<__half2>(tile*dim/2),
                   r.alloc<__half2>(tile*dim/2), r.sent, r.gathered, r.stream,
                   r.alloc<float>(tile*dim), b.error};
@@ -734,17 +743,19 @@ template<int R> class Group final : public Team {
         return true;
     }
 
-    void fork(cudaStream_t main) {
+    void fork(cudaStream_t main, bool packet = false) {
         check(cudaEventRecord(a[0].ready, main), "publish inputs");
         for (int g = 0; g < R; ++g) {
             select(g);
-            check(cudaStreamWaitEvent(a[g].stream, a[0].ready, 0), "wait inputs");
+            auto s = packet && a[g].peer_copy ? a[g].peer_copy : a[g].stream;
+            check(cudaStreamWaitEvent(s, a[0].ready, 0), "wait inputs");
         }
     }
-    void join(cudaStream_t main) {
+    void join(cudaStream_t main, bool packet = false) {
         for (int g = 0; g < R; ++g) {
             select(g);
-            check(cudaEventRecord(a[g].done, a[g].stream), "rank done");
+            auto s = packet && a[g].peer_copy ? a[g].peer_copy : a[g].stream;
+            check(cudaEventRecord(a[g].done, s), "rank done");
         }
         select(0);
         for (auto& r : a) check(cudaStreamWaitEvent(main, r.done, 0), "rank join");
@@ -788,7 +799,7 @@ template<int R> class Group final : public Team {
                 publish<1><<<(m*dim/4+255)/256,256,0,main>>>(first,x,ids,weights,m);
                 check(cudaPeekAtLastError(), "EP prompt packet");
             }
-            fork(main);
+            fork(main, root);
         }
         else {
             if (profile::active)
@@ -814,7 +825,11 @@ template<int R> class Group final : public Team {
             if (prompt && !base && !mapped) stage(b, g);
             if (prompt && root) {
                 if (g) check(cudaMemcpyPeerAsync(r.ids, g, a[0].ids, 0,
-                    (2*tile*picks + m*dim)*sizeof(float), s), "EP prompt DMA");
+                    (2*tile*picks + m*dim)*sizeof(float), r.peer_copy ? r.peer_copy : s), "EP prompt DMA");
+                if (r.peer_copy) {
+                    check(cudaEventRecord(r.sent, r.peer_copy), "EP prompt DMA complete");
+                    check(cudaStreamWaitEvent(s, r.sent, 0), "EP local rows ready");
+                }
             } else if (prompt) {
                 check(cudaMemcpyAsync(r.ids, ids, count*4, cudaMemcpyDefault, s), "EP ids");
                 check(cudaMemcpyAsync(r.weights, weights, count*4, cudaMemcpyDefault, s), "EP weights");
@@ -861,9 +876,14 @@ template<int R> class Group final : public Team {
                 profile::start("moe_gemm_gpu", s);
             if (prompt || whole_pass) {
                 product();
-                if (prompt && root && g)
+                if (prompt && root && g) {
+                    if (r.peer_copy) {
+                        check(cudaEventRecord(r.gathered, s), "EP local product complete");
+                        check(cudaStreamWaitEvent(r.peer_copy, r.gathered, 0), "EP return ready");
+                    }
                     check(cudaMemcpyPeerAsync(gathered+(g-1)*tile*dim, 0, dma[g].x, g,
-                                              m*dim*sizeof(float), s), "EP return DMA");
+                                              m*dim*sizeof(float), r.peer_copy ? r.peer_copy : s), "EP return DMA");
+                }
             }
             else {
                 // Only stable per-rank inputs, slots and workspaces are captured.
@@ -904,7 +924,7 @@ template<int R> class Group final : public Team {
         }
 #endif
         if (prompt && root) {
-            join(main);
+            join(main, true);
             gathered_root<R><<<m*dim/threads,threads,0,main>>>(dma[0].x, gathered, latent,
                                                                tile*dim, m*dim, box[0].error);
             check(cudaPeekAtLastError(), "EP prompt FP32 reduction");

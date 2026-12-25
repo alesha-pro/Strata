@@ -4435,7 +4435,9 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
         work += mat_ctx_plan_bytes(ct, widest, elems);
         std::fprintf(stderr, "HY4_FLASH_EP_WORKSPACE chunk=%d context=%d bytes=%zu\n", ct, ctx, work);
         try {
-            auto team = peer::Team::create(ranks, layers, opt.expert_vram_bytes, reserve, ct, work);
+            const int expert_rows = expert_major_on() && !peer::canonical_prompt() ?
+                std::min(ctx, prefill_chunk_max()) : ct;
+            auto team = peer::Team::create(ranks, layers, opt.expert_vram_bytes, reserve, expert_rows, work);
             const auto stats = team->finish();
             res.peer_ranks = ranks;
             res.peer_full = size_t(stats.slots) == layers.size()*512;
@@ -4668,7 +4670,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                      const ForwardOptions& opt) try {
     // A capture is only ever valid after a pass that finished; every early return below leaves it false.
     if (opt.dfly != nullptr) opt.dfly->valid = false;
-    const bool allow_borrow = prefill_borrow_on() && !opt.resident_experts &&
+    const bool allow_borrow = !(opt.dense && opt.dense->peer_ranks) && prefill_borrow_on() && !opt.resident_experts &&
         !(opt.want_logits && !opt.logits_last_only && !g_layer_major && tokens.size() <= 512);
     if (expert_major_on() && auto_chunk_on()) {
         err="expert-major requires a fixed attention tile, not PREFILL_CHUNK=auto";return false;
@@ -7144,7 +7146,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             // During attention, the routed FP32 output arena is dead until the
             // last tile of this layer. Stage one layer there so sparse MMA
             // never rereads selected keys over PCIe for each query and head.
-            if (collecting_experts() && opt.cache->is_dsa_tiered(il)) {
+            if (collecting_experts() && !wk.team && opt.cache->is_dsa_tiered(il)) {
                 auto& lm = *g_layer_major;
                 const auto& c = *opt.cache;
                 const auto lat = kv_cache_lat_row_bytes(kv_lora, keys_format);
@@ -7628,9 +7630,13 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     return false;
                 }
                 const int at = (int)(lm.state_offset / (n_embd * hc));
+                if (bool(block.peer_stage) != bool(wk.team)) {
+                    err = "expert-major: peer team changed during prefill";
+                    return false;
+                }
+                mw.team = wk.team.get();
                 tile = block.view(at);
                 mw.collect = &tile;
-                mw.team=wk.team.get();
                 if (cudaMemcpyAsync(block.post + (std::size_t)at * hc, post.p, 4ull * nt * hc,
                                     cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
                     err="expert-major: HC post staging failed";return false;
@@ -7799,11 +7805,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     slices.prefill_first(il,block.histogram(nt,stream),stream,false);
                 }
                 if (!pending_experts) {
-                    if (wk.team) {
-                        // One call spans the layer. Team::moe keeps a cold
-                        // plane across its internal rank-sized compute tiles.
-                        wk.team->moe(il,static_cast<float*>(block.input),block.ids,block.weights,
-                                     block.latent,block.tokens,stream,nullptr);
+                    if (block.peer_stage) {
+                        if (block.profile) block.profile->experts.mark(stream);
+                        mw.team->moe(il, static_cast<float*>(block.input), block.ids, block.weights,
+                                     block.latent, block.tokens, stream);
+                        if (block.profile) block.profile->experts.mark(stream);
                     } else {
                         const int batch = expert_major_width();
                         if (!slices.complete && !slices.prefill_ring_open(2 * batch, n_expert, err)) return false;
