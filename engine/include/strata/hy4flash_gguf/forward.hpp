@@ -128,6 +128,7 @@ struct ForwardOptions {
     bool exact_columns = false;
     const Hooks* hooks = nullptr;
     bool host_reference = false;
+    const uint16_t* engram_scales = nullptr; // borrowed host BF16, one per global FP8 row
 };
 
 /// Preload the ordinary host copy or seed the bounded GPU/RAM pools before the first request.

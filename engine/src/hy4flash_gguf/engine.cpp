@@ -683,6 +683,26 @@ int run_impl(int argc, char** argv) {
         return 2;
     }
 
+    std::vector<uint16_t> engram_scales;
+    if (const char* scale_file = flag_value(argc, argv, "--hy41-scales")) {
+        if (!direct || g.engram_table_type != 43) {
+            std::fprintf(stderr, "hy4_flash: --hy41-scales needs --hy41-direct and FP8 Engram\n");
+            return 2;
+        }
+        std::ifstream in(scale_file, std::ios::binary | std::ios::ate);
+        if (!in || in.tellg() != std::streamoff(g.engram_total_rows * sizeof(uint16_t))) {
+            std::fprintf(stderr, "hy4_flash: expected one BF16 scale for every Engram row\n");
+            return 2;
+        }
+        engram_scales.resize(g.engram_total_rows);
+        in.seekg(0);
+        if (!in.read(reinterpret_cast<char*>(engram_scales.data()), engram_scales.size() * sizeof(uint16_t))) {
+            std::fprintf(stderr, "hy4_flash: short read on Engram scales\n");
+            return 2;
+        }
+        fo.engram_scales = engram_scales.data();
+        std::fprintf(stderr, "HY41_ENGRAM_SCALES rows=%zu format=BF16\n", engram_scales.size());
+    }
     // Check the pack against the GGUF before loading weights.
     const char* pack = flag_value(argc, argv, "--pack");
     if (direct && pack) {

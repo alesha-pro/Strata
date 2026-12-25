@@ -4178,6 +4178,14 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     jobs.push_back({il, t, c, ids[(std::size_t) (t * columns + c)]});
         }
         if (!ids_ok) return false;
+        if (opt.engram_scales) {
+            for (const auto& j : jobs) {
+                if (uint64_t(j.id) >= g.engram_total_rows) {
+                    err = "Engram scale row outside table";
+                    return false;
+                }
+            }
+        }
         const auto t_pf = std::chrono::steady_clock::now();
         std::atomic<bool> failed{false};
         // One row's 102 bytes -> `head_dim` floats, wherever the bytes came from.
@@ -4185,8 +4193,15 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             const Job& j = jobs[i];
             float* dst = engram_rows[(std::size_t) j.il].data() +
                 (std::size_t) (j.t * columns + j.c) * head_dim;
-            if (table->type == 43) dequant_f8_e4m3_row(src, head_dim, dst);
-            else dequant_q8_0_row(src, head_dim, dst);
+            if (table->type == 43) {
+                dequant_f8_e4m3_row(src, head_dim, dst);
+                if (opt.engram_scales) {
+                    const uint32_t bits = uint32_t(opt.engram_scales[j.id]) << 16;
+                    float scale;
+                    std::memcpy(&scale, &bits, sizeof(scale));
+                    for (int c = 0; c < head_dim; ++c) dst[c] *= scale;
+                }
+            } else dequant_q8_0_row(src, head_dim, dst);
         };
 
         // Use the persistent direct-I/O row reader.
