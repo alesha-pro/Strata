@@ -183,6 +183,16 @@ bool enabled() {
     return on;
 }
 
+bool uses_q8_1(int gu, int down) {
+#ifdef STRATA_HY41_SM86_MOE
+    return sm86::bytes(gu) && sm86::bytes(down);
+#else
+    (void)gu;
+    (void)down;
+    return false;
+#endif
+}
+
 Config config_from_env() {
     Config c;
     c.pin_pct=option("STRATA_HY4_FLASH_SMART_PIN_PCT",c.pin_pct,100);
@@ -322,7 +332,7 @@ struct SmartExpertCache::Impl {
         if (cfg.locked_ram && !std::all_of(src.begin(),src.end(),[](const Weights& w){return bool(w.locked);}))
             lock_planes(src);
         uint8_t* ptr=primary.arena;
-        int pinned=0, resident=0, capacity=0;
+        int pinned=0, resident=0, capacity=0, q8_layers=0;
         for (int i=0;i<count;++i) {
             const auto& w=src[i];
             const bool remote=i>=split;
@@ -331,6 +341,8 @@ struct SmartExpertCache::Impl {
             const int n=remote?remote_slots:local_slots;
             auto& l=layers[w.block];
             l=std::make_unique<Layer>(w,i,remote,n,ptr,profile[w.block],cfg.pin_pct);
+            l->host.fmt.q8_1=uses_q8_1(w.fmt.gu_type,w.fmt.d_type);
+            q8_layers+=l->host.fmt.q8_1;
             ptr+=n*w.fmt.bytes;
             const auto& policy=l->policy;
             pinned+=policy.pinned();
@@ -352,10 +364,10 @@ struct SmartExpertCache::Impl {
         service=std::thread([this]{serve();});
         initialized=true;
         std::fprintf(stderr,"HY4_FLASH_SMART_INIT primary_layers=%d peer_layers=%d primary_slots=%d peer_slots=%d"
-            " primary_bytes=%zu peer_bytes=%zu capacity=%d resident=%d pinned=%d moves=%d min_picks=%d freeze=%d host=%s\n",
+            " primary_bytes=%zu peer_bytes=%zu capacity=%d resident=%d pinned=%d moves=%d min_picks=%d freeze=%d host=%s q8_1_layers=%d\n",
             split,count-split,local_slots,remote_slots,local_slots*a,size_t(stats.peer_bytes),
             capacity,resident,pinned,cfg.moves,cfg.min_picks,int(cfg.freeze),
-            cfg.locked_ram?"mlock":cfg.pinned_source?"registered":"staged");
+            cfg.locked_ram?"mlock":cfg.pinned_source?"registered":"staged",q8_layers);
     }
     void dma_loop(Engine& e) try {
         cuda_ok(cudaSetDevice(e.device));

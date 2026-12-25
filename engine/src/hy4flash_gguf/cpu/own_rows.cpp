@@ -5,6 +5,7 @@
 // header's comment must be executed as written, so that every tier gives the same bits.  Every fused multiply-add the
 // contract names is an explicit std::fmaf.
 #include "strata/hy4flash_gguf/cpu/own_rows.hpp"
+#include "strata/quant/fp16.hpp"
 
 #include "own/act_format.hpp"
 #include "own/lowbit.hpp"
@@ -92,8 +93,9 @@ inline float butterfly32(float* v) {
 
 // Rule E (own/act_format.hpp, quantize_act_block) with one guard: a block whose largest magnitude is below 1e-30 is
 // flushed to d = 0, s = 0 and all integers 0 (127 / amax would overflow float32 for amax < 3.7e-37 and give NaN
-// integers; the flushed values are below 1e-30 in absolute terms).  For every other block the result is bit for bit
-// quantize_act_block's.  THE ONE PLACE the scalar tier forms s: s = d * float(sum of the rounded integers).
+// integers; the flushed values are below 1e-30 in absolute terms). The Q8_1 variant
+// instead rounds codes to nearest even, then rounds d and s independently to half.
+template<bool Q81>
 void quant_scalar(const float* x, std::int64_t k, void* out) {
     ActBlock* o = static_cast<ActBlock*>(out);
     for (std::int64_t b = 0; b < k / 32; ++b) {
@@ -104,7 +106,7 @@ void quant_scalar(const float* x, std::int64_t k, void* out) {
             const float id = 127.0f / amax;
             int sum_q = 0;
             for (int i = 0; i < 32; ++i) {
-                float r = own::round_half_away(xb[i] * id);
+                float r = Q81 ? std::nearbyint(xb[i] * id) : own::round_half_away(xb[i] * id);
                 if (r > 127.0f) r = 127.0f;
                 if (r < -127.0f) r = -127.0f;
                 o[b].q[i] = static_cast<std::int8_t>(r);
@@ -112,6 +114,10 @@ void quant_scalar(const float* x, std::int64_t k, void* out) {
             }
             o[b].d = amax / 127.0f;
             o[b].s = o[b].d * static_cast<float>(sum_q);
+            if constexpr (Q81) {
+                o[b].d = quant::fp16_to_fp32(quant::fp32_to_fp16(o[b].d));
+                o[b].s = quant::fp16_to_fp32(quant::fp32_to_fp16(o[b].s));
+            }
         } else {
             for (int i = 0; i < 32; ++i) o[b].q[i] = 0;
             o[b].d = 0.0f;
@@ -283,7 +289,7 @@ void lowbit_scalar(const uint8_t* w, size_t stride, int64_t k, const void* const
     }
 }
 
-const Kernels g_scalar = {Tier::Scalar, "scalar", quant_scalar, q4k_rows_scalar, q6k_rows_scalar, q8_0_rows_scalar};
+const Kernels g_scalar = {Tier::Scalar, "scalar", quant_scalar<false>, q4k_rows_scalar, q6k_rows_scalar, q8_0_rows_scalar};
 
 #if defined(STRATA_OWN_ROWS_X86)
 struct CpuFeatures {
@@ -340,6 +346,13 @@ const CpuFeatures& features() {
 #endif
 
 }  // namespace
+
+void quant_q8_1(const float* x, std::int64_t k, void* out) {
+#if defined(STRATA_OWN_ROWS_X86)
+    if (best().tier != Tier::Scalar) return quant_q8_1_avx2(x, k, out);
+#endif
+    quant_scalar<true>(x, k, out);
+}
 
 DotRowsFn Kernels::for_type(int type) const {
     if (!type_supported(type)) return nullptr;

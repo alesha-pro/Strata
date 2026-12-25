@@ -37,6 +37,7 @@ int main(int argc, char** argv) try {
     std::string why;
     smart::Weights l;
     require(CpuExperts::make_format(gu,down,K,K,10,l.fmt,why),"unsupported format");
+    l.fmt.q8_1=smart::uses_q8_1(gu,down);
     const auto& f=l.fmt;
     std::vector<uint8_t> sample(f.bytes);
     if (argc>1) {
@@ -124,7 +125,8 @@ int main(int argc, char** argv) try {
                             err+=d*d; norm+=expected*expected;
                         }
                         const double rel=std::sqrt(err/std::max(1.e-20,norm));
-                        if (!(rel<SMART_TEST_TOL)) {
+                        // Both products now share the CPU's activation contract.
+                        if (!(rel<0.002)) {
                             std::fprintf(stderr,"bad merge: M=%d phase=%d replay=%d block=%d rel_L2=%g\n",m,phase,it,b+1,rel);
                             throw std::runtime_error("weighted result drift");
                         }

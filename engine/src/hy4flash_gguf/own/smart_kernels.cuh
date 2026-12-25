@@ -180,7 +180,7 @@ static size_t workspace_bytes() {
 static void hot(const ExpertGroup& p, int gu, int down, float clamp, Work* work,
                 const float* input, const int32_t* ids, const int32_t* index, float* parts, int nt, cudaStream_t s) {
 #ifdef STRATA_HY41_SM86_MOE
-    if (sm86::bytes(gu) && sm86::bytes(down)) {
+    if (uses_q8_1(gu,down)) {
         auto group=p;
         group.index=index;
         sm86::run(group,gu,down,input,ids,nullptr,parts,nt,clamp,work+1,s);

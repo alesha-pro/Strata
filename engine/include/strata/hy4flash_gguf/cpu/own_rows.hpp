@@ -69,6 +69,10 @@ const Kernels& kernels(Tier tier);
 /// The fastest available tier, or the one STRATA_HY4_FLASH_CPU_TIER names (scalar | avx2 | vnni) when it is available.
 const Kernels& best();
 
+/// Q8_1 for the sm86 split. Nearest-even codes, FP16 scale and scaled sum.
+/// Widen those two halves once per 32 activations, not in each dot product.
+void quant_q8_1(const float* x, std::int64_t k, void* out);
+
 /// binary16 -> binary32, exact (subnormals included).
 float half_to_float(std::uint16_t h);
 
@@ -76,6 +80,7 @@ float half_to_float(std::uint16_t h);
 const Kernels& scalar_kernels();
 #if defined(STRATA_OWN_ROWS_X86)   // set by cmake/hy4_flash_gguf.cmake for x86-64 builds
 const Kernels& avx2_kernels();
+void quant_q8_1_avx2(const float* x, std::int64_t k, void* out);
 DotRowsFn lowbit_avx2(int type);
 bool weighted_half_avx2(const float* parts, const float* weights, uint32_t mask, int dim, uint16_t* sums);
 const Kernels& vnni_kernels();

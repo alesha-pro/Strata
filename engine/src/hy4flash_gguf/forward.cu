@@ -1718,7 +1718,7 @@ struct ExpertSlices {
         cpu_experts = std::make_unique<CpuExperts>(workers,smart::enabled());
         cpu_cost.on = cpu_split == CpuSplit::Auto;
         std::fprintf(stderr,"HY4_FLASH_CPU_EXPERTS max_miss=%d workers=%d activation=%s cache_first=%d split=%s\n",
-                     cpu_max,workers,"rule-E",(int)cpu_cache_first,
+                     cpu_max,workers,smart::enabled()?"per-layer":"rule-E",(int)cpu_cache_first,
                      cpu_split==CpuSplit::Fixed?"fixed":cpu_split==CpuSplit::Ratio?"ratio":"auto");
         if (cpu_split != CpuSplit::Fixed)
             std::fprintf(stderr,"HY4_FLASH_CPU_SPLIT mode=%s gpu_frac=%.2f cpu_range=0..%d\n",

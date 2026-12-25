@@ -8,7 +8,7 @@
 
 namespace strata::hy4_flash {
 
-/// Persistent CPU expert pool. Every row quantises its activations by rule E, the GPU's own activation block.
+/// Persistent CPU expert pool. Rule E by default; native sm86 smart layers request Q8_1.
 class CpuExperts {
 public:
     explicit CpuExperts(int workers = 8, bool spread_ccx = false);

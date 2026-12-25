@@ -59,5 +59,7 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 bool enabled();
+// The small-window native product uses Q8_1; the indexed fallback uses rule E.
+bool uses_q8_1(int gate_type, int down_type);
 Config config_from_env();
 } // namespace strata::hy4_flash::smart

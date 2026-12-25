@@ -2,7 +2,7 @@
 //
 // A native expert is the three GGUF planes [gate rows | up rows | down rows] (IQ2, IQ3, Q3_K, Q4_K, Q6_K or Q8_0; the
 // planes may also be three separate pointers, see NativeFmt::gate_data).  The activation x and the intermediate h are
-// quantised by RULE E (own/act_format.hpp: 40-byte blocks of 32 values) and multiplied by Strata's own row kernels
+// quantised by rule E or the smart sm86 Q8_1 contract, then multiplied by Strata's own row kernels
 // (cpu/own_rows.hpp).  The per-expert maths is the model's own:
 //     h = silu(min(gate . x, c)) * clamp(up . x, -c, c)     (c = swiglu_clamp; c == 0: no clamp),  out = down . h
 // Every token's result is independent of how many tokens share a call, of the job order and of the worker.
@@ -49,6 +49,8 @@ struct NativeFmt {
     const uint8_t* gate_data = nullptr;
     const uint8_t* up_data = nullptr;
     const uint8_t* down_data = nullptr;
+    /// Only for the sm86 split. Keep half-rounded d and sum widened in the CPU row layout.
+    bool q8_1 = false;
 };
 
 /// Whether this build has the native CPU row kernels (always: the scalar tier is portable).

@@ -67,12 +67,15 @@ int main(int argc, char** argv) try {
         for (int w : {8,16,24,32}) triad(w);
         return 0;
     }
-    if (argc<4 || argc>5) throw std::runtime_error("usage: smart_lane_bench GU DOWN expert.bin [iterations] | triad");
+    if (argc<4 || argc>6 || (argc==6 && std::string(argv[5])!="q8_1"))
+        throw std::runtime_error("usage: smart_lane_bench GU DOWN expert.bin [iterations [q8_1]] | triad");
     const int gu=std::stoi(argv[1]), down=std::stoi(argv[2]), iters=argc>4?std::stoi(argv[4]):120;
     if (iters<10 || iters>10000) throw std::runtime_error("bad iterations");
     cpu::NativeFmt f;
     std::string err;
     if (!CpuExperts::make_format(gu,down,dim,dim,10,f,err)) throw std::runtime_error(err);
+    f.q8_1=argc==6;
+    std::fprintf(stderr,"activation=%s iterations=%d\n",f.q8_1?"Q8_1":"rule-E",iters);
     if (cpu::own_rows::best().tier==cpu::own_rows::Tier::Scalar) throw std::runtime_error("no SIMD tier");
     std::vector<uint8_t> sample(f.bytes);
     std::ifstream file(argv[3],std::ios::binary);

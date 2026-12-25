@@ -152,8 +152,7 @@ if(STRATA_BUILD_TESTS)
   add_executable(hy4_flash_smart_cache_test tests/hy4flash_gguf/smart_cache_test.cpp)
   target_link_libraries(hy4_flash_smart_cache_test PRIVATE strata_hy4_flash CUDA::cudart)
   target_compile_definitions(hy4_flash_smart_cache_test PRIVATE
-    SMART_TEST_PROFILE="${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4flash_gguf/smart_profile.txt"
-    SMART_TEST_TOL=$<IF:$<BOOL:${STRATA_HY41_SM86_MOE}>,0.04,0.002>)
+    SMART_TEST_PROFILE="${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4flash_gguf/smart_profile.txt")
   add_test(NAME hy4_flash_smart_cache_test COMMAND hy4_flash_smart_cache_test)
   set_tests_properties(hy4_flash_smart_cache_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

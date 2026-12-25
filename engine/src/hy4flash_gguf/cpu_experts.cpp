@@ -77,8 +77,7 @@ static bool make_base_format(int gu_type, int down_type, int64_t dim, int64_t ff
     return true;
 }
 
-// `gpu_compatible` is kept for the callers: every CPU expert row quantises its activations by rule E (the GPU's own
-// activation block), so there is no second mode any more.
+// Keep legacy callers on rule E. The smart cache selects its activation contract per layer.
 bool CpuExperts::make_format(int gu_type, int down_type, int64_t dim, int64_t ff, float clamp,
                              cpu::NativeFmt& out, std::string& err, bool /*gpu_compatible*/) {
     return make_base_format(gu_type, down_type, dim, ff, clamp, out, err);
@@ -91,6 +90,7 @@ static bool validate_layer(const cpu::NativeFmt& layer, cpu::NativeFmt& f, std::
     if (layer.had_gu || layer.had_d) {
         err = "hy4-flash CPU experts: rotated/scaled layouts are unsupported"; return false;
     }
+    f.q8_1 = layer.q8_1;
     return true;
 }
 

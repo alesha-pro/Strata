@@ -75,8 +75,12 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     return true;
 }
 
-void native_quant_act(const NativeFmt& f, const float* x, void* dst) { rows::best().quant(x, f.n_embd, dst); }
-void native_quant_h(const NativeFmt& f, const float* h, void* dst) { rows::best().quant(h, f.n_ff, dst); }
+void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
+    (f.q8_1 ? rows::quant_q8_1 : rows::best().quant)(x, f.n_embd, dst);
+}
+void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
+    (f.q8_1 ? rows::quant_q8_1 : rows::best().quant)(h, f.n_ff, dst);
+}
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
                     int r1) {

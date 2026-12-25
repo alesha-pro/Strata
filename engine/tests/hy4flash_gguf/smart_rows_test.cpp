@@ -63,12 +63,46 @@ static void rows_test(int type) {
     }
 }
 
-static void split_test() {
+static void activation_test() {
+    constexpr int K=1536;
+    cpu::NativeFmt f;
+    std::string why;
+    require(CpuExperts::make_format(16,18,K,K,10.f,f,why),"Q8_1 format");
+    float v[K]={};
+    // A zero block, positive and negative half ties, then nontrivial scales.
+    v[32]=127.f; v[33]=.5f; v[34]=1.5f; v[35]=-2.5f; v[36]=-3.5f;
+    for (int i=64;i<K;++i) v[i]=std::sin(.032f*i)*(1+i%19);
+    own::ActBlock x[K/32], h[K/32];
+    cpu::native_quant_act(f,v,x);
+    require(x[1].q[1]==1 && x[1].q[3]==-3,"legacy rule E changed");
+    f.q8_1=true;
+    cpu::native_quant_act(f,v,x);
+    cpu::native_quant_h(f,v,h);
+    require(!std::memcmp(x,h,sizeof(x)),"input and intermediate Q8_1 differ");
+    auto half=[](float a) { return quant::fp16_to_fp32(quant::fp32_to_fp16(a)); };
+    for (int b=0;b<K/32;++b) {
+        const float* a=v+b*32;
+        float peak=0;
+        for (int i=0;i<32;++i) peak=std::fmax(peak,std::fabs(a[i]));
+        int sum=0;
+        for (int i=0;i<32;++i) {
+            const int q=peak ? int(std::nearbyint(a[i]*(127.f/peak))) : 0;
+            require(x[b].q[i]==q,"Q8_1 integer rounding");
+            sum+=q;
+        }
+        const float d=peak/127.f;
+        require(x[b].d==half(d) && x[b].s==half(d*sum),"Q8_1 half scale/sum");
+    }
+    require(x[1].q[1]==0 && x[1].q[2]==2 && x[1].q[3]==-2 && x[1].q[4]==-4,"Q8_1 tie");
+}
+
+static void split_test(bool q8_1) {
     constexpr int K=256, N=8, E=16;
     CpuExperts pool(2, true);
     cpu::NativeFmt fmt;
     std::string error;
     require(pool.make_format(16,18,K,K,10.f,fmt,error),"mixed format");
+    fmt.q8_1=q8_1;
     std::vector<uint8_t> w(2*fmt.bytes);
     fill(w.data(),2*fmt.down_off,16);
     fill(w.data()+2*fmt.down_off,2*(fmt.bytes-fmt.down_off),18);
@@ -108,7 +142,9 @@ static void split_test() {
 
 int main() try {
     for (int type : {11,16,17,18,21,22}) rows_test(type);
-    split_test();
-    std::printf("smart rows: %s, 6 formats x 8 widths, masked sums OK\n",rows::best().name);
+    activation_test();
+    split_test(false);
+    split_test(true);
+    std::printf("smart rows: %s, 6 formats x 8 widths, rule E and Q8_1 masked sums OK\n",rows::best().name);
     return 0;
 } catch (const std::exception& e) { std::fprintf(stderr,"%s\n",e.what()); return 1; }

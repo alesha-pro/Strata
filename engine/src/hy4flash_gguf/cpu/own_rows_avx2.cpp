@@ -99,6 +99,8 @@ void dot_lowbit(const uint8_t* w, size_t stride, int64_t k, const void* const* a
 }
 } // namespace
 
+void quant_q8_1_avx2(const float* x, std::int64_t k, void* out) { quant_vector<true>(x, k, out); }
+
 bool weighted_half_avx2(const float* parts, const float* weights, uint32_t mask, int dim, uint16_t* sums) {
     __m128i bad = _mm_setzero_si128();
     const auto exp = _mm_set1_epi16(0x7c00);

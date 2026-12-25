@@ -63,7 +63,8 @@ inline int hsum_epi32(__m256i v) {
     return _mm_cvtsi128_si32(_mm_add_epi32(t, _mm_shuffle_epi32(t, 0xB1)));
 }
 
-void quant_x86(const float* x, std::int64_t k, void* out) {
+template<bool Q81>
+void quant_vector(const float* x, std::int64_t k, void* out) {
     ActBlock* o = static_cast<ActBlock*>(out);
     const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
     const __m256 signmask = _mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int>(0x80000000u)));
@@ -84,8 +85,13 @@ void quant_x86(const float* x, std::int64_t k, void* out) {
             __m256i q[4];
             for (int i = 0; i < 4; ++i) {
                 const __m256 t = _mm256_mul_ps(v[i], idv);
-                __m256 r = _mm256_floor_ps(_mm256_add_ps(_mm256_and_ps(t, absmask), half));
-                r = _mm256_or_ps(r, _mm256_and_ps(t, signmask));
+                __m256 r;
+                if constexpr (Q81) {
+                    r = _mm256_round_ps(t, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                } else {
+                    r = _mm256_floor_ps(_mm256_add_ps(_mm256_and_ps(t, absmask), half));
+                    r = _mm256_or_ps(r, _mm256_and_ps(t, signmask));
+                }
                 r = _mm256_min_ps(_mm256_max_ps(r, nlim), lim);
                 q[i] = _mm256_cvttps_epi32(r);
             }
@@ -94,6 +100,13 @@ void quant_x86(const float* x, std::int64_t k, void* out) {
             o[b].d = amax / 127.0f;
             // THE ONE PLACE the vector tier forms s (same as the scalar tier): s = d * float(sum of the rounded integers)
             o[b].s = o[b].d * static_cast<float>(hsum_epi32(_mm256_add_epi32(_mm256_add_epi32(q[0], q[1]), _mm256_add_epi32(q[2], q[3]))));
+            if constexpr (Q81) {
+                // Form s from the unrounded scale, as in the sm86 kernel.
+                const __m128 ds = _mm_setr_ps(o[b].d, o[b].s, 0.f, 0.f);
+                const __m128 rounded = _mm_cvtph_ps(_mm_cvtps_ph(ds, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                o[b].d = _mm_cvtss_f32(rounded);
+                o[b].s = _mm_cvtss_f32(_mm_shuffle_ps(rounded, rounded, 0x55));
+            }
         } else {  // an all-zero block (or one below 1e-30, flushed): no integers, scale 0
             _mm256_storeu_si256(reinterpret_cast<__m256i*>(o[b].q), _mm256_setzero_si256());
             o[b].d = 0.0f;
@@ -101,6 +114,8 @@ void quant_x86(const float* x, std::int64_t k, void* out) {
         }
     }
 }
+
+void quant_x86(const float* x, std::int64_t k, void* out) { quant_vector<false>(x, k, out); }
 
 // ---- Q4_K ------------------------------------------------------------------------------------------------------------
 // Lane = 8 * (superblock mod 4) + 4 * half + g; vector k = superblock mod 4 holds the lanes (half, g) as [g0..g3 of half 0 | g0..g3 of half 1].
