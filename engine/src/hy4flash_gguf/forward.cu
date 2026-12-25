@@ -6188,7 +6188,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             void* hc_q8 = static_cast<void*>(hc_norm + (std::size_t) n_embd * hc * nt);
             own::hc_post_flat_rms_quantize_act(attn_out.as<float>(), state.as<float>(), post.as<float>(),
                                                n_embd, hc, nt, rms_eps, next.as<float>(),
-                                               mc != nullptr ? hc_norm : nullptr, hc_q8, stream);
+                                               hc_norm, hc_q8, stream);
             hc_pre_staged = true;
         } else {
             hc_post(attn_out.as<float>(), state.as<float>(), post.as<float>(), n_embd, hc, nt, next.as<float>(),
@@ -6709,7 +6709,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             void* hc_q8 = static_cast<void*>(hc_norm + (std::size_t) n_embd * hc * nt);
             own::hc_post_flat_rms_quantize_act(ffn_out.as<float>(), state.as<float>(), post.as<float>(),
                                                n_embd, hc, nt, rms_eps, next.as<float>(),
-                                               mc != nullptr ? hc_norm : nullptr, hc_q8, stream);
+                                               hc_norm, hc_q8, stream);
             hc_pre_staged = true;
         } else {
             hc_post(ffn_out.as<float>(), state.as<float>(), post.as<float>(), n_embd, hc, nt, next.as<float>(),

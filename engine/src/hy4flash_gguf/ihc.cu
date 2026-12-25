@@ -199,8 +199,9 @@ void hc_pre(const float* x, const void* fn, const float* scale, const float* bas
     float* norm = static_cast<float*>(scratch);
     void* q8 = static_cast<void*>(norm + (std::size_t) hc_width * n_tok);
 
+    // Even with no GEMM context, F32 and BF16 mix projections read norm.
     if (own::fused_glue_enabled()) {
-        own::rms_norm_quantize_act(x, nullptr, mc != nullptr ? norm : nullptr, q8, n_tok, hc_width, rms_eps, stream);
+        own::rms_norm_quantize_act(x, nullptr, norm, q8, n_tok, hc_width, rms_eps, stream);
     } else {
         // The norm in F32, then the activation image from it.
         hc_flat_rms(x, norm, hc_width, n_tok, rms_eps, stream);
@@ -234,7 +235,7 @@ void hc_pre_fused_norm_q8(const float* x, const void* fn, const float* scale, co
     void* q8 = static_cast<void*>(norm + (std::size_t) hc_width * n_tok);
 
     if (!pre_staged) {
-        own::rms_norm_quantize_act(x, nullptr, mc != nullptr ? norm : nullptr, q8, n_tok, hc_width, rms_eps, stream);
+        own::rms_norm_quantize_act(x, nullptr, norm, q8, n_tok, hc_width, rms_eps, stream);
     }
     const MatIn flat = mat_staged(mc, norm, q8, hc_width, n_tok, stream, kSiteMixes);
     mat_apply(flat, fn_type, fn, mixes, hc_width, n_out, n_tok, stream, kSiteMixes);
