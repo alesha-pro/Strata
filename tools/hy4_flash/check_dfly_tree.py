@@ -17,7 +17,6 @@ def run(args):
     env = dict(os.environ, STRATA_HY4_FLASH_GPU_SAMPLE="1", STRATA_HY4_FLASH_DFLY_GRAPH="1",
                STRATA_HY4_FLASH_DFLY_PROPOSAL_GRAPH="1", STRATA_HY4_FLASH_OFFLOAD_STATS="1")
     env.pop("STRATA_HY4_FLASH_SUFFIX", None)  # K7 is linear. Tree and auto use the parallel lookup.
-    results = []
     with (args.out / "stderr").open("w") as err, (args.out / "stdout").open("w") as log:
         proc = subprocess.Popen(args.command + flags, text=True, env=env, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=err, bufsize=1)
@@ -48,14 +47,19 @@ def run(args):
                     return dict(ids=out, prompt=int(p), pp_ms=float(pp_ms), ms=float(ms),
                                 accepted=int(accepted), offered=int(offered), restored=int(restored))
 
-        try:
-            while not read().startswith("READY "):
-                pass
-            for arm in args.arms:
+        def batch(out, cases, arms):
+            out.mkdir(exist_ok=True)
+            start = err.tell()
+            results = []
+            for arm in arms:
+                if args.deadline and time.monotonic() >= args.deadline:
+                    raise RuntimeError(f"time limit before {out.name} {arm}")
                 if args.warmup:
                     generate(cases[0]["interrupt"], args.warmup, arm, False, False)
                 for case in cases:
                     name = case["name"]
+                    if args.deadline and time.monotonic() >= args.deadline:
+                        raise RuntimeError(f"time limit before {out.name} {arm} {name}")
                     n = case.get("tokens", args.tokens)
                     first = generate(case["prompt"], n, arm, False)
                     generate(case["interrupt"], 1, arm)
@@ -65,10 +69,24 @@ def run(args):
                         raise RuntimeError(f"{arm} {name} missing parked answer, reuse {second['restored']}")
                     for turn, row in enumerate((first, second), 1):
                         results.append(dict(arm=arm, case=name, turn=turn, **row))
-                    (args.out / "rows.json").write_text(json.dumps(results) + "\n")
+                    (out / "rows.json").write_text(json.dumps(results) + "\n")
                     print(arm, name, n, first["ms"], second["ms"], second["restored"], flush=True)
-                    if args.deadline and time.monotonic() >= args.deadline:
-                        raise RuntimeError("time limit before next case")
+            with (args.out / "stderr").open("rb") as source:
+                source.seek(start)
+                logs = source.read().decode()
+            return report(argparse.Namespace(out=out, arms=arms, warmup=args.warmup), results, logs)
+
+        try:
+            while not read().startswith("READY "):
+                pass
+            result = batch(args.out, cases, args.arms)
+            if args.probe_case:
+                subset = [c for c in cases if c["name"] == args.probe_case]
+                if len(subset) != 1:
+                    raise ValueError("choose one named case for width measurements")
+                result |= batch(args.out / "widths", subset, ["off", "t2", "t4", "t8"])
+            if args.wrap:
+                result |= batch(args.out / "wrap", json.loads(args.wrap.read_text()), args.arms)
         finally:
             if proc.poll() is None:
                 try:
@@ -80,7 +98,7 @@ def run(args):
                     proc.wait()
             if proc.returncode:
                 raise RuntimeError(f"serve exited {proc.returncode}, see {err.name}")
-    return report(args, results, (args.out / "stderr").read_text())
+    return result
 
 
 def report(args, rows, logs):
@@ -181,6 +199,8 @@ if __name__ == "__main__":
     parser.add_argument("--draft", type=Path, required=True)
     parser.add_argument("--cases", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--probe-case", help="repeat one case at fixed T=1,2,4,8 in the same process")
+    parser.add_argument("--wrap", type=Path, help="additional ring-wrap cases, each with its own tokens count")
     parser.add_argument("--tokens", type=int, default=24)
     parser.add_argument("--warmup", type=int, default=12)
     parser.add_argument("--seconds", type=float, default=0, help="stop between cases after the given budget")
