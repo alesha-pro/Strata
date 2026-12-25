@@ -56,7 +56,8 @@ for (int n; std::fread(&n, 4, 1, in);) {
         require(dfly_context_from_capture(cap, 0, d.target_layers(), ctx, err), err);
         int32_t picks[7];
         float conf[7];
-        const auto result = d.propose(tokens[i], i, ctx, std::min(t-1-i, 7), picks, conf, err);
+        // Match dfly_loop's remaining-1 cap, reserving one verifier token.
+        const auto result = d.propose(tokens[i], i, ctx, std::min(t-2-i, 7), picks, conf, err);
         require(result == DflyResult::ok, err);
         d.drop_pending();
     }
