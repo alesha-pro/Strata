@@ -56,3 +56,33 @@ def switch(port, ids, depth, new=128, count=128):
     if ref["ids"] != back["ids"] or back["reuse"] != depth or ref["reuse"] != depth:
         raise RuntimeError("snapshot prefix or output mismatch")
     print(json.dumps(dict(match=count, reuse=depth, ttft_ms=back["ttft_ms"])), flush=True)
+
+
+def batch(port, ids, widths=(1, 2, 4, 8, 16), count=16, depth=64):
+    """Compare each mixed-history slot with its own singleton greedy output."""
+    import concurrent.futures
+    import threading
+
+    prompts = [ids[i * 13:i * 13 + depth + i] for i in range(max(widths))]
+    if len(prompts[-1]) != depth + len(prompts) - 1:
+        raise ValueError("corpus too short")
+    refs = [request(port, p, count, False) for p in prompts]
+    print(json.dumps(dict(singletons=refs)), flush=True)
+    failed = []
+    for width in widths:
+        barrier = threading.Barrier(width, timeout=60)
+        with concurrent.futures.ThreadPoolExecutor(width) as pool:
+            jobs = [pool.submit(request, port, p, count, False, barrier) for p in prompts[:width]]
+            results = [j.result() for j in jobs]
+        mismatch = [[i, j] for i, out in enumerate(results)
+                    for j, token in enumerate(out["ids"]) if token != refs[i]["ids"][j]]
+        start = min(r["start"] for r in results)
+        end = max(r["end"] for r in results)
+        firsts = [r["first"] for r in results]
+        print(json.dumps(dict(width=width, tokens=count, mismatch=mismatch, slots=results,
+                              decode_tps=1e9 * width * (count-1) / (end - min(firsts)),
+                              http_tps=1e9 * width * count / (end - start))), flush=True)
+        if mismatch:
+            failed.append(width)
+    if failed:
+        raise RuntimeError(f"greedy mismatch at widths {failed}")

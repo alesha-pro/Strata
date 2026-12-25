@@ -1,0 +1,213 @@
+// SLOT <request_id> GEN ... . A single thread owns the model. At each token
+// boundary new requests may fill vacated slots and finished rows disappear.
+struct DecodeSlot {
+    std::unique_ptr<KvCache> owned;
+    KvCache* kv = nullptr;
+    std::unique_ptr<IndexerCache> index;
+    std::vector<int32_t> ids;
+    std::string id;
+    SamplerConfig config;
+    std::unique_ptr<Sampler> sampler;
+    std::chrono::steady_clock::time_point start;
+    int prompt = 0, count = 0, limit = 0;
+    double prompt_ms = 0;
+    bool ignore_eos = false;
+    long accepted = 0, offered = 0;
+
+    void finish(const char* reason) {
+        std::printf("SLOT %s DONE %d %d %.1f %.1f %s %ld %ld 0\n", id.c_str(), count, prompt,
+                    prompt_ms, ms_since(start) - prompt_ms, reason, accepted, offered);
+        std::fflush(stdout);
+        id.clear();
+    }
+
+    void emit(int token) {
+        if (!count++) prompt_ms = ms_since(start);
+        ids.push_back(token);
+        std::printf("SLOT %s T %d\n", id.c_str(), token);
+        std::fflush(stdout);
+    }
+
+    void sample(const ServeState& s, const float* row) {
+        const auto token = sampler->pick(row, s.vocab, ids);
+        if (token < 0) { finish("nonfinite"); return; }
+        emit(int(token));
+        if (!ignore_eos && std::find(s.stop_tokens.begin(), s.stop_tokens.end(), token) != s.stop_tokens.end())
+            finish("stop");
+        else if (count == limit) finish("length");
+    }
+};
+
+// The regular prompt path owns a unique indexer in dense work. Keep it there
+// only for the duration of one pass. Other slots retain their independent pools.
+struct IndexBinding {
+    DenseResidency& dense;
+    DecodeSlot& slot;
+    IndexBinding(DenseResidency& d, DecodeSlot& a) : dense(d), slot(a) {
+        forward_exchange_indexer(dense, slot.index);
+    }
+    ~IndexBinding() { forward_exchange_indexer(dense, slot.index); }
+};
+
+int serve_slots(const ServeState& s, Lines& in, int capacity) {
+    std::vector<std::unique_ptr<DecodeSlot>> pool;
+    std::vector<DecodeSlot*> active;
+    auto& dense = *s.fo->dense;
+    std::string err;
+    const std::vector<int32_t> no_stops;
+    const int chunk = prefill_chunk_max();
+    auto admit = [&](const std::string& line) {
+        const auto split = line.find(' ', 5);
+        std::string key = line.substr(0, 5) == "SLOT " && split != std::string::npos
+                        ? line.substr(5, split - 5) : "";
+        if (key.empty() || key.size() > 20 || key.find_first_not_of("0123456789") != std::string::npos)
+            key.clear();
+        auto reject = [&](const char* reason) {
+            if (key.empty()) std::printf("ERR expected SLOT <number> GEN ...\n");
+            else std::printf("SLOT %s ERR %s\n", key.c_str(), reason);
+            std::fflush(stdout);
+        };
+        if (key.empty() || line.compare(split + 1, 4, "GEN ") != 0) return reject("expected GEN");
+        if (int(active.size()) >= capacity) return reject("all slots busy");
+        DecodeSlot* slot = nullptr;
+        for (const auto& item : pool) {
+            if (item->id == key) return reject("duplicate slot");
+            if (!slot && item->id.empty()) slot = item.get();
+        }
+        SamplerConfig sc = s.sampler;
+        int limit = 0, k = s.dfly_k_max;
+        DflyWindow window = s.dfly_window;
+        bool keep = false, reuse = false, ignore = false;
+        std::vector<int32_t> ids;
+        if (!parse_gen(line.substr(split + 1), limit, sc, keep, reuse, ignore, ids, k, window, err))
+            return reject(err.c_str());
+        if (ids.size() + size_t(limit) > size_t(s.max_context) ||
+            std::any_of(ids.begin(), ids.end(), [&](int t){ return t < 0 || t >= s.vocab; }))
+            return reject("token or context out of range");
+        if (!slot) {
+            auto fresh = std::make_unique<DecodeSlot>();
+            if (pool.empty()) fresh->kv = s.cache;
+            else {
+                fresh->owned = std::make_unique<KvCache>();
+                fresh->kv = fresh->owned.get();
+                if (!kv_cache_init(*fresh->kv, *s.g, s.cache->max_tokens, chunk, err)) return reject(err.c_str());
+            }
+            slot = fresh.get();
+            pool.push_back(std::move(fresh));
+        }
+        auto& a = *slot;
+        a.id = key;
+        a.kv->len = 0;
+        a.count = a.accepted = a.offered = 0;
+        a.limit = limit;
+        a.ignore_eos = ignore;
+        a.start = std::chrono::steady_clock::now();
+        if (ignore) sc.excluded_token = s.g->eos_token_id;
+        a.config = sc;
+        a.sampler = std::make_unique<Sampler>(sc);
+        a.ids = std::move(ids);
+        a.prompt = int(a.ids.size());
+        IndexBinding bind(dense, a);
+        auto opt = *s.fo;
+        opt.isolated_slot = true;
+        opt.cache = a.kv;
+        opt.history = &a.ids;
+        opt.logits_last_only = true;
+        std::vector<float> logits;
+        for (int i = 0; i < a.prompt; i += chunk) {
+            const int end = std::min(i + chunk, a.prompt);
+            opt.want_logits = end == a.prompt;
+            const std::vector<int32_t> part(a.ids.begin() + i, a.ids.begin() + end);
+            if (!forward_prefill(*s.gguf, *s.g, *s.pack, part, logits, err, opt)) throw std::runtime_error(err);
+        }
+        if (logits.size() != size_t(s.vocab)) throw std::runtime_error("slot prefill logits missing");
+        a.sample(s, logits.data());
+        if (!a.id.empty()) active.push_back(&a);
+    };
+
+    auto single = [&](DecodeSlot& a) {
+        // A drafter can resume on another row even after compaction. Rebuild
+        // only the last partial pool to capture its five target activations.
+        IndexBinding bind(dense, a);
+        const int group = std::max(1, s.g->idx_kpool);
+        a.kv->len -= a.kv->len % group;
+        auto opt = *s.fo;
+        opt.cache = a.kv;
+        opt.isolated_slot = true;
+        s.dfly->drafter.unbind();
+        forward_session_changed(dense);
+        s.dfly->trusted = true;
+        const auto prompt = a.ids;
+        DflyRequest r;
+        r.prompt = &prompt;
+        r.max_new = a.limit - a.count;
+        r.k_max = s.dfly_k_max;
+        r.window = s.dfly_window;
+        r.stop_tokens = a.ignore_eos ? &no_stops : &s.stop_tokens;
+        r.sampler = a.config;
+        r.draft_path = *s.dfly_model;
+        r.tail_last_row_only = true;
+        r.pick = [&](const float* row, const std::vector<int32_t>& history) {
+            return a.sampler->pick(row, s.vocab, history);
+        };
+        r.emit = [&](int32_t id, const float*) { a.emit(id); return true; };
+        const int initial = a.count;
+        r.should_stop = [&] { return a.count > initial && in.pending(); };
+        DflyStats stats;
+        std::vector<int32_t> out;
+        auto result = dfly_generate(*s.gguf, *s.g, *s.pack, opt, dense, *a.kv, *s.dfly, r, out, stats, err);
+        a.accepted += stats.accepted;
+        a.offered += stats.offered;
+        if (result == DflyFinish::error || result == DflyFinish::restart_worker) throw std::runtime_error(err);
+        if (result != DflyFinish::cancel) a.finish(dfly_finish_name(result));
+    };
+
+    std::vector<float> logits;
+    std::vector<DecodeRow> rows;
+    std::vector<int32_t> tokens;
+    size_t widths[9]{};
+    for (;;) {
+        while (active.empty() || in.pending()) {
+            std::string line;
+            if (!in.next(line) || line == "QUIT") {
+                for (int i = 1; i <= 8; ++i) if (widths[i])
+                    std::fprintf(stderr, "HY41_BATCH rows=%d passes=%zu\n", i, widths[i]);
+                if (s.dfly) s.dfly->drafter.unbind();
+                forward_session_changed(dense);
+                return 0;
+            }
+            if (line == "STOP") {
+                for (auto* item : active) item->finish("cancel");
+                active.clear();
+            } else admit(line);
+        }
+        if (active.size() == 1 && s.dfly) single(*active.front());
+        else for (size_t first = 0; first < active.size(); first += 8) {
+            // Current decode kernels accept M <= 8. Pack 9..16 into two launches.
+            const size_t end = std::min(active.size(), first + 8);
+            auto& a = *active[first];
+            rows.clear();
+            tokens.clear();
+            for (size_t j = first; j < end; ++j) {
+                auto& t = *active[j];
+                rows.push_back({t.kv, t.index.get(), &t.ids});
+                tokens.push_back(t.ids.back());
+            }
+            auto opt = *s.fo;
+            opt.isolated_slot = true;
+            opt.answer_decode = opt.decode_equivalent = opt.want_logits = true;
+            opt.logits_last_only = false;
+            opt.cache = a.kv;
+            opt.history = &a.ids;
+            opt.ragged = &rows;
+            IndexBinding bind(dense, a);
+            if (!forward_prefill(*s.gguf, *s.g, *s.pack, tokens, logits, err, opt)) throw std::runtime_error(err);
+            if (logits.size() != size_t(s.vocab) * rows.size()) throw std::runtime_error("short batch logits");
+            ++widths[rows.size()];
+            for (size_t j = first; j < end; ++j)
+                active[j]->sample(s, logits.data() + (j - first) * s.vocab);
+        }
+        active.erase(std::remove_if(active.begin(), active.end(),
+                     [](DecodeSlot* t) { return t->id.empty(); }), active.end());
+    }
+}

@@ -16776,6 +16776,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY41_BATCH_SLOTS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/serve.cpp",
+     "line": 222,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "hy4flash_gguf",
+   "note": "Opt into SLOT multiplexing with 1 to 16 independent decode histories and host sampling.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY41_COMPACT_MLA",
    "backends": [
     "cuda-hip"

@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 #include <functional>
+#include <memory>
 #include "strata/hy4flash_gguf/round_state.hpp"
 
 namespace strata::hy4_flash {
@@ -69,9 +70,18 @@ struct DflyCapture {
 };
 
 /// Run a chunk of target tokens through the trunk and output head.
+struct DecodeRow {
+    struct KvCache* cache;
+    struct IndexerCache* index;
+    const std::vector<int32_t>* history;
+};
+
 struct ForwardOptions {
     const struct DflyTree* tree = nullptr;      ///< host branch history for Engram
     DflyTree* tree_device = nullptr;            ///< fixed device storage, updated before replay
+    // One independently positioned query per row. No speculative or prompt captures.
+    const std::vector<DecodeRow>* ragged = nullptr;
+    bool isolated_slot = false;
     VisionPrompt* picture = nullptr;
     /// Called when the trunk expert tier is allocated or resized (slots and usable expert bytes).
     void (*on_expert_tier)(int slots, std::size_t bytes) = nullptr;
@@ -195,6 +205,7 @@ bool forward_router_trace(const std::string& gguf_path, const Geometry& g, const
 
 // Borrow a device weight already owned by the target residency (embedding/head).
 const void* forward_weight(DenseResidency& dense, const std::string& name, int& type);
+void forward_exchange_indexer(DenseResidency& dense, std::unique_ptr<IndexerCache>& slot);
 void forward_session_changed(DenseResidency& dense);
 struct IndexerCache* forward_indexer(DenseResidency& dense);
 void forward_commit_device(DenseResidency& dense,const struct RoundVerdict* verdict,void* stream);

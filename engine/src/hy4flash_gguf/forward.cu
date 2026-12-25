@@ -4666,7 +4666,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         opt.dfly != nullptr && opt.dfly->mode == DflyCapture::Mode::verify_window && nt >= 1 && nt <= DflyDrafter::kMaxK + 1 && nt <= opt.dfly->capacity_rows &&
         res != nullptr && opt.cache != nullptr && kv_format(*opt.cache) != kKvF32 && !g_layer_major &&
         !opt.on_block && !opt.on_attn && !opt.on_routing && !opt.teacher_state && !pt && !opt.poison_scratch;
-    const bool persistent_prepare = persistent_graph_enabled() && graphs_enabled() &&
+    const bool persistent_prepare = !opt.isolated_slot && persistent_graph_enabled() && graphs_enabled() &&
         !wk.team && !observe_routes && wk.slices.complete && (!opt.dfly || verify_prepare) &&
         nt >= 1 && nt <= DenseResidency::Work::kPersistentMaxM &&
         res != nullptr && opt.cache != nullptr && kv_format(*opt.cache) != kKvF32 && !g_layer_major &&
@@ -4734,7 +4734,33 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
 
 
     std::vector<int32_t> pos((std::size_t) nt);
-    for (int i = 0; i < nt; ++i) pos[(std::size_t) i] = base_pos + i;
+    if (opt.ragged) {
+        if (!opt.isolated_slot || !opt.cache || int(opt.ragged->size()) != nt || nt > 8 ||
+            opt.picture || opt.dfly || opt.speculative || opt.logits_last_only || g_layer_major ||
+            opt.cache != opt.ragged->front().cache || wk.idx.get() != opt.ragged->front().index) {
+            err = "invalid multi-session decode layout";
+            return false;
+        }
+        for (int j = 0; j < nt; ++j) {
+            const auto& row = (*opt.ragged)[j];
+            for (int i = 0; i < j; ++i) {
+                if (row.cache == (*opt.ragged)[i].cache || row.index == (*opt.ragged)[i].index) {
+                    err = "two queries alias the same decode state";
+                    return false;
+                }
+            }
+            if (!row.cache || !row.index || row.cache->max_tokens != opt.cache->max_tokens ||
+                row.cache->len < 1 || row.cache->len >= row.cache->max_tokens ||
+                row.index->valid_pos != row.cache->len || !row.history ||
+                int(row.history->size()) != row.cache->len + 1 || row.history->back() != tokens[j]) {
+                err = "inconsistent session position or history";
+                return false;
+            }
+            pos[j] = row.cache->len;
+        }
+    } else {
+        for (int i = 0; i < nt; ++i) pos[(std::size_t) i] = base_pos + i;
+    }
     S d_pos = sc_pool.get(Scratch::kPos, (std::size_t) nt * 4);
     // Pinned staging + one async upload: a pageable memcpy per pass was a host-blocking call
     // right in front of the layer loop.
@@ -4815,7 +4841,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     }
     S d_kv_pos, d_len;
     if (opt.cache != nullptr) {
-        if (opt.cache->len + nt > opt.cache->max_tokens) {
+        if (!opt.ragged && opt.cache->len + nt > opt.cache->max_tokens) {
             err = "forward_prefill: the cache holds " + std::to_string(opt.cache->max_tokens) +
                   " positions and this call needs " + std::to_string(opt.cache->len + nt);
             return false;
@@ -5286,10 +5312,12 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         for (int i = 0; i < nt; ++i)
             for (int64_t sp2 = 0; sp2 < n_prev; ++sp2) {
                 const int64_t back = n_prev - sp2;                   // how far behind this token
-                const int64_t abs = (opt.tree ? opt.tree->pos[i] : (int64_t)base_pos + i) - back;   // its absolute position
+                const int64_t abs = (opt.tree ? opt.tree->pos[i] : (int64_t)pos[i]) - back;   // its absolute position
                 int32_t id = 0;
                 if (abs >= 0) {
-                    if (abs >= base_pos)
+                    if (opt.ragged)
+                        id = (*(*opt.ragged)[i].history)[(size_t) abs];
+                    else if (abs >= base_pos)
                         id = tokens[opt.tree ? opt.tree->ancestor(i, int(abs - base_pos)) : int(abs - base_pos)];
                     else if (opt.history != nullptr && abs < (int64_t) opt.history->size())
                         id = (*opt.history)[(std::size_t) abs];
@@ -5306,7 +5334,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     std::vector<std::vector<float>> engram_valid((std::size_t) n_blocks);
     // A superchunk has the entire prompt in co.history. Pipeline a table at a
     // time, then index it by tile. Graph launches use a stable verify bank.
-    const bool pipeline = engram_provider && !opt.picture && !wk.team &&
+    const bool pipeline = engram_provider && !opt.ragged && !opt.picture && !wk.team &&
         (engram_provider->mode() == EngramProviderMode::AsyncRam ||
          engram_provider->mode() == EngramProviderMode::Nvme) &&
         !g.token_map.empty() && g.engram_ngram_size == 3 && g.engram_tables.size() == 4 &&
@@ -5766,9 +5794,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // Only the mature partial-resident async T1 path is covered initially. Host observers,
     // prefill, no-cache and Graph0 retain the original implementation.
     static const bool window_graph_option=[] {const char* e=std::getenv("STRATA_HY4_FLASH_WINDOW_GRAPH");return e&&std::atoi(e)!=0;}();
-    const bool window_graph_path=!observe_routes && window_decode && window_graph_option && graphs_enabled() &&
+    const bool window_graph_path=!opt.isolated_slot && !observe_routes && window_decode && window_graph_option && graphs_enabled() &&
         wk.warm && opt.want_logits && !opt.logits_last_only && opt.dfly == nullptr;
-    const bool token_path = window_graph_path || (!observe_routes && !opt.picture && !opt.speculative && token_graph_option && graphs_enabled() && async_decode &&
+    const bool token_path = window_graph_path || (!opt.isolated_slot && !observe_routes && !opt.picture && !opt.speculative && token_graph_option && graphs_enabled() && async_decode &&
                             opt.dfly == nullptr && res != nullptr && opt.cache != nullptr && opt.want_logits && wk.warm);
     const int head_rows = opt.hidden_all_rows ? nt : opt.logits_last_only ? 1 : nt;
     const int logit_rows = opt.want_logits ? (opt.logits_last_only ? 1 : nt) : 0;
@@ -6215,7 +6243,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                              graphs_enabled() ? 1 : 0, wk.warm ? 1 : 0, wk.spec_warm_nt, verify_graph_max_nt, token_path ? 1 : 0,
                              g_layer_major ? 1 : 0, opt.cache != nullptr ? 1 : 0, base_pos);
         }
-        const bool can_capture = !wk.team && !observe_routes && !opt.picture && (!opt.speculative || spec_capture) && !g_layer_major && !token_path && !persistent_path && opt.dfly == nullptr && res != nullptr && opt.cache != nullptr && (nt == 1 || spec_capture) && base_pos > 0 &&
+        const bool can_capture = !opt.isolated_slot && !wk.team && !observe_routes && !opt.picture && (!opt.speculative || spec_capture) && !g_layer_major && !token_path && !persistent_path && opt.dfly == nullptr && res != nullptr && opt.cache != nullptr && (nt == 1 || spec_capture) && base_pos > 0 &&
                                  opt.on_block == nullptr && opt.teacher_state == nullptr &&
                                  opt.on_attn == nullptr &&
                                  opt.on_routing == nullptr && trace_dumper == nullptr && pt == nullptr && !opt.poison_scratch &&
@@ -6295,12 +6323,12 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             const char* v = std::getenv("STRATA_HY4_FLASH_DFLY_PQ_LOOP");
             return v != nullptr && std::atoi(v) != 0;
         }();
-        const bool pq_merged = pq_meta.n_kv != nullptr && !pq_loop_env &&
+        const bool pq_merged = !opt.ragged && pq_meta.n_kv != nullptr && !pq_loop_env &&
                                mla_per_query_supported(kv_lora, n_rot, n_head, opt.cache->fp16, kb.type, vb.type);
         if (tree_mask && nt > 1 && !pq_merged) {
             err = "dfly: tree verification requires merged tensor-core MLA"; return false;
         }
-        const bool per_query = pq_merged || ((per_query_env || opt.exact_columns) && opt.cache != nullptr &&
+        const bool per_query = opt.ragged || pq_merged || ((per_query_env || opt.exact_columns) && opt.cache != nullptr &&
                                              nt >= 2 && nt <= kGemmT);
         // Sized by the RESERVED context, not by how long the sequence is now: a buffer that grows every
         // token is a buffer that moves, and a captured graph holds the pointer it saw.
@@ -6393,7 +6421,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         mla_project(reduced.as<float>(), qa.p, qa.type, qan.as<float>(), qb.p, qb.type, kvm.p, kvm.type,
                     kvn.as<float>(), n_embd, q_lora, kv_lora, qk_head, n_rot, n_head, nt,
                     query_pos, rms_eps, rope_base, p_sc.p, pj, cur_in, stream, opt.picture ? opt.picture->rope : ImageRope{},
-                    opt.cache, il, d_len.as<int32_t>());
+                    opt.ragged ? nullptr : opt.cache, il, d_len.as<int32_t>());
         probe("mla_project");
         // Peer staging uses physical positions and cannot convey per-query ancestor masks.
         const bool shard_heads = !tree_mask && wk.team && opt.cache && kv_format(*opt.cache) == kKvQ8 &&
@@ -6422,6 +6450,62 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         probe("mla_absorb");
         // With a cache: append this chunk's rows, then attend over everything cached. Without: the chunk
         // attends itself.
+        if (opt.ragged) {
+            // Only attention touches sequence-local state. All projections, HC,
+            // routed and shared experts, and the vocabulary head stay batched.
+            const auto offset = [](const void* p, int col, int dim) {
+                if (!p) throw std::logic_error("missing Q8 row in ragged decode");
+                return static_cast<const char*>(p) + col * own::act_size(dim, 1);
+            };
+            for (int j = 0; j < nt; ++j) {
+                const auto& row = (*opt.ragged)[j];
+                auto& cache = *row.cache;
+                auto& ix = *row.index;
+                const int at = pos[j];
+                if (!kv_cache_append(cache, il, at, pj.kv_cmpr + j * kv_lora, pj.k_pe + j * n_rot,
+                                     1, err, stream)) return false;
+                const int32_t* selected = nullptr;
+                int count = 0;
+                if (!sliding && ix_k.p && ix.ids[il] >= 0) {
+                    const auto plan = indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, at, 1);
+                    auto scratch = sc_pool.get(Scratch::kIndexerSc,
+                        indexer_scratch_bytes(g.idx_heads, g.idx_key_dim, g.idx_kpool, 1, ix.max_pool, max_sel));
+                    auto rows = sc_pool.get(Scratch::kIndexerSel, size_t(max_sel) * sizeof(int32_t));
+                    IndexerWeights iw{};
+                    iw.attn_k = ix_k.p; iw.attn_k_type = ix_k.type;
+                    iw.attn_q_b = ix_qb.p; iw.attn_q_b_type = ix_qb.type;
+                    iw.proj = ix_pr.p; iw.proj_type = ix_pr.type;
+                    iw.value = ix_cv.p; iw.value_type = ix_cv.type;
+                    iw.gate = ix_cg.p; iw.gate_type = ix_cg.type;
+                    iw.k_norm = ix_kn.as<float>(); iw.compressor_norm = ix_cn.as<float>();
+                    iw.ape = ix_ape.as<float>();
+                    if (profile::active) profile::start("dsa_indexer", stream);
+                    indexer_select(ix, ix.ids[il], iw, plan, offset(cur_in.q8, j, n_embd),
+                                   reduced.as<float>() + j * n_embd, offset(pj.q_resid_q8, j, q_lora),
+                                   pj.q_resid + j * q_lora, nullptr, n_embd, q_lora, g.idx_heads, n_rot,
+                                   1, at, d_pos.as<int32_t>() + j, rope_base, rms_eps, rows.as<int32_t>(),
+                                   scratch.p, stream);
+                    if (profile::active) profile::stop(stream);
+                    if (plan.engaged) {
+                        selected = rows.as<int32_t>();
+                        count = plan.n_sel;
+                    }
+                }
+                KvAttnView v{};
+                if (profile::active && !sliding) profile::start("dsa_gather", stream);
+                if (!kv_cache_prepare_attn(cache, il, 1, at + 1, nullptr, selected, count, v, err, stream))
+                    return false;
+                if (profile::active && !sliding) profile::stop(stream);
+                if (profile::active) profile::start(sliding ? "swa_attn" : "mla_attn", stream);
+                mla_attention(absorbed.as<float>() + j * kv_lora * n_head, pj.q_pe + j * n_rot * n_head,
+                              v.kv_cmpr, v.k_pe, kv_format(cache), sinks.as<float>(), vb.p, vb.type,
+                              kv_lora, n_rot, v_head, n_head, 1, v.n_kv, d_pos.as<int32_t>() + j,
+                              v.gathered ? nullptr : d_kv_pos.as<int32_t>(), window, 1.f / std::sqrt(float(qk_head)),
+                              kqv.as<float>() + j * v_head * n_head, at_sc.p, stream, v.kv_stride,
+                              nullptr, v.sel, count, max_sel, nullptr, v.ring_mask, v.kv_pos_linear, v.gathered);
+                if (profile::active) profile::stop(stream);
+            }
+        } else {
         const void* keys = pj.kv_cmpr;
         const void* keys_pe = pj.k_pe;
         // Without a cache the rows are the projection's own, which are F32 whatever the cache would be.
@@ -6706,6 +6790,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 std::fprintf(stderr, "DFLY_PQ_CHECK pos %d nt %d: %zu blocks, %zu values, %zu blocks differ\n",
                              base_pos, nt, blocks, values, bad_blocks);
         }
+        } // single sequence
         // The attention's own output, BEFORE `mla_output` - which gates `kqv` in place, so after it the raw
         // result is gone. A block's two halves, told apart.
         if (opt.on_attn != nullptr) {
@@ -7330,7 +7415,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     }
 
     // Advance the shared pool counters after every sparse layer has consumed the chunk.
-    if (wk.idx != nullptr && opt.cache != nullptr && g.idx_kpool > 0)
+    if (opt.ragged) {
+        for (const auto& row : *opt.ragged) indexer_advance(*row.index, 1, stream);
+    } else if (wk.idx != nullptr && opt.cache != nullptr && g.idx_kpool > 0)
         indexer_advance(*wk.idx, nt, stream);
 
     // Drain the last asynchronous layer before the head consumes its output.
@@ -7432,7 +7519,14 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     } // !token_replay: recording includes the original head and original shared-stream joins
 
     // Keep the host counter mirror consistent with the device update.
-    if (wk.idx != nullptr && opt.cache != nullptr && g.idx_kpool > 0) {
+    if (opt.ragged) {
+        for (const auto& row : *opt.ragged) {
+            auto& ix = *row.index;
+            ++ix.valid_pos;
+            ix.n_pool = ix.valid_pos / ix.kpool;
+            ix.carry = ix.valid_pos % ix.kpool;
+        }
+    } else if (wk.idx != nullptr && opt.cache != nullptr && g.idx_kpool > 0) {
         const int have = wk.idx->carry + nt;
         wk.idx->n_pool += have / g.idx_kpool;
         wk.idx->carry = have % g.idx_kpool;
@@ -7640,7 +7734,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         res->offload = {res->h2d_bytes, s.staged_experts + s.forecast_uploads + s.promotions,
                         uint64_t(s.gpu_picks), uint64_t(s.cpu_picks)};
     }
-    if (opt.cache != nullptr) opt.cache->len += nt;
+    if (opt.ragged) {
+        for (const auto& row : *opt.ragged) ++row.cache->len;
+    } else if (opt.cache != nullptr) opt.cache->len += nt;
     if (res != nullptr && !wk.team) {
         res->tier_slots = wk.slices.n_slots;
         res->tier_filled = wk.slices.filled();
@@ -7776,6 +7872,11 @@ const void* forward_weight(DenseResidency& dense, const std::string& name, int& 
     type = weight.type;
     return weight.p;
 }
+void forward_exchange_indexer(DenseResidency& dense, std::unique_ptr<IndexerCache>& slot) {
+    if (dense.work) dense.work->idx.swap(slot);
+    else if (slot) throw std::logic_error("missing slot residency");
+}
+
 // Graph nodes capture the mapped KV address, even if all device allocations stay put.
 void forward_session_changed(DenseResidency& dense) {
     if (!dense.work) return;

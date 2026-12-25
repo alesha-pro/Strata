@@ -5,6 +5,7 @@ Keep slots=1 for the normal GEN protocol including pinned session switching.
 """
 import argparse
 import itertools
+import os
 import json
 import queue
 import subprocess
@@ -112,7 +113,9 @@ def main():
     cmd = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not cmd or "--serve" not in cmd:
         parser.error("expected an engine command including --serve after --")
-    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as p:
+    env = dict(os.environ)
+    env["STRATA_HY41_BATCH_SLOTS"] = str(args.slots if args.slots > 1 else 0)
+    with subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as p:
         for line in p.stdout:
             if line.startswith("READY "):
                 break

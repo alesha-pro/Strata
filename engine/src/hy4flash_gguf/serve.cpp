@@ -1,6 +1,7 @@
 // src/hy4flash_gguf/serve.cpp - see include/strata/hy4flash_gguf/serve.hpp.
 #include "peer_prompt.hpp"
 #include "profile.hpp"
+#include "strata/hy4flash_gguf/indexer.hpp"
 #include "strata/hy4flash_gguf/serve.hpp"
 #include "strata/hy4flash_gguf/conversation_cache.hpp"
 #include "strata/hy4flash_gguf/smart_cache.hpp"
@@ -62,6 +63,11 @@ public:
         out = std::move(q_.front());
         q_.pop_front();
         return true;
+    }
+
+    bool pending() {
+        std::lock_guard<std::mutex> lk(m_);
+        return !q_.empty() || eof_;
     }
 
     bool eof() const { return eof_.load(); }
@@ -138,6 +144,8 @@ bool parse_gen(const std::string& line, int& max_new, SamplerConfig& sc, bool& k
     if (sc.top_p <= 0.0f) sc.top_p = 1.0f;   // the server omits it rather than sending 0
     return true;
 }
+
+#include "serve_slots.inc"
 
 }  // namespace
 
@@ -216,6 +224,15 @@ int serve_loop(const ServeState& s) {
     }
     ConversationCache conversations(s.conversation_cache_mib, s.conversation_cache_slots);
     const char* slots = std::getenv("STRATA_HY41_SESSION_SLOTS");
+    const char* batch = std::getenv("STRATA_HY41_BATCH_SLOTS");
+    char* end = nullptr;
+    const long count = batch && *batch ? std::strtol(batch, &end, 10) : 0;
+    if ((end && *end) || count < 0 || count > 16 ||
+        (count && (s.mtp || external || gpu_sampling || (slots && *slots > '1')))) {
+        std::printf("ERR batch slots require 1..16 target or DFly slots with host sampling and no snapshots\n");
+        std::fflush(stdout);
+        return 2;
+    }
     if (slots && *slots) {
         try {
             if (slots[1] || slots[0] < '0' || slots[0] > '4')
@@ -242,6 +259,14 @@ int serve_loop(const ServeState& s) {
         const char* v = std::getenv("STRATA_HY4_FLASH_NO_REUSE");
         return v != nullptr && *v == '1';
     }();
+    if (count) {
+        try {
+            return serve_slots(s, *in, int(count));
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "hy4-flash slot worker stopped: %s\n", e.what());
+            return 2;
+        }
+    }
     while (in->next(line)) {
         if (line.empty()) continue;
         if (line == "QUIT") return 0;
