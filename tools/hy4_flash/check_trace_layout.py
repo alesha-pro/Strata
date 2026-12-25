@@ -55,10 +55,12 @@ def run(args, root):
     (root / "tokens").write_text(" ".join(map(str, tokens)))
     out = root / "trace"
     env = dict(os.environ, STRATA_HY41_ENGRAM_SHARD=str(table), STRATA_HY41_TRACE_DIR=str(out),
-               STRATA_HY4_FLASH_PREFILL_EXPERT_MAJOR="1", STRATA_HY4_FLASH_PREFILL_CHUNK="256",
+               STRATA_HY4_FLASH_PREFILL_EXPERT_MAJOR="0" if args.fp32 else "1",
+               STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR="1", STRATA_HY4_FLASH_PREFILL_CHUNK="256",
                STRATA_HY4_FLASH_PREFILL_SUPERCHUNK="512", STRATA_HY4_FLASH_PREFILL_OFFLOAD_MMQ="128")
     subprocess.run([args.engine, "--model", trunk, "--hy41-direct", "--hy41-scales", args.scales,
-                    "--tokens-file", root / "tokens", "--prefix-tokens", "384", "--expert-vram", "3"],
+                    "--tokens-file", root / "tokens", "--prefix-tokens", "384", "--expert-vram", "3",
+                    *(["--hy41-teacher-fp32"] if args.fp32 else [])],
                    env=env, check=True)
     print(validate_trace(out, tokens, 384))
     data = np.memmap(out / "hidden.f16", mode="r", dtype="<f2", shape=(n, 41, 3072))
@@ -79,6 +81,7 @@ if __name__ == "__main__":
     ap.add_argument("--engram-shard", type=Path, required=True)
     ap.add_argument("--scales", type=Path, required=True)
     ap.add_argument("--scratch", type=Path, required=True, help="directory on a sparse-file-capable filesystem")
+    ap.add_argument("--fp32", action="store_true")
     ap.add_argument("--engine", default="build/strata")
     args = ap.parse_args()
     with tempfile.TemporaryDirectory(dir=args.scratch) as tmp:

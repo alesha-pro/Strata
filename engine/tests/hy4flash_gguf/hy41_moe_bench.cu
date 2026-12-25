@@ -54,7 +54,7 @@ __global__ void reference_y(const int* ids,const float* w,const float* parts,flo
 
 int main(int argc,char** argv) {
     if (argc<5) {
-        fprintf(stderr,"usage: bench GU_TYPE DOWN_TYPE M sample.bin [loop]\n");
+        fprintf(stderr,"usage: bench GU_TYPE DOWN_TYPE M sample.bin [loop|fp32]\n");
         return 2;
     }
     int gu=atoi(argv[1]),dn=atoi(argv[2]),m=atoi(argv[3]);
@@ -62,6 +62,7 @@ int main(int argc,char** argv) {
     cudaDeviceProp prop;
     CK(cudaGetDeviceProperties(&prop,0));
     if (prop.major!=8||prop.minor!=6) return 2;
+    const bool fp32=argc>5 && std::string(argv[5])=="fp32";
     const int n=m*K;
     std::mt19937 rng(4186);
     std::normal_distribution<float> normal(0,1);
@@ -85,11 +86,11 @@ int main(int argc,char** argv) {
     int *di=upload(ids);
     float *dw=upload(weights),*dx=upload(x),*y=alloc<float>(m*D),*ref=alloc<float>(m*D);
     float *parts=alloc<float>(n*D),*g=alloc<float>(m*D),*u=alloc<float>(m*D),*hidden=alloc<float>(n*D);
-    void* ws=alloc<char>(scratch(m));
+    void* ws=alloc<char>(scratch(m,fp32));
     int* bank[3];
     float* mat[3];
     std::ifstream file(argv[4],std::ios::binary);
-    const bool synthetic = gu == 22 && dn == 22 && std::string(argv[4]) == "synthetic";
+    const bool synthetic = (gu == 22 || (fp32 && (gu == 16 || gu == 18))) && dn == gu && std::string(argv[4]) == "synthetic";
     for (int a=0;a<3;a++) {
         int type=a<2?gu:dn;
         int stride=bytes(type)/4;
@@ -97,9 +98,9 @@ int main(int argc,char** argv) {
         if (synthetic) {
             // Maya-S has no IQ2_S tensors despite the pack name.
             for (auto& v:raw) v=int(rng());
-            for (size_t i=0;i<bytes(type);i+=82) {
+            for (size_t i=0;i<bytes(type);i+=block_bytes(type)) {
                 reinterpret_cast<unsigned char*>(raw.data())[i]=0;
-                reinterpret_cast<unsigned char*>(raw.data())[i+1]=0x12;
+                reinterpret_cast<unsigned char*>(raw.data())[i+1]=fp32 ? 0x05 : 0x12;
             }
         } else if (!file.read(reinterpret_cast<char*>(raw.data()),stride*4)) return 2;
         int* tmp=upload(raw);
@@ -129,7 +130,7 @@ int main(int argc,char** argv) {
     auto launch=[&](bool loop) {
         int step=loop?1:m;
         for (int i=0;i<m;i+=step)
-            run(planes,gu,dn,dx+i*D,di+i*K,nullptr,parts+i*K*D,step,10.f,ws,nullptr);
+            run(planes,gu,dn,dx+i*D,di+i*K,nullptr,parts+i*K*D,step,10.f,ws,nullptr,fp32);
         combine(parts,dw,y,m,nullptr);
     };
     launch(false);
@@ -182,10 +183,10 @@ int main(int argc,char** argv) {
     int* ds=upload(slots);
     int* dp=upload(index);
     CK(cudaMemset(parts,0xff,n*D*4));
-    run(planes,gu,dn,dx,di,ds,parts,m,10.f,ws,nullptr);
+    run(planes,gu,dn,dx,di,ds,parts,m,10.f,ws,nullptr,fp32);
     auto misses=planes;
     misses.index=dp;
-    run(misses,gu,dn,dx,di,nullptr,parts,m,10.f,ws,nullptr);
+    run(misses,gu,dn,dx,di,nullptr,parts,m,10.f,ws,nullptr,fp32);
     combine(parts,dw,y,m,nullptr);
     CK(cudaMemcpy(repeat.data(),y,m*D*4,cudaMemcpyDeviceToHost));
     if (repeat!=result) {fprintf(stderr,"split route mismatch\n");return 5;}
@@ -194,11 +195,11 @@ int main(int argc,char** argv) {
         CK(cudaMemcpy(repeat.data(),y,m*D*4,cudaMemcpyDeviceToHost));
         if (repeat!=result) {fprintf(stderr,"verify vs decode mismatch\n");return 6;}
     }
-    float baseline=argc>5?time(true,m<=16?10:1):0;
+    float baseline=argc>5 && !fp32?time(true,m<=16?10:1):0;
     printf("gu=%d dn=%d m=%d active=%d us=%.3f loop_us=%.3f GBs=%.3f TFLOPs=%.4f max_abs=%.8g cos=%.10f mean_kl=%.9g max_kl=%.9g\n",
         gu,dn,m,active,us[2],baseline,active*(2.*bytes(gu)+bytes(dn))/us[2]/1e3,
         6.*n*D*D/us[2]/1e6,peak,xy/sqrt(xx*yy),kl/m,maxkl);
     CK(cublasDestroy(handle));
     CK(cudaDeviceReset());
-    return maxkl<0.005 && xx>0 && yy>0 ? 0 : 1;
+    return maxkl<(fp32 ? 1e-8 : 0.005) && xx>0 && yy>0 ? 0 : 1;
 }
