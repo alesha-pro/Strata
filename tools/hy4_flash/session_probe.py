@@ -127,3 +127,49 @@ def transition(port, prompts, references, short=4):
     print(json.dumps(dict(transition=offers, exact=exact, slots=results)), flush=True)
     if offers[0] or not offers[1] or not all(exact):
         raise RuntimeError("DFly transition or output mismatch")
+
+
+def control(worker, prompts, references):
+    """Run a native two-slot admission and slot-local cancel, then ordinary GEN."""
+    from hy41_smoke import receive
+    n = len(references[0])
+    if len(prompts) != 2 or len(references) != 2 or n < 3:
+        raise ValueError("need two slot references with at least three tokens")
+    lines = [f"BGEN {i} {n} temperature=0 ignore_eos=1 " + ",".join(map(str, prompt))
+             for i, prompt in enumerate(prompts)]
+    print(*lines, "BSTOP 1", sep="\n", file=worker.stdin, flush=True)
+    outputs, finished = [[], []], {}
+    admission = 0
+    for line in worker.stdout:
+        f = line.strip().split()
+        if not f:
+            continue
+        if f[0] == "T":
+            outputs[admission].append(int(f[1]))
+        elif f[0] == "BADM":
+            if list(map(int, f[1:])) != [admission, 1]:
+                raise RuntimeError("bad admission " + line)
+            admission += 1
+        elif f[0] == "BT":
+            outputs[int(f[1])].append(int(f[2]))
+        elif f[0] == "BDONE":
+            slot = int(f[1])
+            finished[slot] = f[3]
+            if int(f[2]) != len(outputs[slot]):
+                raise RuntimeError("wrong BDONE count")
+            if len(finished) == 2:
+                break
+        elif f[0] == "ERR":
+            raise RuntimeError(line.strip())
+    if (admission != 2 or finished != {0: "length", 1: "cancel"} or outputs[0] != references[0]
+            or outputs[1] != references[1][:len(outputs[1])]):
+        raise RuntimeError(f"batch control mismatch {outputs} {finished}")
+    print(lines[0].replace(f"BGEN 0 {n} ", "BGEN 0 1 ", 1),
+          file=worker.stdin, flush=True)
+    first, admission_end = receive(worker, "BADM")
+    if admission_end != "BADM 0 0" or first != references[0][:1]:
+        raise RuntimeError(f"one-token admission failed {first} {admission_end}")
+    replay = singleton_reference(worker, prompts[0], n)
+    if replay["ids"] != references[0]:
+        raise RuntimeError("ordinary GEN failed after batch")
+    print(json.dumps(dict(control=finished, outputs=outputs, resumed_gen=replay)), flush=True)

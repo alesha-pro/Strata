@@ -246,6 +246,7 @@ int serve_loop(const ServeState& s) {
     if (s.conversation_cache_mib > 0 && s.conversation_cache_slots > 0)
         std::printf("INFO conversation_cache_mib=%d conversation_cache_slots=%d\n",
                     s.conversation_cache_mib, s.conversation_cache_slots);
+    if (count) std::printf("INFO batch_slots=%ld\n", count);
     std::printf("INFO hy4_flash_raw_completion=1\n");
     std::printf("READY %d stop\n", s.max_context);
     std::fflush(stdout);
@@ -261,13 +262,16 @@ int serve_loop(const ServeState& s) {
     }();
     while (in->next(line)) {
         if (line.empty()) continue;
-        // Allow singleton reference requests before the first multiplexed
-        // request. Once SLOT begins every response has a request ID.
-        if (count && line.rfind("SLOT ", 0) == 0) {
+        // BGEN uses the terminal's control channel. SLOT labels every
+        // response, for clients that multiplex requests directly.
+        if (count && (line.rfind("SLOT ", 0) == 0 || line.rfind("BGEN ", 0) == 0)) {
             try {
                 forward_session_changed(*s.fo->dense);
                 if (s.dfly) s.dfly->drafter.unbind();
-                return serve_slots(s, *in, int(count), line);
+                if (!serve_slots(s, *in, int(count), line)) return 0;
+                s.cache->len = 0;
+                conversations.clear();
+                cached.clear();
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "hy4-flash slot worker stopped: %s\n", e.what());
                 return 2;

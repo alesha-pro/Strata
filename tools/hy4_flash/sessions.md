@@ -104,3 +104,11 @@ The extra device allocation at 262144 positions is 168 MiB for Q8. It
 does not replace the expert-major prefill path. In the profiler, `dsa_h2d`
 is nested in `dsa_gather`. `moe_ep2` and `moe_ep4` measure the team including
 exchange and use the aggregate FP16 peak across two or four devices.
+
+When batch slots are enabled, Strata's terminal server can use its existing
+text protocol as well. The engine announces `INFO batch_slots=N` and
+accepts `BGEN <slot> <count> ...` with slot numbers from zero through N-1.
+Admission sends T, DONE and BADM. A continuing slot receives BT and BDONE.
+`BSTOP <slot>` cancels that stream. Ordinary GEN is available again after
+these slots drain. Switching back to GEN clears the shared prefix. Use
+`session_probe.control` to check cancellation and the return to GEN.

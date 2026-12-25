@@ -12,11 +12,26 @@ struct DecodeSlot {
     int prompt = 0, count = 0, limit = 0;
     double prompt_ms = 0;
     bool ignore_eos = false;
+    bool native = false, admitting = false;
     long accepted = 0, offered = 0;
 
+    void admission(const char* reason, bool more) {
+        // The terminal reads the first token on its control pipe. Only the
+        // following tokens go to the slot queue, after DONE and BADM.
+        std::printf("DONE %d %d %.1f 0 %s 0 0 0\nBADM %s %d\n",
+                    count, prompt, prompt_ms, reason, id.c_str(), int(more));
+        std::fflush(stdout);
+        admitting = false;
+    }
+
     void finish(const char* reason) {
-        std::printf("SLOT %s DONE %d %d %.1f %.1f %s %ld %ld 0\n", id.c_str(), count, prompt,
-                    prompt_ms, ms_since(start) - prompt_ms, reason, accepted, offered);
+        if (admitting) admission(reason, false);
+        else if (native)
+            std::printf("BDONE %s %d %s %.1f drafts=%ld:%ld\n", id.c_str(), count, reason,
+                        ms_since(start) - prompt_ms, offered, accepted);
+        else
+            std::printf("SLOT %s DONE %d %d %.1f %.1f %s %ld %ld 0\n", id.c_str(), count, prompt,
+                        prompt_ms, ms_since(start) - prompt_ms, reason, accepted, offered);
         std::fflush(stdout);
         id.clear();
     }
@@ -24,7 +39,9 @@ struct DecodeSlot {
     void emit(int token) {
         if (!count++) prompt_ms = ms_since(start);
         ids.push_back(token);
-        std::printf("SLOT %s T %d\n", id.c_str(), token);
+        if (admitting) std::printf("T %d\n", token);
+        else if (native) std::printf("BT %s %d\n", id.c_str(), token);
+        else std::printf("SLOT %s T %d\n", id.c_str(), token);
         std::fflush(stdout);
     }
 
@@ -49,7 +66,9 @@ struct IndexBinding {
     ~IndexBinding() { forward_exchange_indexer(dense, slot.index); }
 };
 
-int serve_slots(const ServeState& s, Lines& in, int capacity, const std::string& first_line) {
+// Return true to process the pending ordinary GEN after all slots drain.
+bool serve_slots(const ServeState& s, Lines& in, int capacity, std::string& first_line) {
+    const bool native = first_line.rfind("BGEN ", 0) == 0;
     std::vector<std::unique_ptr<DecodeSlot>> pool;
     std::vector<DecodeSlot*> active;
     auto& dense = *s.fo->dense;
@@ -58,16 +77,19 @@ int serve_slots(const ServeState& s, Lines& in, int capacity, const std::string&
     const int chunk = prefill_chunk_max();
     auto admit = [&](const std::string& line) {
         const auto split = line.find(' ', 5);
-        std::string key = line.substr(0, 5) == "SLOT " && split != std::string::npos
+        std::string key = line.substr(0, 5) == (native ? "BGEN " : "SLOT ") && split != std::string::npos
                         ? line.substr(5, split - 5) : "";
         if (key.empty() || key.size() > 20 || key.find_first_not_of("0123456789") != std::string::npos)
             key.clear();
         auto reject = [&](const char* reason) {
-            if (key.empty()) std::printf("ERR expected SLOT <number> GEN ...\n");
+            if (native) std::printf("ERR BGEN: %s\n", reason);
+            else if (key.empty()) std::printf("ERR expected SLOT <number> GEN ...\n");
             else std::printf("SLOT %s ERR %s\n", key.c_str(), reason);
             std::fflush(stdout);
         };
-        if (key.empty() || line.compare(split + 1, 4, "GEN ") != 0) return reject("expected GEN");
+        if (native && (key.empty() || key.size() > 2 || (key.size() > 1 && key[0] == '0') ||
+                       std::atoi(key.c_str()) >= capacity)) return reject("invalid slot");
+        if (key.empty() || (!native && line.compare(split + 1, 4, "GEN ") != 0)) return reject("expected GEN");
         if (int(active.size()) >= capacity) return reject("all slots busy");
         DecodeSlot* slot = nullptr;
         for (const auto& item : pool) {
@@ -79,7 +101,8 @@ int serve_slots(const ServeState& s, Lines& in, int capacity, const std::string&
         DflyWindow window = s.dfly_window;
         bool keep = false, reuse = false, ignore = false;
         std::vector<int32_t> ids;
-        if (!parse_gen(line.substr(split + 1), limit, sc, keep, reuse, ignore, ids, k, window, err))
+        const auto command = (native ? "GEN " : "") + line.substr(split + 1);
+        if (!parse_gen(command, limit, sc, keep, reuse, ignore, ids, k, window, err))
             return reject(err.c_str());
         if (ids.size() + size_t(limit) > size_t(s.max_context) ||
             std::any_of(ids.begin(), ids.end(), [&](int t){ return t < 0 || t >= s.vocab; }))
@@ -99,6 +122,7 @@ int serve_slots(const ServeState& s, Lines& in, int capacity, const std::string&
         }
         auto& a = *slot;
         a.id = key;
+        a.native = a.admitting = native;
         a.kv->len = 0;
         a.count = a.accepted = a.offered = 0;
         a.limit = limit;
@@ -124,6 +148,7 @@ int serve_slots(const ServeState& s, Lines& in, int capacity, const std::string&
         }
         if (logits.size() != size_t(s.vocab)) throw std::runtime_error("slot prefill logits missing");
         a.sample(s, logits.data());
+        if (a.admitting) a.admission("length", true);
         if (!a.id.empty()) active.push_back(&a);
     };
 
@@ -172,14 +197,28 @@ int serve_slots(const ServeState& s, Lines& in, int capacity, const std::string&
     for (;;) {
         while (active.empty() || in.pending()) {
             std::string line;
-            if (!in.next(line) || line == "QUIT") {
+            const bool received = in.next(line);
+            const bool solo = native && active.empty() && line.rfind("GEN ", 0) == 0;
+            if (!received || line == "QUIT" || solo) {
                 for (int i = 1; i <= 8; ++i) if (widths[i])
                     std::fprintf(stderr, "HY41_BATCH rows=%d passes=%zu\n", i, widths[i]);
                 if (s.dfly) s.dfly->drafter.unbind();
                 forward_session_changed(dense);
-                return 0;
+                if (solo) first_line = std::move(line);
+                return solo;
             }
-            if (line == "STOP") {
+            if (native && line.rfind("BSTOP ", 0) == 0) {
+                auto found = std::find_if(active.begin(), active.end(),
+                                          [&](auto* t) { return t->id == line.substr(6); });
+                if (found != active.end()) {
+                    (*found)->finish("cancel");
+                    active.erase(found);
+                }
+            } else if (native && (line == "STOP" || line.rfind("BYIELD ", 0) == 0)) {
+                // STOP targets the control channel. Already admitted slots
+                // are independent and are cancelled by BSTOP only.
+                continue;
+            } else if (line == "STOP") {
                 for (auto* item : active) item->finish("cancel");
                 active.clear();
             } else admit(line);
