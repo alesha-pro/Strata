@@ -1,5 +1,4 @@
 #include "profile.hpp"
-#include <chrono>
 // SPDX-License-Identifier: MIT
 // Single host scheduler, one compute stream per CUDA rank. The trunk remains
 // on visible device 0. Only projections and routed experts leave that device.
@@ -417,7 +416,7 @@ template<int R> class Group final : public Team {
         }
     }
 
-    void upload(Block& b, int g) {
+    void upload(Block& b, int g, uint8_t* packed, int workers) {
         Rank& r = a[g];
         auto& local = b.local[g];
         const auto& l = b.layer;
@@ -433,23 +432,58 @@ template<int R> class Group final : public Team {
         local.cold = r.alloc<uint8_t>(local.cold_bytes, true);
         Map hs, cs;
         hs.fill(-1); cs.fill(-1);
-        std::vector<uint8_t> plane;
-        size_t off = 0;
-        for (int k = 0; k < 3; ++k) {
-            const size_t n = l.stride[k];
-            plane.resize(hot * n);
-            for (int e = 0; e < experts; ++e) if (plan.owner[e] == g) {
-                int s = plan.slot[e];
-                if (s >= 0) {
-                    hs[e] = s;
-                    std::memcpy(plane.data() + n*s, l.data[k] + n*e, n);
-                } else {
-                    cs[e] = -1-s;
-                    std::memcpy(local.cold + cold*off + n*cs[e], l.data[k] + n*e, n);
+        if (packed) {
+            // The plan assigns disjoint, dense slots within each rank. Pack all
+            // three planes in the same byte layout as the serial upload below.
+            auto fill = [&](int lane) {
+                for (int e = lane; e < experts; e += workers) if (plan.owner[e] == g) {
+                    const int s = plan.slot[e];
+                    const int pos = s >= 0 ? s : -1-s;
+                    (s >= 0 ? hs : cs)[e] = pos;
+                    auto* dst = s >= 0 ? packed : local.cold;
+                    const auto size = s >= 0 ? hot : cold;
+                    for (int k = 0; k < 3; ++k) {
+                        const size_t n = l.stride[k];
+                        std::memcpy(dst + n*pos, l.data[k] + n*e, n);
+                        dst += n*size;
+                    }
+                }
+            };
+            std::vector<std::future<void>> jobs;
+            for (int t = 1; t < workers; ++t) jobs.push_back(std::async(std::launch::async, fill, t));
+            fill(0);
+            for (auto& job : jobs) job.get();
+            if (hot && capacity == hot) {
+                check(cudaMemcpy(dev, packed, hot*bytes, cudaMemcpyHostToDevice), "EP packed weights");
+            } else if (hot) {
+                // Reserve the extra live slots at the end of each device plane.
+                size_t off = 0;
+                for (int k = 0; k < 3; ++k) {
+                    const size_t n = l.stride[k];
+                    check(cudaMemcpy(dev + capacity*off, packed + hot*off, hot*n,
+                                     cudaMemcpyHostToDevice), "EP packed plane");
+                    off += n;
                 }
             }
-            check(cudaMemcpy(dev + capacity*off, plane.data(), hot*n, cudaMemcpyHostToDevice), "EP weights");
-            off += n;
+        } else {
+            std::vector<uint8_t> plane;
+            size_t off = 0;
+            for (int k = 0; k < 3; ++k) {
+                const size_t n = l.stride[k];
+                plane.resize(hot * n);
+                for (int e = 0; e < experts; ++e) if (plan.owner[e] == g) {
+                    int s = plan.slot[e];
+                    if (s >= 0) {
+                        hs[e] = s;
+                        std::memcpy(plane.data() + n*s, l.data[k] + n*e, n);
+                    } else {
+                        cs[e] = -1-s;
+                        std::memcpy(local.cold + cold*off + n*cs[e], l.data[k] + n*e, n);
+                    }
+                }
+                check(cudaMemcpy(dev + capacity*off, plane.data(), hot*n, cudaMemcpyHostToDevice), "EP weights");
+                off += n;
+            }
         }
         local.slots = r.alloc<int32_t>(experts);
         check(cudaMemcpy(local.slots, hs.data(), sizeof(hs), cudaMemcpyHostToDevice), "hot map");
@@ -1035,7 +1069,29 @@ public:
             const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
             std::fprintf(stderr, "HY4_FLASH_EP_UPLOAD ranks=%d seconds=%.3f\n", R, elapsed.count());
         } else {
-            for (auto& it : blocks) for (int g = 0; g < R; ++g) upload(it.second, g);
+            const auto* setting = std::getenv("STRATA_HY41_EP_STAGE_THREADS");
+            const int workers = setting ? std::atoi(setting) : 0;
+            if (workers < 0 || workers > 32) throw std::invalid_argument("EP staging requires 0..32 workers");
+            struct UploadBuffer {
+                uint8_t* data = nullptr;
+                ~UploadBuffer() { if (data) cudaFreeHost(data); }
+            } staging;
+            const auto load_start = std::chrono::steady_clock::now();
+            size_t peak = 0;
+            if (workers) {
+                for (const auto& item : blocks) {
+                    const auto& b = item.second;
+                    const auto& l = b.layer;
+                    for (int g = 0; g < R; ++g)
+                        peak = std::max(peak, b.plan.resident[g] * (l.stride[0] + l.stride[1] + l.stride[2]));
+                }
+                if (peak) check(cudaHostAlloc(&staging.data, peak, cudaHostAllocPortable), "EP upload staging");
+            }
+            for (auto& it : blocks) for (int g = 0; g < R; ++g) upload(it.second, g, staging.data, workers);
+            if (workers || strata::hy4_flash::profile::active)
+                std::fprintf(stderr, "HY41_EP_UPLOAD workers=%d pinned=%zu bytes=%llu wall_ms=%.3f\n",
+                             workers, peak, (unsigned long long) stats.bytes, std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - load_start).count());
         }
         std::fprintf(stderr, "HY4_FLASH_EP ranks=%d slots=%d bytes=%zu tp_output=%d cpu=%d tile=%d ordered=%d live_slots=%d\n",
                      R, stats.slots, stats.bytes, int(tp), int(bool(pool)), tile, int(ordered), live_slots);
