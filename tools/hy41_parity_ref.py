@@ -460,7 +460,7 @@ def ffn(w, x, layer, save, routes, hidden, pool=None):
     return rms(out @ w("ffn_routed_up").T + mlp(x, "_shexp"), w("post_ffw_norm"))
 
 
-def forward(model, cfg, ids, folder, routes, hidden, pool=None):
+def forward(model, cfg, ids, folder, routes, hidden, pool=None, *, all_logits=False):
     state = np.repeat(model("token_embd.weight", ids)[:, None], 4, axis=1)
     for i in range(42):
         def w(name, rows=None):
@@ -487,7 +487,7 @@ def forward(model, cfg, ids, folder, routes, hidden, pool=None):
         require(np.isfinite(state).all(), f"nonfinite state in layer {i}")
         save("state", state)
         print(f"{len(ids)} tokens: layer {i} complete", flush=True)
-    head = hc(state[:16], *(model(f"output_hc_{key}.weight") for key in ("fn", "scale", "base")))
+    head = hc(state if all_logits else state[:16], *(model(f"output_hc_{key}.weight") for key in ("fn", "scale", "base")))
     norm = rms(head, model("output_norm.weight"))
     logits = norm @ model("output.weight").T
     require(np.isfinite(logits).all(), "nonfinite logits")
@@ -608,9 +608,24 @@ def publish_trace(dst, produce):
     return True
 
 
+def check_all_logits(folder, ids_path):
+    """READY alone may describe a long router trace with only 16 logit rows."""
+    import numpy as np
+
+    ids = np.array([int(x) for x in ids_path.read_bytes().split()], dtype=np.int64)
+    require(len(ids) and np.array_equal(np.load(folder / "tokens.npy"), ids), "oracle token mismatch")
+    logits = np.load(folder / str(len(ids)) / "logits.npy", mmap_mode="r")
+    require(logits.dtype == np.float32 and logits.shape == (len(ids), 120832),
+            "expected one full-vocabulary FP32 logit row per token")
+    require(all(np.isfinite(logits[i:i+16]).all() for i in range(0, len(ids), 16)),
+            "nonfinite logit rows")
+
+
 def run(args, cfg, tensors, locations):
     if args.hidden:
         if not publish_trace(args.out, lambda path: compute(args, cfg, tensors, locations, path)):
+            if args.all_logits:
+                check_all_logits(args.out, args.ids)
             print(f"Skipping CPU trace: {args.out}/READY already exists; output unchanged")
     else:
         compute(args, cfg, tensors, locations, args.out)
@@ -645,7 +660,7 @@ def compute(args, cfg, tensors, locations, out):
             # Keep the short reference serial even when parallelizing a long batch.
             with (ThreadPoolExecutor(args.workers) if n > 16 and args.workers > 1 else nullcontext()) as pool:
                 logits = forward(model, cfg, ids[:n], folder, routes[:n],
-                                 hidden if n == len(ids) else None, pool)
+                                 hidden if n == len(ids) else None, pool, all_logits=args.all_logits)
             if n <= 16:
                 with (folder / "SHA256SUMS").open("x") as hashes:
                     for stage in sorted(folder.glob("*.npy")):
@@ -655,6 +670,8 @@ def compute(args, cfg, tensors, locations, out):
                 metrics = compare(short, logits[:len(short)])
                 (folder / "prefix.json").write_text(json.dumps(metrics, indent=2) + "\n")
             short = logits
+    if args.all_logits:
+        check_all_logits(out, args.ids)
     write_trace(out, ids, routes, args.decode_start)
     if args.hidden:
         seal_trace(out, ids, routes, args.decode_start)
@@ -671,6 +688,8 @@ def main():
     parser.add_argument("--ggml", type=Path, help="trusted libggml-base with dequantize_row_*")
     parser.add_argument("--decode-start", type=int, help="first position of recorded answer tokens")
     parser.add_argument("--hidden", action="store_true", help="save router inputs [41,T,3072] FP16")
+    parser.add_argument("--all-logits", action="store_true",
+                        help="save and verify FP32 logits for every position (default: first 16)")
     parser.add_argument("--batch-only", action="store_true", help="do not rerun short prefixes")
     parser.add_argument("--workers", type=int, default=1,
                         help="parallel expert/head jobs for >16 tokens; >1 requires threadpoolctl")

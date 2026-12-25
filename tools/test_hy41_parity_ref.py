@@ -108,6 +108,28 @@ class NumericalTests(unittest.TestCase):
     def setUpClass(cls):
         ref.np = np
 
+    def test_full_oracle_rejects_short_trace_and_invalid_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "17").mkdir()
+            ids = root / "ids"
+            ids.write_text(" ".join(map(str, range(17))))
+            np.save(root / "tokens.npy", np.arange(17))
+            path = root / "17/logits.npy"
+            rows = np.zeros((17, 120832), dtype=np.float32)
+            np.save(path, rows[:16])
+            with self.assertRaisesRegex(ValueError, "one full-vocabulary"):
+                ref.check_all_logits(root, ids)
+            np.save(path, rows)
+            ref.check_all_logits(root, ids)
+            rows[-1, -1] = np.nan
+            np.save(path, rows)
+            with self.assertRaisesRegex(ValueError, "nonfinite"):
+                ref.check_all_logits(root, ids)
+            np.save(root / "tokens.npy", np.arange(17)[::-1])
+            with self.assertRaisesRegex(ValueError, "token mismatch"):
+                ref.check_all_logits(root, ids)
+
     def test_bias_affects_choice_not_weight(self):
         bias = np.zeros(512, dtype="f")
         bias[511] = 1.0
