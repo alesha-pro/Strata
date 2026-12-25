@@ -1217,7 +1217,7 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
 
     // Derive pooled values and gates from the normalized key projection.
     const MatIn cur_in = mat_staged(mc, const_cast<float*>(cur_f16), cur_q8, n_embd, n_tok, stream, kSiteQA);
-    const bool joined = plan.engaged && compact_projections() && w.attn_k_type == w.proj_type &&
+    const bool joined = plan.engaged && compact_projections(n_tok) && w.attn_k_type == w.proj_type &&
                         concat_decode(w.attn_k_type, w.attn_k, kd, ik, w.proj, heads, wgt,
                                       cur_in, n_embd, n_tok, stream);
     if (!joined) mat_apply(cur_in, w.attn_k_type, w.attn_k, ik, n_embd, kd, n_tok, stream, kSiteQA);

@@ -2,7 +2,7 @@
 #include "strata/hy4flash_gguf/mat.hpp"
 
 namespace strata::hy4_flash {
-bool compact_projections();
+bool compact_projections(int tokens);
 
 /// Finish an output whose next mix could not take the fused path.
 void finish_output(float* out, const float* shared, const float* weight,

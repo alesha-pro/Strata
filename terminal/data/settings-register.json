@@ -16832,7 +16832,7 @@
    "doc_mentions": [],
    "status": "research",
    "owner": "HY4 Flash",
-   "note": "Join latent projections and write normalized Q8 keys directly.",
+   "note": "Join compatible attention projections and fuse latent normalization, RoPE and Q8 cache append. Set 1 for decode, 2 to include prefill where cuBLAS reductions may round differently.",
    "retire_after": "",
    "retired_in": "",
    "first_commit": "02dffe7259",

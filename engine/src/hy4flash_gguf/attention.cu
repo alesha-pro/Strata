@@ -411,7 +411,7 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
     if (cur_im.q8 == nullptr)
         cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteQA);
     const int kv_width = kv_lora + n_rot;
-    const bool compact = compact_projections() && !cur_in.packed_draft;
+    const bool compact = compact_projections(n_tok) && !cur_in.packed_draft;
     bool joined = false;
     if (compact && cur_in.q8 && wq_a_type == wkv_a_mqa_type) {
         joined = concat_decode(wq_a_type, wq_a, q_lora, out.q_resid, wkv_a_mqa, kv_width,

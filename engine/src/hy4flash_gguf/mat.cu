@@ -496,12 +496,14 @@ static bool mat_sgemm(MatCtx* mc, const float* w, const float* x, float* y, std:
 
 #include "teacher_product.inc"
 
-bool compact_projections() {
-    static const bool enabled = [] {
+bool compact_projections(int tokens) {
+    // A larger output shape can select a different cuBLAS reduction.
+    // Keep the prefill arithmetic unchanged when testing decode alone.
+    static const int mode = [] {
         const char* v = std::getenv("STRATA_HY41_COMPACT_MLA");
-        return v && std::atoi(v) != 0;
+        return v ? std::atoi(v) : 0;
     }();
-    return enabled && !teacher_fp32;
+    return !teacher_fp32 && (mode == 2 || (mode == 1 && tokens <= gemm_t()));
 }
 
 bool concat_prompt(const MatIn& input, int type, const void* a, int na, const void* b, int nb,
