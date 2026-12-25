@@ -4390,7 +4390,7 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
         if (std::strcmp(ep, "2") && std::strcmp(ep, "4"))
             throw std::invalid_argument("STRATA_HY4_FLASH_EP must be 0, 2 or 4");
         if (g.n_experts != 512 || g.top_k != 16 || g.expert_dim != 1536 || g.expert_ff != 1536 ||
-            g.hidden_dim != 3072 || prefill_borrow_on() || expert_major_on() || auto_chunk_on())
+            g.hidden_dim != 3072 || prefill_borrow_on() || auto_chunk_on())
             throw std::invalid_argument("EP needs Hy4 geometry and fixed, non-borrowed attention tiles");
         std::vector<peer::Layer> layers;
         for (int il = 0; il < blocks; ++il) if (g.layers[il].expert_ordinal >= 0) {
