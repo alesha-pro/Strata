@@ -969,12 +969,20 @@ template<int R> class Group final : public Team {
             select(0);
             profile::start("p2p_exchange", a[0].stream, 0, 4ull * m * dim * (R-1));
         }
+        // End on the joined stream. Rank zero can finish its own work
+        // while the final peer is still writing its return packet.
+        auto finish_exchange = [&] {
+            if (!profile::active) return;
+            profile::stop(main);
+            if (!cpu) profile::stop(main);
+        };
 #ifdef STRATA_HY41_SM86_MOE
         if (prompt && use_sm86(b.layer) && m >= sm86::mma_min_tokens()) grouped_rows += m;
         if (ordered) {
             // Each hot/cold map owns disjoint (token, pick) rows, all written
             // directly into rank zero. Reduce in router order, once, in FP32.
             join(main);
+            finish_exchange();
             sm86::combine(a[0].parts, weights, latent, m, main);
             if (m <= window) stats.gpu_picks += count;
             return;
@@ -982,6 +990,7 @@ template<int R> class Group final : public Team {
 #endif
         if (prompt && root) {
             join(main, true);
+            finish_exchange();
             gathered_root<R><<<m*dim/threads,threads,0,main>>>(dma[0].x, gathered, latent,
                                                                tile*dim, m*dim, box[0].error);
             check(cudaPeekAtLastError(), "EP prompt FP32 reduction");
@@ -1013,10 +1022,7 @@ template<int R> class Group final : public Team {
         // so all input reads have completed. Other ranks finish on their own
         // streams before reusing scratch. DMA prefill needs the explicit join.
         if (prompt || whole_pass) join(main);
-        if (profile::active) {
-            profile::stop(prompt ? a[0].stream : main);
-            if (!cpu) profile::stop(main);
-        }
+        finish_exchange();
         if (whole_pass && graph_return) {
             gathered_root<R><<<m*dim/threads,threads,0,main>>>(dma[0].x, gathered, latent,
                                                                tile*dim, m*dim, box[0].error);

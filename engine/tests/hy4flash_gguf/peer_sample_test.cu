@@ -2,6 +2,7 @@
 // One real GGUF expert per format, with cyclically shifted rows to populate
 // distinct slots. Compare the same layer and routes with and without EP.
 #include "peer_team.hpp"
+#include "profile.hpp"
 #include "peer_reduce.cuh"
 #include "own/hy41_moe.hpp"
 #include <algorithm>
@@ -26,7 +27,8 @@ template<class T> T* allocate(size_t n, const T* from = nullptr) {
 }
 
 int main(int argc, char** argv) try {
-    if (argc != 4) throw std::runtime_error("usage: peer_sample_test GU_TYPE DOWN_TYPE sample.bin");
+    if (argc != 4 && argc != 5)
+        throw std::runtime_error("usage: peer_sample_test GU_TYPE DOWN_TYPE sample.bin [profile.json]");
     int ranks = 0;
     check(cudaGetDeviceCount(&ranks), "visible devices");
     if (ranks != 2 && ranks != 4) return 77;
@@ -88,7 +90,9 @@ int main(int argc, char** argv) try {
     auto* dy = allocate<float>(x.size());
     auto* parts = allocate<float>(x.size()*K);
     auto* ws = allocate<uint8_t>(scratch(max_m));
+    profile::Session measurements(argc == 5 ? argv[4] : nullptr);
     for (int m : {1,8,max_m}) {
+        profile::Pass pass(m);
         if (forecast && m <= 8) {
             // Synthetic predictor targets block 2. Drain the copy stream to
             // test a guaranteed hit, independently of PCIe scheduling.

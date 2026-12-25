@@ -257,3 +257,11 @@ input generation and a final stream join. Small batches replay 64 reductions
 per graph per rank, four times per sample. Large batches run twice.
 Exactly representable test values check all ranks before and after timing.
 The stock and peer reductions do not in general have identical rounding.
+
+### Checking the peer timers
+
+Pass an optional output path after the sample file to record CUDA events
+for the three row counts in `hy4_flash_peer_sample_test`. Run the same
+sample with root DMA and with ordered reduction. Both profiles must have
+zero errors and a `p2p_exchange` stage at each row count. Use a separate
+run without profiling for timing comparisons.
