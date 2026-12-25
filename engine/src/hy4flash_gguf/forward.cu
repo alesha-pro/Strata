@@ -3532,9 +3532,11 @@ struct DenseResidency::Work {
     std::array<VerifyGraph, (DflyDrafter::kMaxK + 1) * 2> verify_graphs{};
     uint64_t verify_scratch_generation = 0;
     uint64_t tree_scratch_generation = UINT64_MAX;
+    bool resident_tree_graphs = false;
     std::vector<const void*> verify_addresses;
     std::vector<int> verify_shape;
     void invalidate_verify_graphs() {
+        resident_tree_graphs = false;
         for (auto& g : verify_graphs) {
             if (g.exec) cudaGraphExecDestroy(g.exec);
             for (auto layer : g.attention) if (layer) cudaGraphExecDestroy(layer);
@@ -4972,7 +4974,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         res != nullptr && opt.cache != nullptr && kv_format(*opt.cache) != kKvF32 && !g_layer_major &&
         !opt.picture && (opt.dfly == nullptr || opt.dfly->mode == DflyCapture::Mode::verify_window) &&
         !opt.on_block && !opt.on_attn && !opt.on_routing && !opt.teacher_state && !pt && !opt.poison_scratch;
-    if (base_pos == 0) wk.invalidate_verify_graphs();
+    // A complete peer tier has immutable expert maps for the lifetime of
+    // the team. The tree graph already reads each new position and path
+    // from device memory. Keep it until a buffer, shape or mode changes.
+    if (base_pos == 0 && !wk.resident_tree_graphs) wk.invalidate_verify_graphs();
     static const int cpu_requested=[] {
         const char* e=std::getenv("STRATA_HY4_FLASH_CPU_MISS_MAX");return e?std::atoi(e):0;
     }();
@@ -6310,6 +6315,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             wk.verify_shape = std::move(shape);
             wk.verify_scratch_generation = sc_pool.generation;
         }
+        wk.resident_tree_graphs = tree_mask && wk.team && res->peer_full;
         verify_entry = &wk.verify_graphs[(nt - 1) * 2 + (idx_engaged ? 1 : 0)];
     }
     const bool segmented = verify_entry && peer_verify && !res->peer_full;

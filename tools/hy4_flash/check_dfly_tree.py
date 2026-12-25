@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import statistics
 import subprocess
 import time
 
@@ -70,8 +71,7 @@ def run(args):
                     n = case.get("tokens", args.tokens)
                     prompt = case["prompt"] if prefix is None else prefix + case["prompt"]
                     first = generate(prompt, n, arm, prefix is not None)
-                    if ((prefix is None and first["restored"]) or
-                            (prefix is not None and first["restored"] < len(prefix))):
+                    if first["restored"] != (len(prefix) if prefix is not None else 0):
                         raise RuntimeError(f"{arm} {name} unexpected Turn 1 reuse {first['restored']}")
                     generate(case["interrupt"], 1, arm)
                     follow = prompt + first["ids"] + case["followup"]
@@ -155,6 +155,11 @@ def report(args, rows, logs):
                 if not proposal:
                     raise RuntimeError(f"{arm} no proposal statistics")
                 row["propose_ms"] = float(proposal.group(1))
+                row["proposals"] = [
+                    dict(k=int(k), w=int(w), ms=float(ms))
+                    for k, w, ms in re.findall(r"^DFLY a=\d+ k=(\d+) w=(\d+) .*?propose=([\d.]+)ms", part, re.MULTILINE)
+                    if int(k)
+                ]
                 if arm != "k7":
                     packet = re.search(r"HY4_FLASH_TREE packets=(\d+) forks=(\d+) side_wins=(\d+) suffix=(\d+)", part)
                     if not packet or int(packet.group(1)) != len(row["ids"]) - 1 - row["accepted"]:
@@ -182,6 +187,17 @@ def report(args, rows, logs):
     for arm, d in totals.items():
         subset = [r for r in rows if r["arm"] == arm]
         d["recaptures_within_turn"] = sum(r["recaptures"] for r in subset)
+        d["graphs"] = {}
+        for row in subset:
+            for w, counts in row["graph"].items():
+                bucket = d["graphs"].setdefault(w, dict(captures=0, replays=0, eager=0))
+                for key in bucket:
+                    bucket[key] += counts[key]
+        d["proposal_median_ms"] = {}
+        for k in (1, 3, 7):
+            times = [p["ms"] for r in subset for p in r.get("proposals", []) if p["k"] == k]
+            if times:
+                d["proposal_median_ms"][k] = statistics.median(times)
         d["domains"] = {}
         for name in dict.fromkeys(r["case"] for r in subset):
             pair = [r for r in subset if r["case"] == name]
