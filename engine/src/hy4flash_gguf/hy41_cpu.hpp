@@ -3,7 +3,7 @@
 #include "strata/quant/act.hpp"
 #include "strata/quant/dot.hpp"
 #include <algorithm>
-#include <array>
+#include <cmath>
 #include <stdexcept>
 
 namespace strata::hy4_flash {

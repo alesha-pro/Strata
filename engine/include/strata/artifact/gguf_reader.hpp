@@ -813,6 +813,7 @@ inline std::string check_architecture_hy4_flash(const GgufFile& g) {
     const uint64_t blocks = g.get("hy_v4_flash.block_count")->u;
     // Maya ships the complete target without an appended next-token layer.
     const auto* next = g.get("hy_v4_flash.nextn_predict_layers");
+    if (!next && blocks != 42) return "missing hy_v4_flash.nextn_predict_layers outside a 42-block target";
     if (next && !meta_is_int_type(next->type)) return "hy_v4_flash.nextn_predict_layers is not an integer";
     const uint64_t mtp = next ? next->u : 0;
     if (mtp >= blocks) return "hy_v4_flash.nextn_predict_layers is not smaller than hy_v4_flash.block_count";

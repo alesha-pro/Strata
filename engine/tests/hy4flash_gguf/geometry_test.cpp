@@ -233,6 +233,10 @@ int main(int argc, char** argv) {
             for (auto& k : maya)
                 if (k.key == "hy_v4_flash.attention.indexer.types") k.arr.pop_back();
             check(!read(dir, "maya-short", maya).empty(), "missing MTP key does not hide a short trunk index");
+            auto other = keys(43, 0);
+            other.erase(other.begin() + 2);
+            check(read(dir, "missing-nextn", other).find("nextn_predict_layers") != std::string::npos,
+                  "only a 42-block target can omit the MTP key");
         }
         {
             using namespace strata::hy4_flash;

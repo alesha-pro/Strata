@@ -3989,11 +3989,13 @@ int main(int argc, char** argv) {
             if (const char* table = std::getenv("STRATA_HY41_ENGRAM_SHARD"); table && *table) {
                 const strata::GgufFile trunk(argv[i + 1]);
                 if (strata::model_family(trunk) == strata::ModelFamily::Hy4Flash)
-                    return strata::hy4_flash::run(argc, argv);
+                    family = strata::ModelFamily::Hy4Flash;
             }
 #endif
-            const strata::GgufFile meta(strata::gguf_split_paths(argv[i + 1]).front());
-            family = strata::model_family(meta);
+            if (family == strata::ModelFamily::Unknown) {
+                const strata::GgufFile meta(strata::gguf_split_paths(argv[i + 1]).front());
+                family = strata::model_family(meta);
+            }
         } catch (const std::exception&) {
             // not readable here: the normal path below reports it
         }
