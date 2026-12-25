@@ -221,6 +221,7 @@ struct Buf {
 };
 
 struct LayerMajorCall {
+    int peer_dsa_end = 0;
     int layer=0,loaded=-1;float* state=nullptr;
     Buf weights,identity;std::size_t weight_capacity=0;int identity_count=0;
     bool stream_experts = false;
@@ -3382,6 +3383,8 @@ struct DenseResidency::Work {
     Scratch sc;
     ExpertSlices slices;
     std::unique_ptr<peer::Team> team;
+    Buf peer_dsa;
+    std::size_t peer_dsa_bytes = 0;
     int borrow_phase = -1;  // -1: never configured, 0: decode, 1: prefill
     int borrow_tokens = 0;
     bool borrow_failed = false;
@@ -4406,6 +4409,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         const auto began=std::chrono::steady_clock::now();
         for(int il=0;il<nb;++il){
             lm.layer=il;
+            lm.peer_dsa_end=0;
             for(std::size_t at=0;at<tokens.size();at+=(std::size_t)chunk){
                 const std::size_t n=std::min((std::size_t)chunk,tokens.size()-at);
                 std::vector<int32_t> part(tokens.begin()+at,tokens.begin()+at+n);
@@ -6402,6 +6406,53 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                        attn_d_n_kv,
                                        sel, n_sel, kv_view, err, stream))
                 return false;
+            // A large sparse tile would otherwise reread the mapped host
+            // backing for every query and every group of heads. The recent
+            // ring is a complete linear prefix until its first wrap. After
+            // that, materialize a single layer, shared by all its queries.
+            if (wk.team && opt.cache->is_dsa_tiered(il) && !kv_view.gathered &&
+                nt > kWindowTokens && !opt.exact_columns && !token_capturing) {
+                static const bool stage = [] {
+                    const char* v = std::getenv("STRATA_HY4_FLASH_EP_DSA_STAGE");
+                    return v && std::atoi(v) != 0;
+                }();
+                const auto& c = *opt.cache;
+                const int end = base_pos + nt;
+                if (stage && end <= c.dsa_recent_slots) {
+                    kv_view.kv_cmpr = c.kv_cmpr[il];
+                    kv_view.k_pe = c.k_pe[il];
+                } else if (stage) {
+                    const auto lat = kv_cache_lat_row_bytes(kv_lora, keys_format);
+                    const auto pe = kv_cache_pe_row_bytes(n_rot, keys_format);
+                    const auto bytes = (lat + pe) * c.max_tokens;
+                    if (bytes > wk.peer_dsa_bytes) {
+                        wk.peer_dsa = Buf(bytes);
+                        wk.peer_dsa_bytes = wk.peer_dsa.p ? bytes : 0;
+                        if (!wk.peer_dsa.p) {
+                            err = "EP DSA staging allocation failed";
+                            return false;
+                        }
+                        std::fprintf(stderr, "HY4_FLASH_EP_DSA_STAGE bytes=%zu recent=%d\n",
+                                     bytes, c.dsa_recent_slots);
+                    }
+                    auto* dst = wk.peer_dsa.as<char>();
+                    // Consecutive tiles of the same layer share this buffer.
+                    // Always repopulate it after a layer or request boundary.
+                    const int begin = g_layer_major && g_layer_major->peer_dsa_end == base_pos ? base_pos : 0;
+                    auto copy = [&](char* to, const void* from, std::size_t row) {
+                        return cudaMemcpyAsync(to + begin * row, static_cast<const char*>(from) + begin * row,
+                            (end - begin) * row, cudaMemcpyHostToDevice, stream) == cudaSuccess;
+                    };
+                    if (!copy(dst, c.host_kv_cmpr[il], lat) ||
+                        !copy(dst + c.max_tokens * lat, c.host_k_pe[il], pe)) {
+                        err = "EP DSA prompt copy failed";
+                        return false;
+                    }
+                    if (g_layer_major) g_layer_major->peer_dsa_end = end;
+                    kv_view.kv_cmpr = dst;
+                    kv_view.k_pe = dst + c.max_tokens * lat;
+                }
+            }
             // During attention, the routed FP32 output arena is dead until the
             // last tile of this layer. Stage one layer there so sparse MMA
             // never rereads selected keys over PCIe for each query and head.
