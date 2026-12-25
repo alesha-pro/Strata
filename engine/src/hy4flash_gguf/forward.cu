@@ -6311,8 +6311,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                  wk.sharded_head.prepare(res->peer_ranks, full.p, full.type, n_embd, vocab, stream))
             active_tp = &wk.sharded_head;
     }
-    const int tp_candidates = active_tp && opt.greedy_candidates && head_screen_mode != own::HeadScreenMode::Off
-                                ? head_screen_topk : 0;
+    const int tp_candidates = active_tp && !opt.prompt_rows && opt.greedy_candidates > 0 &&
+                              head_screen_mode != own::HeadScreenMode::Off ? head_screen_topk : 0;
     if (!active_tp && !tp_team && opt.greedy_candidates && head_screen_mode != own::HeadScreenMode::Off && res && opt.want_logits &&
         logit_rows >= 1 && logit_rows <= DenseResidency::Work::kPersistentMaxM) {
         W ow_pre = take(gg, head_slot, budget, "output.weight");

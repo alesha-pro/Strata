@@ -296,6 +296,8 @@ void test_sharded_head(cudaStream_t s, int ranks) {
                 CK(cudaStreamSynchronize(s));
                 auto ref = reference.get<float>(m * V);
                 auto got = result.get<float>(m * V);
+                REQUIRE(std::all_of(got.begin(), got.end(), [](float v) { return std::isfinite(v); }),
+                        "TP nonfinite sampler input M=%d K=%d pass=%d", m, k, pass);
                 if (!k) {
                     REQUIRE(!std::memcmp(ref.data(), got.data(), got.size() * sizeof(float)),
                             "TP dense rows differ M=%d pass=%d", m, pass);

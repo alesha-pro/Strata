@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT
+#include <cfloat>
+
 // Included from head.cu. EP's peer mesh is established and probed before
 // this code runs. No peer link is enabled or disabled by the head.
 namespace strata::hy4_flash::own {
@@ -32,7 +34,8 @@ __global__ void head_publish(const uint4* input, int count, uint4* one, uint4* t
         __threadfence_system();
     }
     if (i < fill) {
-        const float z = __int_as_float(0xff800000);
+        // The sampler checks every score for finiteness before its argmax.
+        const float z = -FLT_MAX;
         clear[i] = make_float4(z, z, z, z);
     }
 }
@@ -59,6 +62,10 @@ __global__ void head_candidates(const float* scores, float* logits, int offset, 
             const int col = first + i + 256 * j;
             if (col < width && col != skip) {
                 const float v = scores[col];
+                if (!isfinite(v)) {
+                    if (!pass) logits[col] = v;  // Preserve genuine model errors.
+                    continue;
+                }
                 if (v > best || (v == best && col < id)) { best = v; id = col; }
             }
         }
