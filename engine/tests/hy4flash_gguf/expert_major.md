@@ -68,6 +68,8 @@ loan. Newly released slots stay free for decode. There is no host warmup
 of those slots. On subsequent plain GPU-only direct prompts a larger loan
 can evict the keys that occupied the new scratch area. Decode reloads
 them on demand. Keys outside that area retain their physical slot.
+For a forced expert-major turn shorter than one tile, the layer-major
+fallback also admits from device storage and skips the extra host warmup.
 Placement-sensitive modes, hot caches and frozen comparisons can still
 require host transfers to restore displaced keys.
 `HY4_FLASH_PREFILL_LOAN` reports those bytes

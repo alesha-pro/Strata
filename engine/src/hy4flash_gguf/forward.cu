@@ -3815,13 +3815,16 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
             auto& es=wk.slices;std::size_t restored=0,moved=0;int count=0,kept=0;
             const char* admit = std::getenv("STRATA_HY4_FLASH_PREFILL_ADMIT");
             const char* cpu = std::getenv("STRATA_HY4_FLASH_CPU_MISS_MAX");
-            const bool gpu_only = phase && collecting_experts() && opt.hy41_direct &&
+            // Incremental prompts below one tile still use the layer-major
+            // fallback. It admits from its device layer before returning the
+            // loan, so the same no-refill policy applies to those turns.
+            const bool gpu_only = expert_major_on() && opt.hy41_direct &&
                 (!admit || std::atoi(admit)) && (!cpu || !std::atoi(cpu)) &&
                 !es.expert_net && !es.hot_cache && !wk.team && !smart::enabled() && !hy41_split_enabled() &&
                 !opt.resident_experts && !opt.host_reference && !opt.speculative &&
                 !(opt.hooks && opt.hooks->observes_routes());
             int evicted = 0;
-            if (gpu_only) {
+            if (phase && gpu_only) {
                 for (std::size_t key = 0; key < wk.decode_slot_of.size(); ++key) {
                     auto& slot = wk.decode_slot_of[key];
                     if (slot < 0) continue;
@@ -3922,7 +3925,7 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
                     es.slot_of[key]=slot;es.key_of[q.g0+slot]=(int32_t)key;es.used[q.g0+slot]=1;
                     q.next_free=std::max(q.next_free,slot+1);++count;
                 }
-                if(!phase && !wk.borrowed_super){
+                if(!phase && !wk.borrowed_super && !gpu_only){
                     // Do not return a mostly empty cold decode cache merely because prefill borrowed
                     // its capacity. Admit prompt-observed experts into FREE slots after restoring all
                     // original keys. This uses the same no-eviction policy as prefill_ring_admit.
