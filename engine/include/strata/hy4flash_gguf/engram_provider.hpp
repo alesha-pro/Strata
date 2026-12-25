@@ -4,10 +4,12 @@
 // hidden state. A step can therefore issue every table's row fetches the moment the token ids are known (before
 // layer 0), and collect each table only at the block that injects it.
 //
-// Two backends, one asynchronous contract, and no persistent device memory:
+// Four modes, one asynchronous contract, and no persistent device memory:
 //
 //   Ram    - mmap the tables (512 GB rig mode) and decode rows on a thread pool; rows land in caller-owned host
 //            memory, ready for an async copy into a small transient ring.
+//   AsyncRam - RAM with row and scale prefetch, also used by the CUDA pipeline.
+//   Nvme - Linux aligned pread pool with a 2 GiB LFU row cache, including tags.
 //   Direct - O_DIRECT reads through ngram::PleReader (NVMe2 mode) with its bounded hot-row cache, then the same
 //            pool decodes the rows.
 //
@@ -40,14 +42,15 @@ enum class EngramProviderMode {
     Ram,
     Direct,
     AsyncRam,
+    Nvme,
 };
 
-/// Reads STRATA_HY4_FLASH_ENGRAM_PROVIDER: "ram", "direct", anything else (or unset) is Off. The default is Off,
+/// Reads STRATA_HY4_FLASH_ENGRAM_PROVIDER: "ram", "async-ram", "nvme" or "direct". The default is Off,
 /// so a build or run without the variable takes the original path.
 EngramProviderMode engram_provider_mode();
 /// Resolve the provider mode for forward.cu. Explicit "ram"/"direct" behave like engram_provider_mode();
-/// "auto", "1" or "on" pick Ram when the host can hold the table plus a 16 GiB headroom, and Direct only when
-/// it cannot. The direct GGUF weight loader (--hy41-direct) does not force the O_DIRECT provider. Unset/off/0
+/// "auto", "1" or "on" use NVMe below 96 GiB total RAM or when the table plus 16 GiB will not fit.
+/// Otherwise they pick Ram. The direct GGUF weight loader (--hy41-direct) does not force the O_DIRECT provider. Unset/off/0
 /// stay Off so the default path is unchanged.
 EngramProviderMode engram_provider_resolve_mode(uint64_t required_bytes);
 const char* engram_provider_mode_name(EngramProviderMode mode);
@@ -77,7 +80,7 @@ struct EngramTableFile {
 struct EngramProviderOptions {
     EngramProviderMode mode = EngramProviderMode::Ram;
     int threads = 0;              ///< decode threads; 0 = hardware concurrency capped at 32
-    uint64_t cache_rows = 0;      ///< Direct: PleReader hot-row cache capacity in rows; 0 = 1M rows (~100 MB at 96 B)
+    uint64_t cache_rows = 0;      ///< Direct: PleReader hot-row cache capacity in rows; 0 = 1M in Direct or up to 2 GiB in Nvme
     uint32_t max_inflight = 0;    ///< Direct: outstanding SSD reads; 0 = 256 (PleReader default)
     double keepalive_ms = 0;      ///< Direct: SSD keep-alive period (0 = off; PleReader::set_keepalive)
     bool lock = false;            ///< Ram: mlock the mapped tables at open (512 GB rig mode)
@@ -146,7 +149,7 @@ public:
 
     const Stats& stats() const;
     void reset_stats();
-    /// Direct mode only: the underlying reader's counters (cache hits, dedup, reads, bytes, latency percentiles).
+    /// Direct or Nvme mode, after collection: the underlying reader's counters (cache hits, dedup, reads, bytes, latency percentiles).
     /// Returns null in Ram mode or when closed.
     const ngram::ReaderStats* direct_stats() const;
 

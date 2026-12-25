@@ -8,6 +8,7 @@
 //     collect, out-of-range and negative ids to zero rows, per-row scales, split row ranges, gather_raw.
 #include "strata/hy4flash_gguf/engram_provider.hpp"
 #include "strata/ngram/ple_reader.hpp"
+#include "strata/hy4flash_gguf/engram.hpp"
 
 #include "strata/hy4flash_gguf/fp8.hpp"
 
@@ -357,7 +358,7 @@ void test_single_table(const std::string& dir, EngramProviderMode mode, const st
     CHECK(st.raw_bytes == st.rows * t.row_bytes);
 
     // Direct mode: a second gather of the same ids is served from the hot row cache (except zero rows).
-    if (mode == EngramProviderMode::Direct) {
+    if (mode == EngramProviderMode::Direct || mode == EngramProviderMode::Nvme) {
         p.reset_stats();
         std::vector<float> again(refA.size(), 0.0f);
         CHECK(p.gather(idsA.data(), nA, head_dim, again.data(), err));
@@ -537,12 +538,21 @@ void test_resolve_mode() {
     CHECK(engram_provider_resolve_mode(std::numeric_limits<uint64_t>::max()) == EngramProviderMode::Ram);
     set("direct");
     CHECK(engram_provider_resolve_mode(1024) == EngramProviderMode::Direct);
+    set("async-ram");
+    CHECK(engram_provider_resolve_mode(0) == EngramProviderMode::AsyncRam);
+    set("nvme");
+    CHECK(engram_provider_resolve_mode(0) == EngramProviderMode::Nvme);
+#if defined(__linux__)
+    constexpr auto low = EngramProviderMode::Nvme;
+#else
+    constexpr auto low = EngramProviderMode::Direct;
+#endif
     for (const char* v : {"auto", "1", "on"}) {
         set(v);
         // --hy41-direct is the direct GGUF weight loader, not a low-RAM signal: ample host RAM picks Ram.
-        CHECK(engram_provider_resolve_mode(1024) == EngramProviderMode::Ram);
-        CHECK(engram_provider_resolve_mode(std::numeric_limits<uint64_t>::max()) ==
-              EngramProviderMode::Direct);
+        const auto selected = engram_provider_resolve_mode(1024);
+        CHECK(selected == EngramProviderMode::Ram || selected == low);
+        CHECK(engram_provider_resolve_mode(std::numeric_limits<uint64_t>::max()) == low);
     }
     set(nullptr);
 }
@@ -566,6 +576,11 @@ int main() {
     test_single_table(g_dir, EngramProviderMode::Direct, "f8_plain_direct", EngramRowFormat::F8_E4M3, 96, false);
     test_single_table(g_dir, EngramProviderMode::Ram, "q8_ram", EngramRowFormat::Q8_0, 96, false);
     test_single_table(g_dir, EngramProviderMode::Direct, "q8_direct", EngramRowFormat::Q8_0, 96, false);
+    test_single_table(g_dir, EngramProviderMode::AsyncRam, "async_ram", EngramRowFormat::F8_E4M3, 96, true);
+#if defined(__linux__)
+    test_single_table(g_dir, EngramProviderMode::Nvme, "nvme_f8", EngramRowFormat::F8_E4M3, 96, true);
+    test_single_table(g_dir, EngramProviderMode::Nvme, "nvme_q8", EngramRowFormat::Q8_0, 96, false);
+#endif
     test_split_tables(g_dir);
     test_host_scales(g_dir);
     test_resolve_mode();

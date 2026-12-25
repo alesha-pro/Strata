@@ -27,6 +27,7 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include "engram_nvme.hpp"
 
 namespace strata::hy4_flash {
 namespace {
@@ -175,6 +176,7 @@ struct EngramRowProvider::Impl {
         int end = 0;
         int head_dim = 0;
         float* out = nullptr;
+        uint8_t* raw_out = nullptr;
         const uint8_t* raw = nullptr; // Direct: raw rows for the ticket; null in Ram mode
         const Table* table = nullptr; // Direct: the single table
         std::shared_ptr<Pending> pending;
@@ -191,6 +193,7 @@ struct EngramRowProvider::Impl {
     std::mutex ticket_mu;
     uint64_t next_serial = 1;
 
+    std::unique_ptr<EngramNvme> nvme;
     ngram::PleReader reader;
     bool reader_open = false;
     struct DirectTicket {
@@ -317,26 +320,54 @@ struct EngramRowProvider::Impl {
                 t = std::move(queue.front());
                 queue.pop_front();
             }
-            run_task(t);
+            if (!nvme) {
+                run_task(t);
+                continue;
+            }
+            try {
+                const Table& tab = tables.front();
+                std::unique_ptr<uint8_t[]> storage;
+                if (!t.raw_out) storage.reset(new uint8_t[size_t(t.end) * tab.desc.row_bytes]);
+                auto* data = t.raw_out ? t.raw_out : storage.get();
+                if (!nvme->gather(t.ids, t.end, data, t.pending->error)) t.pending->failed = true;
+                else if (!t.raw_out) {
+                    const auto begin = Clock::now();
+                    nvme->parallel(t.end, [&](size_t a, size_t b) {
+                        for (size_t i = a; i < b; ++i) {
+                            float* out = t.out + i * t.head_dim;
+                            if (uint64_t(t.ids[i]) - tab.desc.row_base >= tab.desc.n_rows)
+                                std::memset(out, 0, t.head_dim * sizeof(float));
+                            else dequant_row(tab, data + i * tab.desc.row_bytes, t.ids[i], out, t.head_dim);
+                        }
+                    });
+                    unpack_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        Clock::now() - begin).count(), std::memory_order_relaxed);
+                }
+            } catch (const std::exception& e) {
+                t.pending->error = e.what();
+                t.pending->failed = true;
+            }
+            finish_task(t);
         }
     }
 
     // Enqueue [0, n_rows) split into slices. Returns the pending state; slices == 0 is already done.
     std::shared_ptr<Pending> enqueue(const int64_t* ids, int n_rows, int head_dim, float* out, const uint8_t* raw,
-                                     const Table* table, std::shared_ptr<void> keepalive) {
+                                     const Table* table, std::shared_ptr<void> keepalive, uint8_t* raw_out = nullptr) {
         auto p = std::make_shared<Pending>();
         const int th = std::max(1, threads());
         // Decode-sized batches (<= 64 rows) go out as a single task per ticket: waking a worker per row costs more than
         // the decode itself. Larger batches are split to keep every worker busy, but never below 64 rows per task.
         int slice = 0;
-        if (n_rows > 64) {
+        if (nvme) slice = n_rows;
+        else if (n_rows > 64) {
             const int want = th * 8;
             slice = (n_rows + want - 1) / want;
             if (slice < 64) slice = 64;
         } else if (n_rows > 0) {
             slice = n_rows;
         }
-        const int slices = slice > 0 ? (n_rows + slice - 1) / slice : 0;
+        const int slices = slice > 0 ? 1 + (n_rows - 1) / slice : 0;
         p->slices.store(slices, std::memory_order_relaxed);
         if (slices == 0) {
             std::lock_guard<std::mutex> lk(p->mu);
@@ -353,6 +384,7 @@ struct EngramRowProvider::Impl {
                 t.head_dim = head_dim;
                 t.out = out;
                 t.raw = raw;
+                t.raw_out = raw_out;
                 t.table = table;
                 t.pending = p;
                 t.keepalive = keepalive;
@@ -395,8 +427,8 @@ struct EngramRowProvider::Impl {
         tickets.fetch_add(1, std::memory_order_relaxed);
         rows.fetch_add((uint64_t) n_rows, std::memory_order_relaxed);
         raw_bytes.fetch_add(bytes, std::memory_order_relaxed);
-        if (mode == EngramProviderMode::Ram || mode == EngramProviderMode::AsyncRam) {
-            if (n_rows <= 64 || (mode == EngramProviderMode::AsyncRam && n_rows <= 128)) {
+        if (mode != EngramProviderMode::Direct) {
+            if (!nvme && (n_rows <= 64 || (mode == EngramProviderMode::AsyncRam && n_rows <= 128))) {
                 // Decode-sized batch: decode inline so issue returns with the rows complete. Waking a worker costs
                 // more than the decode, and the caller can already launch the layer on the GPU.
                 auto p = std::make_shared<Pending>();
@@ -464,7 +496,7 @@ struct EngramRowProvider::Impl {
             error = "Engram provider: invalid ticket";
             return false;
         }
-        if (mode == EngramProviderMode::Ram || mode == EngramProviderMode::AsyncRam) {
+        if (mode != EngramProviderMode::Direct) {
             std::shared_ptr<Pending> p;
             {
                 std::lock_guard<std::mutex> lk(ticket_mu);
@@ -535,12 +567,14 @@ struct EngramRowProvider::Impl {
         raw_bytes.store(0, std::memory_order_relaxed);
         unpack_ns.store(0, std::memory_order_relaxed);
         if (reader_open) reader.reset_stats();
+        if (nvme) nvme->stats() = {};
     }
 };
 
 EngramProviderMode engram_provider_mode() {
     static const EngramProviderMode mode = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_ENGRAM_PROVIDER");
+        if (v && !std::strcmp(v, "nvme")) return EngramProviderMode::Nvme;
         if (v && !std::strcmp(v, "async-ram")) return EngramProviderMode::AsyncRam;
         if (v != nullptr && std::strcmp(v, "ram") == 0) return EngramProviderMode::Ram;
         if (v != nullptr && std::strcmp(v, "direct") == 0) return EngramProviderMode::Direct;
@@ -553,20 +587,31 @@ EngramProviderMode engram_provider_resolve_mode(uint64_t required_bytes) {
     const char* v = std::getenv("STRATA_HY4_FLASH_ENGRAM_PROVIDER");
     if (v == nullptr || v[0] == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "0") == 0)
         return EngramProviderMode::Off;
+    if (!std::strcmp(v, "nvme")) return EngramProviderMode::Nvme;
     if (!std::strcmp(v, "async-ram")) return EngramProviderMode::AsyncRam;
     if (std::strcmp(v, "ram") == 0) return EngramProviderMode::Ram;
     if (std::strcmp(v, "direct") == 0) return EngramProviderMode::Direct;
     if (std::strcmp(v, "auto") != 0 && std::strcmp(v, "1") != 0 && std::strcmp(v, "on") != 0)
         return EngramProviderMode::Off;
+    // Keep legacy Direct on platforms without Linux O_DIRECT.
+#if defined(__linux__) && defined(O_DIRECT)
+    constexpr auto low = EngramProviderMode::Nvme;
+#else
+    constexpr auto low = EngramProviderMode::Direct;
+#endif
     // Ram needs the table resident plus room for the rest of the process; fall back to Direct when it will not fit.
     constexpr uint64_t kHeadroom = (uint64_t) 16 << 30;
-    if (required_bytes > std::numeric_limits<uint64_t>::max() - kHeadroom) return EngramProviderMode::Direct;
+    if (required_bytes > std::numeric_limits<uint64_t>::max() - kHeadroom) return low;
     uint64_t avail = 0;
     bool have_avail = false;
     if (FILE* f = std::fopen("/proc/meminfo", "r")) {
         char line[256];
         while (std::fgets(line, sizeof(line), f) != nullptr) {
             unsigned long long kb = 0;
+            if (std::sscanf(line, "MemTotal: %llu kB", &kb) == 1 && kb < (96ull << 20)) {
+                std::fclose(f);
+                return low;
+            }
             if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
                 avail = (uint64_t) kb * 1024u;
                 have_avail = true;
@@ -576,11 +621,12 @@ EngramProviderMode engram_provider_resolve_mode(uint64_t required_bytes) {
         std::fclose(f);
     }
     if (!have_avail) return EngramProviderMode::Ram;
-    return avail >= required_bytes + kHeadroom ? EngramProviderMode::Ram : EngramProviderMode::Direct;
+    return avail >= required_bytes + kHeadroom ? EngramProviderMode::Ram : low;
 }
 
 const char* engram_provider_mode_name(EngramProviderMode mode) {
     switch (mode) {
+    case EngramProviderMode::Nvme: return "nvme";
     case EngramProviderMode::AsyncRam: return "async-ram";
     case EngramProviderMode::Ram: return "ram";
     case EngramProviderMode::Direct: return "direct";
@@ -654,7 +700,7 @@ bool EngramRowProvider::open(const std::vector<EngramTableFile>& tables_in, int 
             }
         }
         if (!error.empty()) break;
-        if (options.mode == EngramProviderMode::Direct) {
+        if (options.mode == EngramProviderMode::Direct || options.mode == EngramProviderMode::Nvme) {
             if (descs.size() != 1) {
                 error = "Engram provider: direct mode expects one contiguous table file";
                 break;
@@ -668,7 +714,7 @@ bool EngramRowProvider::open(const std::vector<EngramTableFile>& tables_in, int 
             Table t;
             t.desc = d;
             const bool random = options.mode == EngramProviderMode::Ram || options.mode == EngramProviderMode::AsyncRam;
-            if (!t.rows.map(d.path, d.offset, d.n_rows * (uint64_t) d.row_bytes, options.lock, options.prefetch,
+            if (options.mode != EngramProviderMode::Nvme && !t.rows.map(d.path, d.offset, d.n_rows * (uint64_t) d.row_bytes, options.lock, options.prefetch,
                             random, error))
                 break;
             if (options.scales_host != nullptr && d.format == EngramRowFormat::F8_E4M3) {
@@ -698,6 +744,12 @@ bool EngramRowProvider::open(const std::vector<EngramTableFile>& tables_in, int 
             n_threads = hw == 0 ? 8 : std::min(32u, hw);
         }
         if (n_threads > 256) n_threads = 256;
+        if (options.mode == EngramProviderMode::Nvme) {
+            m.nvme.reset(new EngramNvme);
+            const unsigned depth = options.max_inflight ? std::min(128u, options.max_inflight) : unsigned(n_threads);
+            if (!m.nvme->open(descs.front(), options.cache_rows, depth, error)) break;
+            n_threads = 1; // one FIFO planner owns the LFU, depth threads issue parallel preads
+        }
         m.stop = false;
         m.workers.reserve((size_t) n_threads);
         for (int i = 0; i < n_threads; ++i) m.workers.emplace_back([&m] { m.worker(); });
@@ -737,6 +789,7 @@ void EngramRowProvider::close() {
         m.reader.close();
         m.reader_open = false;
     }
+    m.nvme.reset();
     m.tables.clear();
     m.opened = false;
 }
@@ -784,6 +837,13 @@ bool EngramRowProvider::gather_raw(const int64_t* ids, std::size_t count, uint32
         error = "Engram provider: null ids or destination";
         return false;
     }
+    if (m.nvme) {
+        if (count > size_t(std::numeric_limits<int>::max())) {
+            error = "Engram batch too large";
+            return false;
+        }
+        return m.wait_pending(m.enqueue(ids, int(count), m.head_dim, nullptr, nullptr, nullptr, {}, dst), error);
+    }
     if (m.mode == EngramProviderMode::Direct) {
         std::vector<uint32_t> rows32(count);
         const uint64_t table_rows = tab.desc.n_rows;
@@ -824,6 +884,7 @@ const EngramRowProvider::Stats& EngramRowProvider::stats() const {
 void EngramRowProvider::reset_stats() { impl_->reset_stats(); }
 
 const ngram::ReaderStats* EngramRowProvider::direct_stats() const {
+    if (impl_->nvme) return &impl_->nvme->stats();
     return impl_->reader_open ? &impl_->reader.stats() : nullptr;
 }
 
