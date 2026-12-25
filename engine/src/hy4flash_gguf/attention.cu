@@ -2728,6 +2728,8 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
             throw std::runtime_error("latent_moe: the shared expert's stream could not join the pass");
         shared_expert(fork->stream, q8_sh);
     }
+    if (w.hooks && w.hooks->predictor)
+        w.hooks->predictor->lookahead({w.block, w.position, n_tok, n_embd, n_expert, k, cur, nullptr, nullptr, stream});
     // gate_inp is F32.
     if (!mat_router_f32(cur_im.mc, w.gate_inp, cur, logits, n_embd, n_expert, n_tok, stream))
     launch_pdl(f32_matvec_k, (unsigned) (n_expert * n_tok), kBlock, 0, static_cast<cudaStream_t>(stream),
@@ -2737,6 +2739,8 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     if(device_epoch && (!w.async_group->device_slot_of || n_tok!=1 || !own::router_sigmoid_supported(n_expert,k)))
         throw std::runtime_error("latent_moe: invalid device-epoch descriptor");
     own::router_sigmoid(logits, w.exp_probs_b, ids, rw, n_expert, k, n_tok, routed_scale, stream);
+    if (w.hooks && w.hooks->cache)
+        w.hooks->cache->routed({w.block, w.position, n_tok, n_embd, n_expert, k, cur, ids, rw, stream});
     // Async uses only preallocated resources, with a later fork after the routing doorbell.
     // It must not execute the product's lazy TLS shared branch as well.
     if(windowed)window_publish_k<<<1,128,0,static_cast<cudaStream_t>(stream)>>>(w.window->mailbox,ids,n_tok*k);

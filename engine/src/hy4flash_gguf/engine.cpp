@@ -1661,12 +1661,23 @@ int run_impl(int argc, char** argv) {
 
     // The CLI and server use the same DFly generation loop.
     const char* draft_kind = flag_value(argc, argv, "--draft");
+    Hooks hooks;
+    SuffixDrafter suffix;
+    if (draft_kind && std::strcmp(draft_kind, "suffix") == 0) {
+        if (!serving || has_flag(argc, argv, "--mtp")) {
+            std::fprintf(stderr, "hy4-flash: --draft suffix requires --serve without --mtp\n");
+            return 2;
+        }
+        hooks.drafter = &suffix;
+        fo.hooks = &hooks;
+        draft_kind = nullptr;
+    }
     std::string draft_model;
     int draft_max = 3;
     DflyWindow draft_window = DflyWindow::fixed;
     if (draft_kind != nullptr) {
         if (std::string(draft_kind) != "dfly") {
-            std::fprintf(stderr, "\nhy4_flash: --draft %s: only dfly is supported\n", draft_kind);
+            std::fprintf(stderr, "\nhy4_flash: --draft %s: choose dfly or suffix\n", draft_kind);
             return 2;
         }
         if (has_flag(argc, argv, "--mtp")) {
@@ -1749,6 +1760,8 @@ int run_impl(int argc, char** argv) {
         ss.vocab = vocab;
         ss.sampler = sc;
         ss.stop_tokens = stop_ids;
+        if (hooks.drafter)
+            if (const char* value = flag_value(argc, argv, "--draft-tokens")) ss.draft_tokens = std::atoi(value);
         std::unique_ptr<Mtp> mtp;
         if (has_flag(argc, argv, "--mtp")) {
             int draft = 3;

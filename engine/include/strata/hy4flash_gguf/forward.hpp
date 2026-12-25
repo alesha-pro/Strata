@@ -1,4 +1,5 @@
 #pragma once
+#include "strata/hy4flash_gguf/hooks.hpp"
 #include "strata/hy4flash_gguf/vision.hpp"
 #include <cstdint>
 #include <string>
@@ -125,6 +126,7 @@ struct ForwardOptions {
     DflyCapture* dfly = nullptr;
     /// Exact 1–4-row verification requires a cache and one indexer plan for the entire window.
     bool exact_columns = false;
+    const Hooks* hooks = nullptr;
 };
 
 /// Preload the ordinary host copy or seed the bounded GPU/RAM pools before the first request.

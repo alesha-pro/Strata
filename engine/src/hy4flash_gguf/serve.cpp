@@ -136,6 +136,11 @@ int serve_loop(const ServeState& s) {
         std::fflush(stdout);
         return 2;
     }
+    SpecDrafter* external = s.fo->hooks ? s.fo->hooks->drafter : nullptr;
+    if (external && (s.dfly || s.mtp || s.draft_tokens < 1 || s.draft_tokens > 7)) {
+        std::printf("ERR serve: external drafter requires 1..7 tokens and exclusive verification\n");
+        return 2;
+    }
     const int chunk = prefill_chunk_max();
     const bool gpu_sampling=[] {const char* e=std::getenv("STRATA_HY4_FLASH_GPU_SAMPLE");return e&&std::atoi(e)!=0;}();
     const bool device_accept=[] {const char* e=std::getenv("STRATA_HY4_FLASH_DEVICE_ACCEPT");return e&&std::atoi(e)!=0;}();
@@ -253,6 +258,7 @@ int serve_loop(const ServeState& s) {
         // The drafter only has sequential text positions. Use target-only decode for
         // pictures, including subsequent generated tokens with the image position offset.
         Mtp* const request_mtp = picture ? nullptr : s.mtp;
+        SpecDrafter* const proposer_hook = picture ? nullptr : external;
 
         // ---- CONTINUE FROM THE LONGEST SHARED PREFIX.
         std::size_t reuse = 0;
@@ -321,7 +327,10 @@ int serve_loop(const ServeState& s) {
             if(gpu_sampling && want)co.device_logits_out=&device_logits;
             if(request_mtp) {
                 co.hidden_out=hidden.p+(std::size_t)(base+1)*hd;
-                co.hidden_all_rows=true;co.speculative=true;
+                co.hidden_all_rows=true;
+            }
+            if (request_mtp || proposer_hook) {
+                co.speculative=true;
                 const char* exact=std::getenv("STRATA_HY4_FLASH_VERIFY_DECODE_EQUIVALENT");
                 co.decode_equivalent=produced>0 && (exact==nullptr || std::atoi(exact)!=0);
             }
@@ -464,23 +473,27 @@ int serve_loop(const ServeState& s) {
             std::vector<float> logits;
             const int base=s.cache->len;
             std::vector<int32_t> draft;
-            const bool verifying=request_mtp && produced>0;
+            const bool verifying=(request_mtp || proposer_hook) && produced>0;
             if(verifying) {
-                request_mtp->checkpoint();
                 const auto start=std::chrono::steady_clock::now();
-                const float* h=hidden.p+(std::size_t)base*hd;
-                int32_t token=history.back();
                 const int count=std::min(s.draft_tokens,max_new-produced-1);
-                SamplerConfig greedy;
-                Sampler proposer(greedy);
-                static const bool draft_graph=[] {const char* e=std::getenv("STRATA_HY4_FLASH_MTP_GRAPH");return e&&std::atoi(e)!=0;}();
-                if(draft_graph)draft=request_mtp->draft(token,h,count);
-                else for(int j=0;j<count;++j) {
-                    std::vector<float> dl;
-                    h=request_mtp->forward({token},h,&dl);
-                    const auto next=proposer.pick(dl.data(),s.vocab,history);
-                    if(next<0)throw std::runtime_error("MTP draft logits are nonfinite");
-                    token=(int32_t)next;draft.push_back(token);
+                if (proposer_hook) {
+                    draft = checked_draft(*proposer_hook, history, count, s.vocab);
+                } else {
+                    request_mtp->checkpoint();
+                    const float* h=hidden.p+(std::size_t)base*hd;
+                    int32_t token=history.back();
+                    SamplerConfig greedy;
+                    Sampler proposer(greedy);
+                    static const bool draft_graph=[] {const char* e=std::getenv("STRATA_HY4_FLASH_MTP_GRAPH");return e&&std::atoi(e)!=0;}();
+                    if(draft_graph)draft=request_mtp->draft(token,h,count);
+                    else for(int j=0;j<count;++j) {
+                        std::vector<float> dl;
+                        h=request_mtp->forward({token},h,&dl);
+                        const auto next=proposer.pick(dl.data(),s.vocab,history);
+                        if(next<0)throw std::runtime_error("MTP draft logits are nonfinite");
+                        token=(int32_t)next;draft.push_back(token);
+                    }
                 }
                 draft_ms+=ms_since(start);drafts_offered+=(long)draft.size();++windows;
                 step={history.back()};step.insert(step.end(),draft.begin(),draft.end());
@@ -549,7 +562,7 @@ int serve_loop(const ServeState& s) {
             }
             if(verifying) {
                 s.cache->len=base+committed;
-                if(!continued){request_mtp->rewind(base);
+                if(request_mtp && !continued){request_mtp->rewind(base);
                     if(committed)catchup({step.begin(),step.begin()+committed},base);}
             }
             step.assign(1,history.back());

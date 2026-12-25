@@ -3685,7 +3685,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         return true;
     }();
-    const bool verify_prepare = dfly_graph_option && graphs_enabled() && opt.exact_columns &&
+    const bool observe_routes = opt.hooks && opt.hooks->observes_routes();
+    const bool verify_prepare = !observe_routes && dfly_graph_option && graphs_enabled() && opt.exact_columns &&
         opt.dfly != nullptr && opt.dfly->mode == DflyCapture::Mode::verify_window && nt >= 1 && nt <= DflyDrafter::kMaxK + 1 &&
         res != nullptr && opt.cache != nullptr && kv_format(*opt.cache) != kKvF32 && !g_layer_major &&
         !opt.on_block && !opt.on_attn && !opt.on_routing && !opt.teacher_state && !pt && !opt.poison_scratch;
@@ -4164,7 +4165,17 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
 
         // Use the persistent direct-I/O row reader.
         bool read = false;
-        if (res != nullptr && !jobs.empty() && engram_io_mode() == EngramIo::Direct) {
+        if (opt.hooks && opt.hooks->engram && !jobs.empty()) {
+            std::vector<int64_t> ids;
+            ids.reserve(jobs.size());
+            for (const auto& j : jobs) ids.push_back(j.id);
+            wk.engram_raw.resize(ids.size() * row_bytes);
+            const EngramBatch batch{ids.data(), ids.size(), (uint32_t) row_bytes, table->type, wk.engram_raw.data()};
+            if (!opt.hooks->engram->gather(batch, err)) return false;
+            for (std::size_t i = 0; i < jobs.size(); ++i)
+                dequant_job(i, batch.destination + i * row_bytes);
+            read = true;
+        } else if (res != nullptr && !jobs.empty() && engram_io_mode() == EngramIo::Direct) {
             if (!wk.engram) {
                 wk.engram.reset(new EngramRows);
                 std::string e;
@@ -4487,9 +4498,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // Only the mature partial-resident async T1 path is covered initially. Host observers,
     // prefill, no-cache and Graph0 retain the original implementation.
     static const bool window_graph_option=[] {const char* e=std::getenv("STRATA_HY4_FLASH_WINDOW_GRAPH");return e&&std::atoi(e)!=0;}();
-    const bool window_graph_path=window_decode && window_graph_option && graphs_enabled() &&
+    const bool window_graph_path=!observe_routes && window_decode && window_graph_option && graphs_enabled() &&
         wk.warm && opt.want_logits && !opt.logits_last_only && opt.dfly == nullptr;
-    const bool token_path = window_graph_path || (!opt.picture && !opt.speculative && token_graph_option && graphs_enabled() && async_decode &&
+    const bool token_path = window_graph_path || (!observe_routes && !opt.picture && !opt.speculative && token_graph_option && graphs_enabled() && async_decode &&
                             opt.dfly == nullptr && res != nullptr && opt.cache != nullptr && opt.want_logits && wk.warm);
     const int head_rows = opt.hidden_all_rows ? nt : opt.logits_last_only ? 1 : nt;
     const int logit_rows = opt.want_logits ? (opt.logits_last_only ? 1 : nt) : 0;
@@ -4770,7 +4781,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                              graphs_enabled() ? 1 : 0, wk.warm ? 1 : 0, wk.spec_warm_nt, verify_graph_max_nt, token_path ? 1 : 0,
                              g_layer_major ? 1 : 0, opt.cache != nullptr ? 1 : 0, base_pos);
         }
-        const bool can_capture = !opt.picture && (!opt.speculative || spec_capture) && !g_layer_major && !token_path && opt.dfly == nullptr && res != nullptr && opt.cache != nullptr && (nt == 1 || spec_capture) && base_pos > 0 &&
+        const bool can_capture = !observe_routes && !opt.picture && (!opt.speculative || spec_capture) && !g_layer_major && !token_path && opt.dfly == nullptr && res != nullptr && opt.cache != nullptr && (nt == 1 || spec_capture) && base_pos > 0 &&
                                  opt.on_block == nullptr && opt.teacher_state == nullptr &&
                                  opt.on_attn == nullptr &&
                                  opt.on_routing == nullptr && pt == nullptr && !opt.poison_scratch &&
@@ -5230,6 +5241,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 return false;
             }
             LatentMoeWeights mw{};
+            mw.hooks = opt.hooks;
+            mw.block = il;
+            mw.position = base_pos;
             // The resident stripes for every verify window, MTP's and Dfly's: the same per-entry arithmetic
             // as the token loop, one launch a stage. An explicit DFLY_MOE_WINDOW/WIDE request keeps the loop
             // it asks for; STRATA_HY4_FLASH_RESIDENT_STRIPES=0 turns the stripes off for both.
