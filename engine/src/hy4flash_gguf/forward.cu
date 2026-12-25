@@ -1,3 +1,4 @@
+#include "peer_prompt.hpp"
 #include "pgemm/prompt_gemm.hpp"
 #include "expert_major.hpp"
 #include "prefill_profile.hpp"
@@ -3608,14 +3609,14 @@ std::size_t warm_range(const void* p, std::size_t bytes) {
 int prefill_compute_chunk() {
     if(g_auto_chunk>0)return g_auto_chunk;
     const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_CHUNK");
-    if (v && std::atoi(v) > 0) return std::atoi(v);
-    return expert_major_on() ? 2048 : 512;
+    const int rows = v && std::atoi(v) > 0 ? std::atoi(v) : (expert_major_on() ? 2048 : 512);
+    return peer::canonical_prompt() ? std::min(rows, peer::canonical_rows) : rows;
 }
 
 int prefill_chunk_max() {
     if(auto_chunk_on())return auto_chunk_cap();
     const int chunk=prefill_compute_chunk();
-    if(!layer_major_on())return chunk;
+    if(!layer_major_on() || peer::canonical_prompt())return chunk;
     const char* v=std::getenv("STRATA_HY4_FLASH_PREFILL_SUPERCHUNK");
     const int cap=v?std::atoi(v):(expert_major_on()?32768:8192);
     if (expert_major_on()) return std::min(65536, std::max(chunk, cap));

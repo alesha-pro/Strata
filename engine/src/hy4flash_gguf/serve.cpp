@@ -1,4 +1,5 @@
 // src/hy4flash_gguf/serve.cpp - see include/strata/hy4flash_gguf/serve.hpp.
+#include "peer_prompt.hpp"
 #include "strata/hy4flash_gguf/serve.hpp"
 #include "strata/hy4flash_gguf/conversation_cache.hpp"
 #include "strata/hy4flash_gguf/smart_cache.hpp"
@@ -702,6 +703,9 @@ int serve_loop(const ServeState& s) {
             cached.clear();
         } else if (keep_turn) {
             history.resize(std::min(history.size(), size_t(s.cache->len)));
+            // The draft verifier may have used a different precision and
+            // reduction tree for generated tokens. Never park those as prompt KV.
+            if (peer::canonical_prompt()) history.resize(std::min(history.size(), ids.size()));
             cached = std::move(history);
         } else {
             cached.clear();

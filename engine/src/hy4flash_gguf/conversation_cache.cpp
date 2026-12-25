@@ -1,3 +1,4 @@
+#include "peer_prompt.hpp"
 #include "strata/hy4flash_gguf/conversation_cache.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/hy4flash_gguf/dfly.hpp"
@@ -127,7 +128,8 @@ void ConversationCache::clear() {
 int ConversationCache::resume(const ServeState& s, float* hidden, const std::vector<int32_t>& live,
                               const std::vector<int32_t>& prompt, bool keep_turn) {
     const int group = std::max(1, s.g->idx_key_dim > 0 ? s.g->idx_kpool : 1);
-    auto aligned = [group](int n) { return n - n % group; };
+    const int tile = peer::canonical_prompt() ? prefill_chunk_max() : group;
+    auto aligned = [group, tile](int n) { return peer::prompt_boundary(n, group, tile); };
     const int available = std::min(int(live.size()), s.cache->len);
     const int common = shared_prefix(live, prompt, available);
     const int last = int(prompt.size()) - 1; // replay last prompt token for logits

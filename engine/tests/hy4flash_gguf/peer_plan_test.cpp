@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "peer_prompt.hpp"
 #include "peer_plan.hpp"
 #ifdef NDEBUG
 #undef NDEBUG
@@ -9,6 +10,13 @@
 using namespace strata::hy4_flash::peer;
 
 int main() {
+    static_assert(prompt_boundary(0, 4, 128) == 0);
+    static_assert(prompt_boundary(127, 4, 128) == 0);
+    static_assert(prompt_boundary(196, 4, 128) == 128);
+    static_assert(prompt_boundary(188, 4, 128) == 128);
+    static_assert(prompt_boundary(4096, 4, 128) == 4096);
+    static_assert(prompt_boundary(4115, 4, 127) == 0);
+    static_assert(prompt_boundary(199, 4, 4) == 196);
     const auto exact = fit(4,100,{12800,12800,12800,12800});
     for (auto slots : exact) assert(slots == 128);
     const auto shifted = fit(4,100,{8000,15000,15000,15000});
