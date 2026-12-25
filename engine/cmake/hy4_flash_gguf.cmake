@@ -217,7 +217,8 @@ if(STRATA_BUILD_TESTS)
   if(UNIX)
     # Optional real draft + shared E/O with synthetic target context.
     add_executable(hy4_flash_dfly21_proposal EXCLUDE_FROM_ALL
-        tests/hy4flash_gguf/dfly21_proposal_test.cpp src/hy4flash_gguf/dfly.cu
+        tests/hy4flash_gguf/dfly21_proposal_test.cpp tests/hy4flash_gguf/mtp_confidence_test.cu
+        src/hy4flash_gguf/dfly.cu
         src/hy4flash_gguf/dfly_loop.cpp src/hy4flash_gguf/conversation_cache.cpp)
     target_include_directories(hy4_flash_dfly21_proposal PRIVATE src/hy4flash_gguf)
     target_compile_definitions(hy4_flash_dfly21_proposal PRIVATE

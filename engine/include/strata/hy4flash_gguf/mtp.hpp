@@ -30,7 +30,7 @@ public:
     const float* forward(const std::vector<int32_t>& tokens, const float* h_previous,
                          std::vector<float>* last_logits = nullptr);
     void catchup(const std::vector<int32_t>& tokens,const float* h_previous);
-    std::vector<int32_t> draft(int32_t token,const float* h_previous,int count);
+    std::vector<int32_t> draft(int32_t token,const float* h_previous,int count,float p_min=0);
     // Queue accepted-prefix cache repair and the next round's first draft before
     // host reads the verdict. Returns false for a not-yet-warmed shape; no work
     // is queued in that case. CUDA13 conditional graphs, separately opt-in.

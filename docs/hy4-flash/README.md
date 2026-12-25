@@ -77,6 +77,36 @@ With a 16 GiB VRAM budget and a 33,024-token context limit, the Q8_0 DFly drafte
 
 Passing `--dfly-model` selects DFly. The default is three draft tokens per verification window. Add `--draft-tokens 4` to try four or `--plan` to preview the settings.
 
+### Experimental Hy4.1-Flash verification
+
+The [DFly2.1 Q8_0 GGUF](https://huggingface.co/strata-engine/Hy4.1-Flash-Strata) contains the five draft layers from the Hy4.1 checkpoint. Pass it as `--draft-model` to the engine. The target supplies the embedding, output head, hidden state, MLA cache and sparse selections at blocks 25, 29, 33, 37 and 41. The separate NextN arm needs a target with a NextN block. SPARK-4Bit is a full target.
+
+Use these options with the CUDA GGUF engine. Keep the same context, KV format and expert budget across runs.
+
+| Experiment | Engine arguments | Environment |
+|---|---|---|
+| DFly2.1 chain | `--draft dfly --draft-model "$DRAFT" --draft-max 7` | `STRATA_HY4_FLASH_DFLY_PROPOSAL_GRAPH=1` |
+| Adaptive verification | Add `--draft-window confidence` to the chain | `STRATA_HY4_FLASH_DFLY_GATE=p_min=0.50` |
+| NextN | `--mtp --draft-tokens 4` | `STRATA_HY4_FLASH_MTP_GRAPH=1 STRATA_HY4_FLASH_MTP_P_MIN=0.50` |
+| Indexed lookup alone | `--draft suffix --draft-tokens 7` | `STRATA_HY4_FLASH_SUFFIX=1` |
+
+Set `STRATA_HY4_FLASH_SUFFIX=1` with either neural drafter to try copying six or seven tokens from the prompt or accepted output before running the drafter. A miss uses the neural proposal in the same round. With DFly, set the maximum to six or seven. Both confidence thresholds are experimental. The DFly threshold applies after calibration. The MTP threshold uses top-token softmax probability. Leave device continuation and device loop off for MTP with either feature.
+
+For a local check, build `hy4_flash_dfly21_proposal` with engine tests enabled on Linux. Set `STRATA_DFLY_GGUF` and `STRATA_HY4_FLASH_GGUF` to the draft and first target shard. Optional `STRATA_DFLY_LONG=1` exercises sparse positions up to the 256K limit. The fixture uses synthetic target states and deterministic verification logits. Its timings cover only the proposal.
+
+For full-target validation, put tokenized dialogs in a JSON list. Each object needs three arrays of token IDs. Use `prompt` for the initial message, `interrupt` for an unrelated request that replaces the active conversation, and `followup` for the next message including turn delimiters and tool results. Include repeated edits and changes to those edits so both turns exercise rejection. This example uses AngelSlim Q3_K and the synchronous host expert reference. Set `TARGET` and `ENGRAM` to the two shards. For Maya, omit `--nextn` and add `--hy41-scales "$SCALES"` to the engine command for the BF16 scale file.
+
+```bash
+STRATA_HY4_FLASH_KV=q8_0 STRATA_DF_PDL=0 STRATA_HY41_ENGRAM_SHARD="$ENGRAM" \
+python3 tools/hy4_flash/check_dfly21.py --draft "$DRAFT" --nextn \
+  --cases dialogs.json --out results --tokens 400 -- \
+  build/strata --model "$TARGET" --hy41-direct --hy41-cpu-experts \
+  --serve --context 8192 \
+  --conversation-cache-mib 1024 --conversation-cache-slots 2
+```
+
+The script shuffles the runs with a recorded seed, checks exact greedy IDs on both turns, checks cache restoration and rejects silent fallbacks. It writes `report.json` only after those checks. Decode time excludes the first token from prefill. The acceptance denominator counts proposals sent to verification.
+
 ## Launch options
 
 | Option | Default | Meaning |
@@ -90,7 +120,7 @@ Passing `--dfly-model` selects DFly. The default is three draft tokens per verif
 | `MTP=on/off` or `--mtp on/off` | Automatic | Enable or disable built-in MTP. |
 | `DRAFTING` or `--drafting` | `auto` | `auto`, `mtp`, `dfly` or `off`. |
 | `DFLY_MODEL` or `--dfly-model PATH` | Unset | External Q8_0 DFly GGUF. |
-| `DRAFT_TOKENS=N` or `--draft-tokens N` | MTP automatic, DFly `3` | MTP accepts 1–7, DFly 1–5. When MTP is enabled, the full model typically drafts three and Prune25 drafts one. |
+| `DRAFT_TOKENS=N` or `--draft-tokens N` | MTP automatic, DFly `3` | MTP accepts 1–7, DFly 1–5 and DFly2.1 1–7. When MTP is enabled, the full model typically drafts three and Prune25 drafts one. |
 | `KV` | `int8` | Latent KV precision, `int8` (Q8_0) or `fp16`. |
 | `CPU_MISS_MAX` | `16` | Maximum cache misses computed on the CPU per layer. Zero disables CPU expert execution. |
 | `--resident-experts` | Off | Split expert storage between VRAM and RAM. |

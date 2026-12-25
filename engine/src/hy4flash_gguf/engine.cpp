@@ -1713,7 +1713,8 @@ int run_impl(int argc, char** argv) {
     // The CLI and server use the same DFly generation loop.
     const char* draft_kind = flag_value(argc, argv, "--draft");
     Hooks hooks;
-    SuffixDrafter suffix;
+    const char* suffix_option = std::getenv("STRATA_HY4_FLASH_SUFFIX");
+    SuffixDrafter suffix(suffix_option && std::atoi(suffix_option));
     if (draft_kind && std::strcmp(draft_kind, "suffix") == 0) {
         if (!serving || has_flag(argc, argv, "--mtp")) {
             std::fprintf(stderr, "hy4-flash: --draft suffix requires --serve without --mtp\n");
@@ -1813,6 +1814,10 @@ int run_impl(int argc, char** argv) {
         ss.stop_tokens = stop_ids;
         if (hooks.drafter)
             if (const char* value = flag_value(argc, argv, "--draft-tokens")) ss.draft_tokens = std::atoi(value);
+        if (hooks.drafter && suffix_option && std::atoi(suffix_option) && ss.draft_tokens < 6) {
+            std::fprintf(stderr, "hy4-flash: indexed suffix needs --draft-tokens 6 or 7\n");
+            return 2;
+        }
         std::unique_ptr<Mtp> mtp;
         if (has_flag(argc, argv, "--mtp")) {
             int draft = 3;

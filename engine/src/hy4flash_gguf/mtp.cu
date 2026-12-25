@@ -13,6 +13,7 @@
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #include "own/device.hpp"
 #include "own/host_alloc.hpp"
+#include "mtp_confidence.cuh"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <algorithm>
@@ -560,7 +561,9 @@ struct Mtp::Impl {
         check(cudaGetLastError());check(cudaStreamSynchronize(stream));
         idx.n_pool=(base+nt)/kp;idx.carry=(base+nt)%kp;idx.valid_pos=kv.len=base+nt;
     }
-    std::vector<int32_t> draft(int32_t token,const float* previous,int count) {
+    std::vector<int32_t> draft(int32_t token,const float* previous,int count,float p_min) {
+        if (!(p_min >= 0 && p_min <= 1) || (p_min > 0 && have_first))
+            throw std::runtime_error("MTP confidence requires a valid threshold and a fresh chain");
         if(count<0||count>7||kv.len+count-(have_first?1:0)>kv.max_tokens)throw std::runtime_error("MTP draft extent");
         if(token<0||token>=g.vocab_size||g.idx_kpool!=4||!previous)throw std::runtime_error("MTP draft inputs/kpool");
         if(!count)return {};
@@ -605,13 +608,17 @@ struct Mtp::Impl {
                 }
                 check(cudaGraphLaunch(graph,stream));
             }
-            check(cudaMemcpyAsync(output_ids+j,chain_output,4,cudaMemcpyDeviceToDevice,stream));
+            if (p_min > 0)
+                mtp_confidence_k<<<1,512,0,stream>>>(scratch.at("logits").as<float>(), g.vocab_size,
+                                                      chain_output, p_min, output_ids+j);
+            else check(cudaMemcpyAsync(output_ids+j,chain_output,4,cudaMemcpyDeviceToDevice,stream));
             check(cudaMemcpyAsync(hidden,scratch.at("state").p,g.hidden_dim*4,cudaMemcpyDeviceToDevice,stream));
             idx.n_pool=(at+1)/kp;idx.carry=(at+1)%kp;idx.valid_pos=kv.len=at+1;
         }
         std::vector<int32_t> ids(count);check(cudaMemcpyAsync(ids.data(),output_ids,count*4,cudaMemcpyDeviceToHost,stream));
         check(cudaStreamSynchronize(stream));
-        for(int id:ids)if(id<0)throw std::runtime_error("MTP draft logits nonfinite");
+        for(int id:ids)if(id<0 && id!=kMtpCut)throw std::runtime_error("MTP draft logits nonfinite");
+        if (p_min > 0) ids.erase(std::find(ids.begin(), ids.end(), kMtpCut), ids.end());
         return ids;
     }
     bool continue_device(const RoundVerdict* verdict,void* verdict_stream,const std::vector<int32_t>& window,
@@ -737,7 +744,7 @@ void Mtp::catchup(const std::vector<int32_t>& ids,const float* hidden) {
     impl_->run(ids,hidden,nullptr,on);
     if(on)impl_->cache_warm_tokens=std::max(impl_->cache_warm_tokens,(int)ids.size());
 }
-std::vector<int32_t> Mtp::draft(int32_t token,const float* hidden,int count){return impl_->draft(token,hidden,count);}
+std::vector<int32_t> Mtp::draft(int32_t token,const float* hidden,int count,float p_min){return impl_->draft(token,hidden,count,p_min);}
 bool Mtp::continue_device(const RoundVerdict* v,void* s,const std::vector<int32_t>& input,const float* h,int base,int remaining){return impl_->continue_device(v,s,input,h,base,remaining);}
 void Mtp::finish_continue(const RoundVerdict& v,bool ran) {
     auto& i=*impl_;if(!i.continuation_pending)throw std::runtime_error("MTP no pending continuation");

@@ -6,6 +6,7 @@
 #endif
 
 #include "strata/hy4flash_gguf/dfly_loop.hpp"
+#include "strata/hy4flash_gguf/dfly_suffix.hpp"
 #include "strata/hy4flash_gguf/mat.hpp"
 #include "strata/hy4flash_gguf/mtp.hpp"
 #include <cuda_runtime.h>
@@ -15,6 +16,7 @@
 #include <atomic>
 #include <iostream>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -146,6 +148,23 @@ int serve_loop(const ServeState& s) {
     const bool device_accept=[] {const char* e=std::getenv("STRATA_HY4_FLASH_DEVICE_ACCEPT");return e&&std::atoi(e)!=0;}();
     const bool device_continue=[] {const char* e=std::getenv("STRATA_HY4_FLASH_DEVICE_CONTINUE");return e&&std::atoi(e)!=0;}();
     const bool device_loop=[] {const char* e=std::getenv("STRATA_HY4_FLASH_DEVICE_LOOP");return e&&std::atoi(e)!=0;}();
+    const char* suffix_env = std::getenv("STRATA_HY4_FLASH_SUFFIX");
+    const bool mtp_suffix = s.mtp && suffix_env && std::atoi(suffix_env);
+    float mtp_p_min = 0;
+    if (s.mtp) {
+        if (const char* p = std::getenv("STRATA_HY4_FLASH_MTP_P_MIN")) {
+            char* end = nullptr;
+            mtp_p_min = std::strtof(p, &end);
+            if (p == end || *end || !(mtp_p_min >= 0 && mtp_p_min <= 1)) {
+                std::printf("ERR MTP_P_MIN must be in [0,1]\n");
+                return 2;
+            }
+        }
+        if ((mtp_suffix || mtp_p_min > 0) && (device_continue || device_loop)) {
+            std::printf("ERR MTP confidence and suffix need DEVICE_CONTINUE=0 and DEVICE_LOOP=0\n");
+            return 2;
+        }
+    }
     if(device_loop && (!device_accept||device_continue)){std::printf("ERR DEVICE_LOOP requires DEVICE_ACCEPT and DEVICE_CONTINUE=0\n");return 2;}
     if(device_loop){
         const char* graph=std::getenv("STRATA_HY4_FLASH_MTP_GRAPH");const char* cached=std::getenv("STRATA_HY4_FLASH_MTP_CACHE_ONLY");
@@ -279,6 +298,10 @@ int serve_loop(const ServeState& s) {
             std::fflush(stdout);
         }
         std::vector<std::int32_t> history = ids;
+        if (proposer_hook) proposer_hook->begin(ids, (int) ids.size() + max_new);
+        DflySuffix mtp_lookup(mtp_suffix && request_mtp);
+        mtp_lookup.index(ids, (int) ids.size() + max_new);
+        long mtp_copies = 0;
         std::vector<std::int32_t> step = ids;
         if (ignore_eos) sc.excluded_token = s.g->eos_token_id;
         Sampler sampler(sc);
@@ -484,22 +507,35 @@ int serve_loop(const ServeState& s) {
                     draft = checked_draft(*proposer_hook, history, count, s.vocab);
                 } else {
                     request_mtp->checkpoint();
-                    const float* h=hidden.p+(std::size_t)base*hd;
-                    int32_t token=history.back();
-                    SamplerConfig greedy;
-                    Sampler proposer(greedy);
-                    static const bool draft_graph=[] {const char* e=std::getenv("STRATA_HY4_FLASH_MTP_GRAPH");return e&&std::atoi(e)!=0;}();
-                    if(draft_graph)draft=request_mtp->draft(token,h,count);
-                    else for(int j=0;j<count;++j) {
-                        std::vector<float> dl;
-                        h=request_mtp->forward({token},h,&dl);
-                        const auto next=proposer.pick(dl.data(),s.vocab,history);
-                        if(next<0)throw std::runtime_error("MTP draft logits are nonfinite");
-                        token=(int32_t)next;draft.push_back(token);
+                    int32_t suffix[7];
+                    const int copied = mtp_lookup.propose(history, std::min(7, max_new-produced-1), suffix);
+                    if (copied) {
+                        ++mtp_copies;
+                        draft.assign(suffix, suffix + copied);
+                    } else {
+                        const float* h=hidden.p+(std::size_t)base*hd;
+                        int32_t token=history.back();
+                        SamplerConfig greedy;
+                        Sampler proposer(greedy);
+                        static const bool draft_graph=[] {const char* e=std::getenv("STRATA_HY4_FLASH_MTP_GRAPH");return e&&std::atoi(e)!=0;}();
+                        if(draft_graph)draft=request_mtp->draft(token,h,count,mtp_p_min);
+                        else for(int j=0;j<count;++j) {
+                            std::vector<float> dl;
+                            h=request_mtp->forward({token},h,&dl);
+                            const auto next=proposer.pick(dl.data(),s.vocab,history);
+                            if(next<0)throw std::runtime_error("MTP draft logits are nonfinite");
+                            if (mtp_p_min > 0) {
+                                double z = 0;
+                                for (float v : dl) z += std::exp(double(v) - dl[next]);
+                                if (z * mtp_p_min > 1) break;
+                            }
+                            token=(int32_t)next;draft.push_back(token);
+                        }
                     }
                 }
                 draft_ms+=ms_since(start);drafts_offered+=(long)draft.size();++windows;
                 step={history.back()};step.insert(step.end(),draft.begin(),draft.end());
+                if (!draft.empty() && s.fo->hooks) s.fo->hooks->prefetch({history, step});
                 const auto old_size=history.size();
                 history.insert(history.end(),draft.begin(),draft.end());
                 const auto verify_start=std::chrono::steady_clock::now();
@@ -582,6 +618,9 @@ int serve_loop(const ServeState& s) {
         // fields for every model. Speculative tokens are emitted only after verification.
         std::printf("DONE %d %d %.1f %.1f %s %ld %ld %zu\n", produced, (int) ids.size(), prompt_ms,
                     total_ms - prompt_ms, finish, drafts_accepted, drafts_offered, reuse);
+        if (mtp_copies) std::fprintf(stderr,"HY4_FLASH_SUFFIX rounds=%ld\n", mtp_copies);
+        if (proposer_hook) std::fprintf(stderr, "HY4_FLASH_LOOKUP_STATS windows=%ld accepted=%ld offered=%ld\n",
+                                        windows, drafts_accepted, drafts_offered);
         if(request_mtp)std::fprintf(stderr,"HY4_FLASH_MTP_STATS windows=%ld accepted=%ld offered=%ld draft_ms=%.3f verify_ms=%.3f catchup_ms=%.3f\n",
             windows,drafts_accepted,drafts_offered,draft_ms,verify_ms,catchup_ms);
         if (s.dfly != nullptr && !picture)

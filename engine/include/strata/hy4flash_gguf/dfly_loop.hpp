@@ -45,9 +45,6 @@ struct DflyRuntime {
     /// The confidence window's measured cost of a round minus its proposal, by kv. It describes the card, so
     /// requests share it.
     DflyWindowCosts verify_costs;
-    // Optional token lookahead. Both spans are borrowed. The anchor ends
-    // history and begins the verify rows. Prefetch must never commit rows.
-    std::function<void(const std::vector<int32_t>&, const std::vector<int32_t>&)> prefetch;
     /// false after a failure (`dfly_generate` reset the target to 0, or the worker must restart). A request
     /// then needs `cache.len == 0`; a caller that has put the cache back into a known state some other way
     /// (serve restoring a parked conversation whole) may set it true again.

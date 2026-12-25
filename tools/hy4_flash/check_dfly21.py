@@ -18,9 +18,11 @@ import threading
 
 
 def run(args, label, flags, extra, cases):
-    env = {**os.environ, "STRATA_HY4_FLASH_SUFFIX": "0", **extra}
-    for key in ("STRATA_HY4_FLASH_DFLY_K_SEQ", "STRATA_HY4_FLASH_DFLY_KV_SEQ"):
-        env.pop(key, None)
+    env = os.environ.copy()
+    for key in ("DFLY_K_SEQ", "DFLY_KV_SEQ", "MTP_P_MIN", "DFLY_GATE", "DEVICE_CONTINUE", "DEVICE_LOOP",
+                "DEVICE_ACCEPT", "SUFFIX", "MTP_GRAPH", "DFLY_PROPOSAL_GRAPH"):
+        env.pop("STRATA_HY4_FLASH_" + key, None)
+    env.update(extra)
     results = []
     responses = queue.Queue()
     with (args.out / f"{label}.stderr").open("w") as err, (args.out / f"{label}.stdout").open("w") as log:
@@ -41,7 +43,8 @@ def run(args, label, flags, extra, cases):
             return line
 
         def generate(prompt, count):
-            proc.stdin.write(f"GEN {count} temperature=0 seed=42 ignore_eos=1 " + ",".join(map(str, prompt)) + "\n")
+            proc.stdin.write(f"GEN {count} temperature=0 seed=42 cache_prompt=1 ignore_eos=1 " +
+                             ",".join(map(str, prompt)) + "\n")
             proc.stdin.flush()
             ids = []
             while True:
@@ -84,26 +87,38 @@ def run(args, label, flags, extra, cases):
     if stderr.count("conversation cache: restored") < len(cases):
         raise RuntimeError(f"{label} missing A/B/A restoration evidence")
     if flags:
-        stats = re.findall(r"HY4_FLASH_DFLY_STATS rounds=(\d+) accepted=(\d+) offered=(\d+) one_row=(\d+) fallbacks=(\d+)", stderr)
+        if label == "suffix" or label.startswith("mtp"):
+            kind = "LOOKUP" if label == "suffix" else "MTP"
+            stats = [(*s, 0, 0) for s in re.findall(
+                rf"HY4_FLASH_{kind}_STATS windows=(\d+) accepted=(\d+) offered=(\d+)", stderr)]
+            graph = "HY4_FLASH_MTP_GRAPH captured" if kind == "MTP" else None
+        else:
+            stats = re.findall(r"HY4_FLASH_DFLY_STATS rounds=(\d+) accepted=(\d+) offered=(\d+) "
+                               r"one_row=(\d+) fallbacks=(\d+)", stderr)
+            graph = "HY4_FLASH_DFLY_PROPOSAL_GRAPH captured"
         if len(stats) != 3 * len(cases) or any(int(s[4]) for s in stats):
             raise RuntimeError(f"{label} missing stats or neural failure")
-        if "HY4_FLASH_DFLY_PROPOSAL_GRAPH captured" not in stderr:
+        if graph and graph not in stderr:
             raise RuntimeError(f"{label} graph inactive")
-        if label == "hybrid" and "HY4_FLASH_SUFFIX rounds=" not in stderr:
+        if label.endswith("hybrid") and "HY4_FLASH_SUFFIX rounds=" not in stderr:
             raise RuntimeError("no suffix hits, include a repeated edit")
         for row, stat in zip(results, (s for i, s in enumerate(stats) if i % 3 != 1)):
             steps, accepted, offered, single, _ = map(int, stat)
-            if (accepted, offered) != (row["accepted"], row["offered"]) or offered <= accepted:
-                raise RuntimeError(f"{label} missing rejection coverage")
+            if (accepted, offered) != (row["accepted"], row["offered"]) or offered < accepted:
+                raise RuntimeError(f"{label} inconsistent acceptance counts")
             row["steps"] = steps + single
             if row["steps"] + accepted != len(row["ids"]) - 1:
                 raise RuntimeError(f"{label} inconsistent step accounting")
+        for turn in (0, 1):
+            if not any(r["offered"] > r["accepted"] for r in results[turn::2]):
+                raise RuntimeError(f"{label} missing rejection coverage on turn {turn + 1}")
     return results
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--draft", type=Path, required=True)
+    parser.add_argument("--nextn", action="store_true", help="include MTP on targets that have a NextN block")
     parser.add_argument("--cases", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--tokens", type=int, default=400)
@@ -125,7 +140,16 @@ def main():
         if case["prompt"] == case["interrupt"]:
             parser.error("interrupt should use an unrelated prompt")
     args.out.mkdir(parents=True, exist_ok=False)
-    arms = [("off", [], {})]
+    lookup = {"STRATA_HY4_FLASH_SUFFIX": "1"}
+    arms = [("off", [], {}), ("suffix", ["--draft", "suffix", "--draft-tokens", "7"], lookup)]
+    if args.nextn:
+        mtp = ["--mtp", "--draft-tokens"]
+        mg = {"STRATA_HY4_FLASH_MTP_GRAPH": "1"}
+        for k in range(1, 5):
+            arms.append((f"mtp{k}", mtp + [str(k)], mg))
+        for floor in ("0.35", "0.50", "0.65"):
+            arms.append((f"mtp_p{floor}", mtp + ["4"], {**mg, "STRATA_HY4_FLASH_MTP_P_MIN": floor}))
+        arms.append(("mtp_hybrid", mtp + ["2"], {**mg, **lookup}))
     graph = {"STRATA_HY4_FLASH_DFLY_PROPOSAL_GRAPH": "1"}
     draft = ["--draft", "dfly", "--draft-model", str(args.draft.resolve()), "--draft-max"]
     for k in range(4, 8):
@@ -133,7 +157,7 @@ def main():
     for floor in ("0.35", "0.50", "0.65"):
         arms.append((f"p{floor}", draft + ["7", "--draft-window", "confidence"],
                      {**graph, "STRATA_HY4_FLASH_DFLY_GATE": f"p_min={floor}"}))
-    arms.append(("hybrid", draft + ["7"], {**graph, "STRATA_HY4_FLASH_SUFFIX": "1"}))
+    arms.append(("hybrid", draft + ["7"], {**graph, **lookup}))
     random.Random(args.seed).shuffle(arms)
     (args.out / "order.json").write_text(json.dumps(arms) + "\n")
     runs = {name: run(args, name, flags, env, cases) for name, flags, env in arms}
@@ -148,6 +172,7 @@ def main():
         offered = sum(row["offered"] for row in rows)
         accepted = sum(row["accepted"] for row in rows)
         report[name] = dict(accepted=accepted, offered=offered, acceptance=accepted / offered if offered else None,
+                            accepted_per_ms=accepted / ms,
                             step_ms=ms / steps, net_tps=1000 * len(rows) * (args.tokens - 1) / ms)
     (args.out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))

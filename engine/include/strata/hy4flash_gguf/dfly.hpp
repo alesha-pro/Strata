@@ -70,8 +70,8 @@ public:
     DflyResult propose(int32_t anchor, int a, const DflyContext& ctx, int k, int32_t* draft, float* confidence,
                        std::string& err);
 
-    /// A successful proposal (a, w) that the same-window verify has not consumed yet. `w` is the rows the
-    /// proposal wrote, [a, a+w) of the five layers.
+    /// A successful proposal awaiting verification. w = k+1 target rows.
+    /// The drafter writes w rows in schema 1 and w-1 rows in schema 2.
     struct Pending {
         bool active = false;
         int a = 0, w = 0;

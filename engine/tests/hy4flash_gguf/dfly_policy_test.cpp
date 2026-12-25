@@ -2,6 +2,7 @@
 #include "strata/hy4flash_gguf/dfly_policy.hpp"
 
 #include "strata/hy4flash_gguf/dfly_suffix.hpp"
+#include "strata/hy4flash_gguf/hooks.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -44,6 +45,13 @@ int main() {
         check(index.propose(h, 6, out) == 6 && out[0] == 31 && out[5] == 36, "output hit");
         DflySuffix fresh(true);
         check(fresh.propose({13,14,15,16,99}, 7, out) == 0, "no stale suffix on next turn");
+        SuffixDrafter standalone(true);
+        standalone.begin(h, 100);
+        check(checked_draft(standalone, h, 7, 100) == std::vector<int32_t>({31,32,33,34,35,36,37}),
+              "standalone indexed proposal");
+        std::vector<int32_t> second{0,1,2,3,4,5,6,7,8,9,13,14,15,16,99};
+        standalone.begin(second, 100);
+        check(checked_draft(standalone, second, 7, 100).empty(), "standalone request reset");
     }
     // --draft-window's names.
     {

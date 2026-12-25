@@ -231,7 +231,8 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
 
     // ---- the drafter, once the target is warm: the expert tier has been sized from the VRAM that was free.
     // Checked before anything is output, so a request that cannot draft fails without a partial answer.
-    const bool offload_verify = !dense_experts_complete(dense);
+    // The synchronous host reference has no expert tier or async window.
+    const bool offload_verify = !fo.host_reference && !dense_experts_complete(dense);
     // The peer executor has its own CPU miss join for every verify width.
     if (offload_verify && !dense.peer_ranks && !expert_window_enabled()) {
         err = "dfly: a partial expert tier requires the offload verification window "
@@ -310,7 +311,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         if (!copied && k > 0 && !rt.drafter.consume_pending(a, w, ctx.generation, err))
             return fail("dfly: the verify does not match the pending proposal: " + err);
 
-        if (kv && rt.prefetch) rt.prefetch(history, inputs);
+        if (kv && fo.hooks) fo.hooks->prefetch({history, inputs});
         // ---- the verify: one exact pass, every row's logits, the window captured
         ForwardOptions co = fo;
         co.history = &history;   // the committed sequence; the window's own tokens come from `inputs`
@@ -321,7 +322,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         // With offloaded experts use the target's ordinary speculative verification window.
         // The capture still records all candidate rows for Dfly's next proposal and rewind.
         co.speculative = offload_verify;
-        co.decode_equivalent = offload_verify;
+        co.decode_equivalent = offload_verify || fo.host_reference;
         co.exact_columns = true;
         rt.win.mode = DflyCapture::Mode::verify_window;
         dlg = nullptr;

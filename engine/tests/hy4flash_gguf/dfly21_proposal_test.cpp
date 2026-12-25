@@ -161,11 +161,22 @@ static void two_turn(const Geometry& g, const char* dp, DenseResidency& dense, K
     require(indexer_cache_init(idx, std::vector<int32_t>(rt.win.n_idx_layers, 1), g.idx_key_dim, 4, 4096, err), err);
     setenv("STRATA_HY4_FLASH_SUFFIX", "1", 1);
     setenv("STRATA_HY4_FLASH_DFLY_PROPOSAL_GRAPH", "1", 1);
-    int prefetches = 0;
-    rt.prefetch = [&](const auto& h, const auto& in) {
-        require(h.size() == (size_t) cache.len + 1 && h.back() == in.front(), "lookahead alignment");
-        ++prefetches;
-    };
+    struct Observer : IExpertPredictor, EngramProvider {
+        int calls = 0;
+        KvCache* active = nullptr;
+        bool gather(const EngramBatch&, std::string&) override { return false; }
+        void lookahead(const RouteTap&) override {}
+        void prefetch(const DraftLookahead& b) override {
+            require(b.history.size() == (size_t) active->len + 1 && b.history.back() == b.inputs.front(),
+                    "lookahead alignment");
+            ++calls;
+        }
+    } predictor, engram;
+    predictor.active = engram.active = &cache;
+    Hooks hooks;
+    hooks.predictor = &predictor;
+    hooks.engram = &engram;
+    fo.hooks = &hooks;
     for (int reject = 0; reject <= 7; ++reject) {
         ConversationCache sessions(64, 1);
         cache.len = idx.valid_pos = idx.carry = idx.n_pool = 0;
@@ -205,15 +216,18 @@ static void two_turn(const Geometry& g, const char* dp, DenseResidency& dense, K
             }
         }
     }
-    require(prefetches > 16, "missing neural fallbacks");
+    require(predictor.calls > 16 && predictor.calls == engram.calls, "missing lookahead on neural fallback");
     current_idx = nullptr;
     std::puts("PASS synthetic greedy turns 1/2, parked session, reject 0..6 and full match, 224 IDs");
 }
+
+void check_mtp_confidence();
 
 int main() try {
     const char* dp = std::getenv("STRATA_DFLY_GGUF");
     const char* tp = std::getenv("STRATA_HY4_FLASH_GGUF");
     if (!dp || !tp) return 77;
+    check_mtp_confidence();
     check_carry();
     strata::GgufFile f(tp);
     Geometry g;
@@ -226,7 +240,8 @@ int main() try {
     fixture.output = output.data;
     DenseResidency dense;
     KvCache cache;
-    constexpr int capacity = 4096;
+    const bool long_test = std::getenv("STRATA_DFLY_LONG") != nullptr;
+    const int capacity = long_test ? 262144 : 4096;
     require(kv_cache_init(cache, 42, g.kv_lora_rank, g.rope_dim, capacity, kKvQ8, err), err);
     DflyDrafter d;
     require(d.load(dp, g, err), err);
@@ -240,8 +255,10 @@ int main() try {
     for (int i = 0; i < (int) h.size(); ++i) h[i] = std::sin(0.17f * i);
     gpu(cudaMemcpy(cap.hidden, h.data(), h.size() * sizeof(float), cudaMemcpyHostToDevice));
     int checked = 0;
-    for (int k = 1; k <= 7; ++k) for (int sparse : {0, 1}) for (int turn : {0, 1, 2}) {
-        const int pos = (sparse ? 3000 : 200) + (turn == 1 ? 9 : -turn);
+    for (int k = 1; k <= 7; ++k) for (int sparse : {0, 1}) for (int turn : {0, 1, 2, 3, 4}) {
+        if (turn > 2 && !(long_test && sparse)) continue;
+        const int pos = turn == 3 ? 261632 : turn == 4 ? capacity - k - 1 :
+                        (sparse ? 3000 : 200) + (turn == 1 ? 9 : -turn);
         cache.len = pos;
         cap.pos_begin = pos - 1 - (turn & 1);
         ++cap.generation;
@@ -249,6 +266,8 @@ int main() try {
         cap.n_sel = sparse ? 2048 : 0;
         std::vector<int32_t> sel(2 * cap.n_sel);
         for (int i = 0; i < (int) sel.size(); ++i) sel[i] = i % 2048 + turn;
+        if (turn > 2) for (int i = 0; i < (int) sel.size(); ++i)
+            sel[i] = i % 2048 == 0 ? 1 : pos - 2048 + i % 2048;
         if (sparse) for (void* p : cap.sel)
             gpu(cudaMemcpy(p, sel.data(), sel.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
         DflyContext ctx;
@@ -274,15 +293,22 @@ int main() try {
                 for (auto region : {std::make_pair(cache.kv_cmpr[b], stride),
                                     std::make_pair(cache.k_pe[b], (size_t) g.rope_dim * 2)}) {
                     auto& bytes = tails[graph];
-                    const auto first = bytes.size(), len = (pos + k + 1) * region.second;
-                    bytes.resize(first + len);
-                    gpu(cudaMemcpy(bytes.data() + first, region.first, len, cudaMemcpyDeviceToHost));
+                    // At 256K sample the two prefix sentinels and both sides
+                    // of the write, avoiding a GiB host transfer per replay.
+                    const int lo = pos > 4096 ? pos - 8 : 2;
+                    const auto first = bytes.size(), len = (pos - lo + k + 1) * region.second;
+                    bytes.resize(first + 2 * region.second + len);
+                    gpu(cudaMemcpy(bytes.data() + first, region.first, 2 * region.second, cudaMemcpyDeviceToHost));
+                    gpu(cudaMemcpy(bytes.data() + first + 2 * region.second,
+                                   static_cast<const char*>(region.first) + lo * region.second, len,
+                                   cudaMemcpyDeviceToHost));
                     const auto begin = bytes.begin() + first;
+                    const auto write = begin + (pos - lo + 2) * region.second;
                     const auto nonzero = [](unsigned char v) { return v != 0; };
                     require(std::all_of(begin, begin + 2 * region.second, [](unsigned char v) { return v == 0x1c; }) &&
-                            std::none_of(begin + 2 * region.second, begin + pos * region.second, nonzero) &&
+                            std::none_of(begin + 2 * region.second, write, nonzero) &&
                             std::none_of(bytes.end() - region.second, bytes.end(), nonzero), "KV overwrite");
-                    require(std::any_of(begin + pos * region.second, bytes.end(), nonzero), "empty draft KV");
+                    require(std::any_of(write, bytes.end(), nonzero), "empty draft KV");
                 }
             }
         }
@@ -296,7 +322,7 @@ int main() try {
             for (int i = 0; i < k; ++i) std::printf(" %d/%a", ids[0][i], (double) conf[0][i]);
             std::puts("");
         }
-        if (turn == 2 && k >= 4 && std::getenv("STRATA_DFLY_BENCH")) {
+        if ((turn == 2 || turn == 3) && k >= 4 && std::getenv("STRATA_DFLY_BENCH")) {
             for (int graph : {0, 1}) {
                 setenv("STRATA_HY4_FLASH_DFLY_PROPOSAL_GRAPH", graph ? "1" : "0", 1);
                 constexpr int rounds = 32;
@@ -307,8 +333,8 @@ int main() try {
                     d.drop_pending();
                 }
                 const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t);
-                std::printf("proposal_only synthetic=1 k=%d selections=%d graph=%d rounds=%d mean_ms=%.4f\n",
-                            k, cap.n_sel, graph, rounds, ms.count() / rounds);
+                std::printf("proposal_only synthetic=1 k=%d selections=%d graph=%d pos=%d rounds=%d mean_ms=%.4f\n",
+                            k, cap.n_sel, graph, pos, rounds, ms.count() / rounds);
             }
         }
         ++checked;

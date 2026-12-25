@@ -59,8 +59,8 @@ public:
     /// `verify_costs` outlives the gate and is shared by the process's requests.
     DflyConfidenceGate(const DflyGateConfig& c, DflyWindowCosts* verify_costs);
 
-    /// How many of the k drafts to verify, 0..k, from their confidences. The request's first round verifies
-    /// all k: it sets lambda.
+    /// First verify the prefix above p_min to set lambda. Later rounds
+    /// also account for the cost of each additional target row.
     int choose(const float* conf, int k);
     /// After the rewind: kv drafts verified, m outputs, r matched; `rest_ms` the round minus the proposal,
     /// `round_ms` the whole round. `conf` the same values `choose` saw.

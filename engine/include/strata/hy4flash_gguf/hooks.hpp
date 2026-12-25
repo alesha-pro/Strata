@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strata/hy4flash_gguf/dfly_suffix.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -19,9 +21,16 @@ struct RouteTap {
     const float* weights;
     void* stream;
 };
+// Borrowed host spans until prefetch returns. The last committed token
+// ends history and starts inputs. All subsequent inputs are unverified.
+struct DraftLookahead {
+    const std::vector<int32_t>& history;
+    const std::vector<int32_t>& inputs;
+};
 struct IExpertPredictor {
     virtual ~IExpertPredictor() = default;
     virtual void lookahead(const RouteTap&) = 0;
+    virtual void prefetch(const DraftLookahead&) {}
 };
 struct SmartExpertCache {
     virtual ~SmartExpertCache() = default;
@@ -39,10 +48,12 @@ struct EngramBatch {
 struct EngramProvider {
     virtual ~EngramProvider() = default;
     virtual bool gather(const EngramBatch&, std::string& error) = 0;
+    virtual void prefetch(const DraftLookahead&) {}
 };
 
 struct SpecDrafter {
     virtual ~SpecDrafter() = default;
+    virtual void begin(const std::vector<int32_t>&, int) {}
     // History includes the last committed token. No rejected guesses survive.
     virtual std::vector<int32_t> propose(const std::vector<int32_t>& history, int limit) = 0;
 };
@@ -53,11 +64,29 @@ struct Hooks {
     EngramProvider* engram = nullptr;
     SpecDrafter* drafter = nullptr;
     bool observes_routes() const { return predictor || cache; }
+    void prefetch(const DraftLookahead& batch) const {
+        if (predictor) predictor->prefetch(batch);
+        if (engram) engram->prefetch(batch);
+    }
 };
 
 class SuffixDrafter final : public SpecDrafter {
+    bool indexed_;
+    DflySuffix lookup_{false};
+
 public:
+    explicit SuffixDrafter(bool indexed = false) : indexed_(indexed) {}
+    void begin(const std::vector<int32_t>& prompt, int reserve) override {
+        if (!indexed_) return;
+        lookup_ = DflySuffix(true);
+        lookup_.index(prompt, reserve);
+    }
     std::vector<int32_t> propose(const std::vector<int32_t>& h, int limit) override {
+        if (indexed_) {
+            int32_t ids[7];
+            const int k = lookup_.propose(h, std::min(limit, 7), ids);
+            return {ids, ids + k};
+        }
         if (limit <= 0 || h.size() < 3) return {};
         // Longest suffix first, most recent occurrence on ties. Bound scan
         // time independently of the size of the model's context window.
