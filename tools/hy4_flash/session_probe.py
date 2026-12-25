@@ -173,3 +173,76 @@ def control(worker, prompts, references):
     if replay["ids"] != references[0]:
         raise RuntimeError("ordinary GEN failed after batch")
     print(json.dumps(dict(control=finished, outputs=outputs, resumed_gen=replay)), flush=True)
+
+
+def main():
+    import argparse
+    import os
+    from pathlib import Path
+    import subprocess
+    import threading
+
+    from slot_http import Server
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", required=True, choices=("batch", "snap"))
+    parser.add_argument("--ids", required=True, type=Path)
+    parser.add_argument("--depth", type=int, help="prefix length for snap, shortest prompt for batch")
+    parser.add_argument("--count", type=int, help="number of output tokens")
+    parser.add_argument("--new", type=int, default=128, help="additional prompt tokens in snap mode")
+    parser.add_argument("--slots", type=int, help="total sessions including the live one")
+    parser.add_argument("--transition", action="store_true", help="also check resuming DFly after compaction")
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    options = parser.parse_args()
+    cmd = options.command[1:] if options.command[:1] == ["--"] else options.command
+    if not cmd or "--serve" not in cmd:
+        parser.error("supply the worker command with --serve after --")
+    snap = options.mode == "snap"
+    depth = options.depth if options.depth is not None else (131072 if snap else 32)
+    slots = options.slots if options.slots is not None else (4 if snap else 16)
+    count = options.count if options.count is not None else (128 if snap else 32)
+    if depth < 1 or not 2 <= slots <= (4 if snap else 16) or count < 3 or options.new < 1:
+        parser.error("check depth, slot count, additional token count and output count")
+    if options.transition and (snap or count < 7 or "dfly" not in cmd):
+        parser.error("--transition requires batch mode, --draft dfly and at least 7 tokens")
+    ids = list(map(int, options.ids.read_text().replace(",", " ").split()))
+    if len(ids) < depth + (options.new if snap else 14 * (slots-1)) or (snap and depth % 4):
+        parser.error("need enough corpus IDs and a pool-aligned snap depth")
+    env = dict(os.environ, STRATA_HY41_SESSION_SLOTS=str(slots if snap else 0),
+               STRATA_HY41_BATCH_SLOTS=str(0 if snap else slots))
+    with subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as p:
+        try:
+            for line in p.stdout:
+                if line.startswith("READY "):
+                    break
+                if line.startswith("ERR "):
+                    raise RuntimeError(line.strip())
+            else:
+                raise RuntimeError("engine stopped before READY")
+            if not snap:
+                prompts = [ids[i*13:i*13+depth+i] for i in range(slots)]
+                refs = {tuple(q): singleton_reference(p, q, count) for q in prompts}
+                first = [refs[tuple(q)]["ids"] for q in prompts[:2]]
+                control(p, prompts[:2], first)
+            with Server(p, 1 if snap else slots) as http:
+                threading.Thread(target=http.serve_forever, daemon=True).start()
+                try:
+                    if snap:
+                        switch(http.server_port, ids, depth, options.new, count)
+                    else:
+                        widths = sorted({w for w in (1, 2, 4, 8, 16, slots) if w <= slots})
+                        batch(http.server_port, ids, widths, count, depth, lambda q, _: refs[tuple(q)])
+                        if options.transition:
+                            transition(http.server_port, prompts[:2], first)
+                finally:
+                    http.shutdown()
+        finally:
+            if p.poll() is None:
+                p.stdin.write("QUIT\n")
+                p.stdin.flush()
+        if p.wait():
+            raise RuntimeError("engine shutdown failed")
+
+
+if __name__ == "__main__":
+    main()

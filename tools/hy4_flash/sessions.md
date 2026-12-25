@@ -9,8 +9,9 @@ cumulative totals for this process. With neither option the engine records
 no timing events for this feature.
 
 Run `python3 tools/hy4_flash/profile_table.py run.json --rows 8` for a table.
-Add \`--after previous.json\` to measure only the work since an earlier
-saved report from the same process. The width counts rows in a forward pass. Proposal width counts drafts.
+Add `--after previous.json` to measure only the work since an earlier
+saved report from the same process. The width counts rows in a forward pass.
+Proposal width counts drafts.
 Use `STRATA_HY4_FLASH_DFLY_K_SEQ=0` for single-row target verification,
 or fixed K=7 with suffix disabled for eight-row verification. The final
 window can be shorter. To compare with ordinary execution disable
@@ -113,3 +114,20 @@ Admission sends T, DONE and BADM. A continuing slot receives BT and BDONE.
 `BSTOP <slot>` cancels that stream. Ordinary GEN is available again after
 these slots drain. Switching back to GEN clears the shared prefix. Use
 `session_probe.control` to check cancellation and the return to GEN.
+
+## Reproduce the probes
+
+Pass a corpus of space- or comma-separated token IDs and the full engine
+command after `--`. Redirect stdout to a file to retain the JSON lines.
+The worker diagnostics go to stderr.
+
+```sh
+python3 tools/hy4_flash/session_probe.py --mode snap --ids corpus.ids --depth 131072 -- \
+  build/strata --serve --context 262144 --model "$MODEL" --hy41-direct --hy41-scales "$SCALES"
+python3 tools/hy4_flash/session_probe.py --mode batch --ids corpus.ids --slots 16 -- \
+  build/strata --serve --context 8192 --model "$MODEL" --hy41-direct --hy41-scales "$SCALES"
+```
+
+The commands inherit the placement and Engram shard from the environment.
+Add `--transition` before `--` and the DFly options to the worker command
+to test reactivation when one request finishes first.

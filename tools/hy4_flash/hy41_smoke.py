@@ -8,12 +8,6 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-TERMINAL = Path(__file__).resolve().parents[2] / "terminal"
-sys.path[:0] = [str(TERMINAL), str(TERMINAL / "tools")]
-from gguf_reader import GGUFFile  # noqa: E402
-from strata_tokenizer import Tokenizer  # noqa: E402
-from serve.frontend import ChatTemplate  # noqa: E402
-
 
 def receive(p, marker):
     result = []
@@ -37,6 +31,12 @@ def check_answer(answer, expected, done):
 
 
 def main():
+    TERMINAL = Path(__file__).resolve().parents[2] / "terminal"
+    sys.path[:0] = [str(TERMINAL), str(TERMINAL / "tools")]
+    from gguf_reader import GGUFFile
+    from strata_tokenizer import Tokenizer
+    from serve.frontend import ChatTemplate
+
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model", type=Path, required=True)
     ap.add_argument("--engram-shard", type=Path)

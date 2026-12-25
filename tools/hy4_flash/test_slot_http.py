@@ -64,6 +64,48 @@ print('DONE 1 6 0 0 length 0 0 4',flush=True)
                 finally:
                     server.shutdown()
 
+    def test_probe_cli(self):
+        worker = r"""
+import sys
+print("READY 2048 stop", flush=True)
+for line in sys.stdin:
+    f = line.split()
+    if f[0] == "QUIT":
+        break
+    if f[0] == "BSTOP":
+        print("BDONE 1 1 cancel 0", flush=True)
+        continue
+    token = int(f[-1].split(",")[0])
+    if f[0] == "BGEN":
+        print("T", token)
+        print("DONE 1 32 0 0 length 0 0 0")
+        print("BADM", f[1], int(int(f[2]) > 1))
+        if f[1] == "0" and int(f[2]) > 1:
+            for i in range(1, int(f[2])):
+                print("BT 0", token + i)
+            print("BDONE 0", f[2], "length 0")
+    else:
+        slot = f[0] == "SLOT"
+        prefix = "SLOT " + f[1] + " " if slot else ""
+        n = int(f[3] if slot else f[1])
+        for i in range(n):
+            print(prefix + "T", token + i)
+        print(prefix + "DONE", n, "32 0 0 length 0 0 0")
+    sys.stdout.flush()
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            ids = Path(tmp) / "corpus.ids"
+            ids.write_text(" ".join(map(str, range(64))))
+            result = subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("session_probe.py")),
+                                     "--mode", "batch", "--ids", str(ids), "--slots", "2", "--count", "4",
+                                     "--", sys.executable, "-B", "-c", worker, "--serve"],
+                                    text=True, capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rows = [json.loads(line) for line in result.stdout.splitlines()]
+            self.assertEqual(rows[0]["control"], {"0": "length", "1": "cancel"})
+            self.assertEqual(rows[-1]["width"], 2)
+            self.assertEqual(rows[-1]["mismatch"], [])
+
     def test_profile_delta(self):
         first = dict(rows=8, stage="moe_ep4", mode="replay", calls=1, us=4,
                      logical_flops=12000000, peak_devices=4)
