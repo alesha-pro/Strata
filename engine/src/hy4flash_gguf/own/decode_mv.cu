@@ -356,7 +356,7 @@ struct DArgs {
     size_t dsz;    // bytes between the d and s arrays of a column
     float* y0;
     float* y1;
-    int n_in, n_out, ncols, items, n_group;
+    int n_in, n_out, ncols, items, n_group, output_stride;
 };
 
 /// MODE 0: item = (group, chunk of NC columns of that group). MODE 1 (window): item = entry; the entry leads a run of
@@ -386,7 +386,7 @@ __global__ void __launch_bounds__(kBlockThreads, (PAIR && NC >= 4) ? 5 : 1) mv_k
             nc = min(NC, a.ncols - c0);
             xb = a.x + (size_t) g * a.xs + (size_t) c0 * a.rowb;
             cs = a.rowb;
-            yoff = ((size_t) g * a.ncols + c0) * (size_t) a.n_out;
+            yoff = ((size_t) g * a.ncols + c0) * (size_t) a.output_stride;
         } else {
             g = item;
             const int id = a.idx[g];
@@ -427,7 +427,7 @@ __global__ void __launch_bounds__(kBlockThreads, (PAIR && NC >= 4) ? 5 : 1) mv_k
                 if (row < a.n_out) {
 #pragma unroll
                     for (int j = 0; j < NC; ++j)
-                        if (j < nc) y[yoff + (size_t) j * a.n_out + row] = acc[s][j];
+                        if (j < nc) y[yoff + (size_t) j * a.output_stride + row] = acc[s][j];
                 }
             }
         }
@@ -502,7 +502,7 @@ int nc_for(int nc_max) { return nc_max <= 1 ? 1 : nc_max <= 2 ? 2 : nc_max <= 4 
 /// One matrix per group (stride ws), `ncols` columns, optionally paired, mode 0.
 bool run_grouped(const char* who, int type, const void* w1, size_t ws1, const void* w2, size_t ws2, const void* x,
                  size_t xs, float* y1, float* y2, int n_in, int n_out, int n_group, int ncols, void* stream,
-                 const int32_t* idx, int grid_cap, bool throw_unsupported) {
+                 const int32_t* idx, int grid_cap, bool throw_unsupported, int output_stride = 0) {
     if (!mmvq_supported(type)) {
         if (throw_unsupported) throw std::invalid_argument(std::string(who) + ": unsupported weight type " + std::to_string(type));
         return false;
@@ -524,6 +524,7 @@ bool run_grouped(const char* who, int type, const void* w1, size_t ws1, const vo
     a.y1 = y2;
     a.n_in = n_in;
     a.n_out = n_out;
+    a.output_stride = output_stride ? output_stride : n_out;
     a.ncols = ncols;
     a.n_group = n_group;
     a.items = n_group;
@@ -551,6 +552,7 @@ bool run_window(const char* who, int type, const void* w1, size_t ws1, const voi
     a.y1 = y2;
     a.n_in = n_in;
     a.n_out = n_out;
+    a.output_stride = n_out;
     a.ncols = 1;
     a.n_group = n_group;
     a.items = n_group;
@@ -598,6 +600,13 @@ void mmvq_concat(int type, const void* a, int na, float* ya, const void* b, int 
 void mmvq(int type, const void* weights, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
     run_grouped("mmvq", type, weights, 0, nullptr, 0, x, 0, y, nullptr, n_in, n_out, 1, ncols, stream, nullptr,
                 kMaxGridY, true);
+}
+
+void mmvq_strided(int type, const void* weights, const void* x, float* y, int n_in, int n_out,
+                  int ncols, int output_stride, void* stream) {
+    if (output_stride < n_out) throw std::invalid_argument("mmvq_strided: overlapping outputs");
+    run_grouped("mmvq_strided", type, weights, 0, nullptr, 0, x, 0, y, nullptr, n_in, n_out, 1,
+                ncols, stream, nullptr, kMaxGridY, true, output_stride);
 }
 
 bool mmvq_pair(int type, const void* w1, const void* w2, const void* x, float* y1, float* y2, int n_in, int n_out,

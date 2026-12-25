@@ -69,6 +69,10 @@ constexpr bool mmvq_multi_exact() { return true; }
 
 /// y[c][o] = W[o] . x[c], c < ncols (any ncols >= 1), x = ncols activation columns, y = [ncols][n_out].
 void mmvq(int type, const void* weights, const void* x, float* y, int n_in, int n_out, int ncols, void* stream);
+/// Output-row TP. The caller offsets y to the first local row. Consecutive
+/// token columns are separated by the complete output width in floats.
+void mmvq_strided(int type, const void* weights, const void* x, float* y, int n_in, int n_out,
+                  int ncols, int output_stride, void* stream);
 /// mmvq(w1 -> y1) and mmvq(w2 -> y2), same type, shape and input, in one launch (bitwise the two calls).
 bool mmvq_pair(int type, const void* w1, const void* w2, const void* x, float* y1, float* y2, int n_in, int n_out,
                int ncols, void* stream);

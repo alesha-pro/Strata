@@ -52,6 +52,7 @@ public:
     virtual void moe(int block, const float* x, const int32_t* ids, const float* weights,
                      float* latent, int rows, void* stream, const float* hidden = nullptr) = 0;
     // Output-row TP: exact same per-row dot product, no split of a quantization block.
+    // TP=2 also accepts block -1, shared=false for the 3072 x 120832 vocabulary.
     virtual bool project(int block, bool shared, int type, const void* weight, const void* q8,
                          float* out, int in, int cols, int rows, void* stream) = 0;
     virtual bool project_prompt(int block, int type, const void* weight, const uint16_t* input,

@@ -330,6 +330,32 @@ int main() try {
         if (std::memcmp(expected.data(), output.data(), cols*8*4)) throw std::runtime_error("TP mismatch");
     }
     std::puts("TP attention/shared output projections: bit exact");
+    const char* tp = std::getenv("STRATA_HY4_FLASH_TP");
+    if (tp && std::strcmp(tp, "2") == 0) {
+        cudaGraph_t graph;
+        cudaGraphExec_t exec;
+        check(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "TP capture");
+        if (!team->project(1, false, 8, w, q, dy, dim, cols, 8, s))
+            throw std::runtime_error("posted projection declined");
+        check(cudaStreamEndCapture(s, &graph), "TP end");
+        size_t count = 0;
+        check(cudaGraphGetNodes(graph, nullptr, &count), "TP node count");
+        if (count != size_t(ranks + 1)) throw std::runtime_error("extra TP graph nodes");
+        check(cudaGraphInstantiate(&exec, graph, 0), "TP instantiate");
+        check(cudaGraphDestroy(graph), "TP graph destroy");
+        for (int i = 0; i < 3; ++i) {
+            if (i == 1) check(cudaMemsetAsync(q, 0, own::act_size(dim,8), s), "TP clear input");
+            if (i == 2) own::quantize_act(dx, q, dim, 8, s);
+            check(cudaMemsetAsync(dy, 0xff, cols*8*4, s), "TP poison");
+            check(cudaGraphLaunch(exec, s), "TP posted replay");
+            check(cudaStreamSynchronize(s), "TP sync");
+            check(cudaMemcpy(output.data(), dy, cols*8*4, cudaMemcpyDeviceToHost), "TP replay result");
+            for (int j = 0; j < cols*8; ++j)
+                if (output[j] != (i == 1 ? 0.f : expected[j])) throw std::runtime_error("TP replay mismatch");
+        }
+        check(cudaGraphExecDestroy(exec), "TP exec destroy");
+        std::printf("posted TP replay T=8 nodes=%zu passed\n", count);
+    }
     if (!overlap && stats.slots == experts) check_moe_layout(*team,w,s);
     if (attention_mode() == 3) {
         check_heads(*team,32,0,s);

@@ -71,7 +71,12 @@ HY4_FLASH_EP_PROBE and HY4_FLASH_EP with the requested rank count in a benchmark
   row ranges of the quantized weight on each device for small MMVQ calls.
   The primary keeps the original matrix for prompt GEMM. By default it owns
   attention, KV, other dense matrices, the head, and drafter. Set
-  STRATA_HY4_FLASH_TP=0 to isolate EP.
+  STRATA_HY4_FLASH_TP=0 to isolate EP. Mode 2 posts the packed Q8 input
+  once and writes each MMVQ shard directly into its output columns on
+  the primary. After the weight shards are cached, a projection graph
+  has one publication node and one matrix kernel per device. Use
+  STRATA_HY4_FLASH_TP=2 on the peer team test to verify this topology
+  and replay the graph with alternating inputs.
 - **Prefill:** Each owner stages its cold complement once per input chunk.
   The SM86 kernel works in tiles up to 8192 rows. Partial vectors use an
   FP16 peer-DMA reduce-scatter, FP32 sum in rank order and FP16 all-gather.

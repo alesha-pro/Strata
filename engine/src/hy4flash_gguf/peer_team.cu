@@ -178,6 +178,20 @@ __global__ void put_rows(float* dst, const float* src, int offset, int cols, int
     if (i < n) dst[(i / width)*cols + offset + i % width] = src[i];
 }
 
+// Publish one packed Q8 image. Rank zero reads its original image. The
+// existing graph fork after this launch orders the remote MMVQ readers,
+// including the first replay after a prompt of a different width.
+template<int R> struct ProjectionInputs { uint4* remote[R-1]; };
+template<int R>
+__global__ void publish_projection(ProjectionInputs<R> dst, const uint4* src, int vectors) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= vectors) return;
+    const uint4 v = src[i];
+    #pragma unroll
+    for (int g = 0; g < R-1; ++g) dst.remote[g][i] = v;
+    __threadfence_system();
+}
+
 template<int R> struct Inputs {
     float* x[R];
     int32_t* ids[R];
@@ -252,6 +266,7 @@ template<int R> class Group final : public Team {
     bool timing = false;
     std::unique_ptr<PrefillProfile::Series> routed;
     bool tp = true;
+    bool direct_tp = false;
     bool prefetch = false;
     int tile = max_tile;
 
@@ -1020,6 +1035,8 @@ public:
         std::fprintf(stderr, "HY4_FLASH_EP_PROBE pairs=%d dma=8 posted=8 passed\n", R*(R-1));
         const char* flag = std::getenv("STRATA_HY4_FLASH_TP");
         tp = !flag || std::string(flag) != "0";
+        direct_tp = flag && std::string(flag) == "2";
+        if (direct_tp) std::fprintf(stderr, "HY4_FLASH_EP_TP ranks=%d posted=1 strided=1\n", R);
         const char* ahead = std::getenv("STRATA_HY4_FLASH_EP_PREFETCH");
         const char* major = std::getenv("STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR");
         prefetch = ahead && std::atoi(ahead) != 0 && !(major && std::atoi(major));
@@ -1393,12 +1410,22 @@ public:
 
     bool project(int block, bool shared, int type, const void* weight, const void* q8, float* out,
                  int in, int cols, int rows, void* stream) override {
-        if (!tp || rows > window || !q8 || cols != 3072 || in > 16384 || !own::mmvq_supported(type))
+        const bool vocab = direct_tp && block == -1 && !shared && cols == 120832 && in == 3072;
+        if (!tp || rows < 1 || rows > window || !q8 || !weight || !out || (cols != 3072 && !vocab) ||
+            in <= 0 || in > 16384 || !own::mmvq_supported(type))
             return false;
         Restore restore;
         auto main = static_cast<cudaStream_t>(stream);
         const int width = cols / R;
         const size_t bytes = own::mmvq_weight_bytes(type, in, width);
+        if (direct_tp) {
+            ProjectionInputs<R> dst{};
+            for (int g = 1; g < R; ++g)
+                dst.remote[g-1] = reinterpret_cast<uint4*>(a[g].q);
+            const int n = int(own::act_size(in, rows)/sizeof(uint4));
+            publish_projection<R><<<(n+255)/256,256,0,main>>>(dst, static_cast<const uint4*>(q8), n);
+            check(cudaPeekAtLastError(), "TP posted Q8 image");
+        }
         fork(main);
         for (int g = R-1; g >= 0; --g) {
             select(g);
@@ -1414,6 +1441,12 @@ public:
                                               0, bytes, r.stream), "TP weights");
                 }
                 w = cached;
+            }
+            if (direct_tp) {
+                // Disjoint output rows in primary memory. The join below
+                // fences all producers before normalization or sampling.
+                own::mmvq_strided(type, w, g ? r.q : q8, out + g*width, in, width, rows, cols, r.stream);
+                continue;
             }
             check(cudaMemcpyAsync(r.q, q8, own::act_size(in, rows), cudaMemcpyDefault, r.stream), "TP input");
             own::mmvq(type, w, r.q, r.projection, in, width, rows, r.stream);
