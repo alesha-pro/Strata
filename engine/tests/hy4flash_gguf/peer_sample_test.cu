@@ -52,13 +52,15 @@ int main(int argc, char** argv) try {
     if (f.peek() != EOF) throw std::runtime_error("wrong sample length");
     const char* order = std::getenv("STRATA_HY4_FLASH_EP_ORDERED");
     const bool ordered = order && std::atoi(order);
+    const bool mapped = order && std::atoi(order) == 2;
     const bool forecast = !ordered && std::getenv("STRATA_HY4_EXPERTNET_PATH") != nullptr;
     std::vector<peer::Layer> layers{layer};
     if (forecast) {
         layers.push_back(layer);
         layers.back().block = 2;
     }
-    const int max_m = ordered ? 4096 : 2048;
+    const auto* super = std::getenv("STRATA_HY4_FLASH_PREFILL_SUPERCHUNK");
+    const int max_m = super && std::atoi(super) == 8192 ? 8192 : ordered ? 4096 : 2048;
     auto team = peer::Team::create(ranks, layers, 0, {}, max_m);
     ExpertGroup group{dev[0], bytes(gu), dev[1], bytes(gu), dev[2], bytes(dn)};
     cudaStream_t stream;
@@ -134,6 +136,8 @@ int main(int argc, char** argv) try {
         if (ordered && (stats.cpu_picks || stats.forecast_picks ||
                         std::memcmp(out.data(), ref.data(), m*D*sizeof(float))))
             throw std::runtime_error("ordered EP must match every bit of the monolithic result");
+        if (mapped && resident < E && ((m <= 8) != (stats.staged_bytes == before.staged_bytes)))
+            throw std::runtime_error("mapped reads must replace staging only on short windows");
         if (!(rel < (resident == E ? 0.002 : 0.04))) throw std::runtime_error("excessive EP error");
     }
     team.reset();

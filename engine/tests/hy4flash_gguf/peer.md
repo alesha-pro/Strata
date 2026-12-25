@@ -73,7 +73,7 @@ HY4_FLASH_EP_PROBE and HY4_FLASH_EP with the requested rank count in a benchmark
   attention, KV, other dense matrices, the head, and drafter. Set
   STRATA_HY4_FLASH_TP=0 to isolate EP.
 - **Prefill:** Each owner stages its cold complement once per input chunk.
-  The SM86 kernel works in tiles up to 4096 rows. Partial vectors use an
+  The SM86 kernel works in tiles up to 8192 rows. Partial vectors use an
   FP16 peer-DMA reduce-scatter, FP32 sum in rank order and FP16 all-gather.
   In partial mode the hit and miss counters cover decode windows only;
   prompt staging is reported in bytes and expert transfers.
@@ -122,6 +122,10 @@ to zero to return to ordinary EP.
   float and a replay counter. Both paths accumulate ranks in ascending
   order. Changing the number of ranks still changes the partial sums.
   EP_ORDERED takes precedence for comparisons across different layouts.
+- STRATA_HY4_FLASH_EP_DMA=1 with EP_ROOT moves prefill packets and return
+  vectors to a separate nonblocking stream per remote rank. The primary's
+  expert kernel can run during transfers. The local product waits for the
+  input event, and the final reduction waits for all the return copies.
 - STRATA_HY4_FLASH_EP_WO=1 partitions FP16 prompt output projections
   from 128 rows across ranks by token. Replicating the complete quantized
   output matrices on each peer costs additional VRAM. Each token's dot
@@ -140,8 +144,18 @@ to zero to return to ordinary EP.
   These are correctness diagnostics. Check both the restored token count and
   the complete output against a fresh request with identical input IDs.
 
-Set STRATA_HY4_FLASH_PREFILL_CHUNK=4096 to use 4096-row tiles. For a partial
-tier, STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR=1 with
+Set STRATA_HY4_FLASH_PREFILL_CHUNK=4096 to use 4096-row tiles. To keep
+attention small while grouping routed tokens across multiple tiles, set
+STRATA_HY4_FLASH_PREFILL_EXPERT_MAJOR=1, STRATA_HY4_FLASH_PREFILL_BORROW=0,
+STRATA_HY4_FLASH_PREFILL_CHUNK=512 and STRATA_HY4_FLASH_PREFILL_SUPERCHUNK=4096.
+The full-precision projected input, shared outputs and HC state stay on
+the primary. Each team arena holds up to 8192 rows. A larger superchunk
+uses multiple expert calls. Set STRATA_HY4_FLASH_PREFILL_SUPERCHUNK=8192
+on the sample test to exercise this limit. Increase the allocation only
+when every rank has space for 8192 x 16 x 1536 FP32 parts plus its inputs,
+outputs, packed activations and other workspaces.
+
+For a partial tier, STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR=1 with
 STRATA_HY4_FLASH_PREFILL_SUPERCHUNK=16384 keeps the cold complement of a
 layer in its staging buffer for four tiles. The next layer waits until those
 tiles finish. This disables next-layer prefetch. Host activation storage is
