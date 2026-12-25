@@ -4321,13 +4321,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             float* dst = engram_rows[(std::size_t) j.il].data() +
                 (std::size_t) (j.t * columns + j.c) * head_dim;
             if (table->type == 43) {
-                dequant_f8_e4m3_row(src, head_dim, dst);
-                if (opt.engram_scales) {
-                    const uint32_t bits = uint32_t(opt.engram_scales[j.id]) << 16;
-                    float scale;
-                    std::memcpy(&scale, &bits, sizeof(scale));
-                    for (int c = 0; c < head_dim; ++c) dst[c] *= scale;
-                }
+                engram_fp8_row(src, head_dim, dst, opt.engram_scales, j.id);
             } else dequant_q8_0_row(src, head_dim, dst);
         };
 

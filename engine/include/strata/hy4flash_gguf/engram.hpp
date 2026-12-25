@@ -45,6 +45,9 @@ struct EngramLayerWeights {
     const float* hc_scale = nullptr;    ///< [n_embd, hc]
 };
 
+void engram_lookup(const float* rows, const float* norm, const float* valid, int head_dim,
+                   int columns, int n_tok, float* out, void* stream);
+
 void engram_layer(const float* x, const float* rows, const float* valid, const EngramLayerWeights& w,
                   int n_embd, int hc, int head_dim, int columns, int n_tok, float* out, void* scratch,
                   void* stream, MatCtx* mc = nullptr);

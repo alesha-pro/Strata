@@ -161,6 +161,8 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(hy4_flash_engram_hash_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   add_test(NAME hy4_flash_engram_hash_test COMMAND hy4_flash_engram_hash_test)
   add_executable(hy4_flash_engram_provider_test tests/hy4flash_gguf/engram_provider_test.cpp)
+  add_executable(hy41_engram_lookup_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/hy41_engram_lookup_test.cpp)
+  target_link_libraries(hy41_engram_lookup_test PRIVATE strata_hy4_flash CUDA::cudart)
   target_link_libraries(hy4_flash_engram_provider_test PRIVATE strata_hy4_flash)
   add_test(NAME hy4_flash_engram_provider_test COMMAND hy4_flash_engram_provider_test)
 

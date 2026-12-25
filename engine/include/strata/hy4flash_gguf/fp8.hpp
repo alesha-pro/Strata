@@ -2,6 +2,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 namespace strata::hy4_flash {
@@ -21,6 +22,16 @@ inline void dequant_f8_e4m3_row(const uint8_t* src, int n, float* dst) {
         return table;
     }();
     for (int i = 0; i < n; ++i) dst[i] = values[src[i]];
+}
+
+// The scale belongs to the raw table. Apply it before the lookup RMS reduction.
+inline void engram_fp8_row(const uint8_t* src, int n, float* dst, const uint16_t* scales, uint64_t global_id) {
+    dequant_f8_e4m3_row(src, n, dst);
+    if (!scales) return;
+    const uint32_t bits = uint32_t(scales[global_id]) << 16;
+    float scale;
+    std::memcpy(&scale, &bits, sizeof(scale));
+    for (int i = 0; i < n; ++i) dst[i] *= scale;
 }
 
 } // namespace strata::hy4_flash

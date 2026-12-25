@@ -241,6 +241,13 @@ std::size_t engram_layer_scratch_bytes(int n_embd, int hc, int head_dim, int col
     return b + 256;
 }
 
+void engram_lookup(const float* rows, const float* norm, const float* valid, int head_dim,
+                   int columns, int n_tok, float* out, void* stream) {
+    own::rms_norm_block(rows, nullptr, out, (long long) columns * n_tok, head_dim, kEngramEps, stream);
+    launch_pdl(rows_normed_k, (unsigned) (columns * n_tok), kBlock, 0, static_cast<cudaStream_t>(stream),
+               out, norm, valid, head_dim, columns, out);
+}
+
 void engram_layer(const float* x, const float* rows, const float* valid, const EngramLayerWeights& w,
                   int n_embd, int hc, int head_dim, int columns, int n_tok, float* out, void* scratch,
                   void* stream, MatCtx* mc) {
@@ -268,9 +275,7 @@ void engram_layer(const float* x, const float* rows, const float* valid, const E
 
     // Use the same CUDA RMS reduction order for all four streams.
     // The cost is four extra launches an Engram layer, against four layers a token.
-    own::rms_norm_block(rows, nullptr, r, (long long) columns * n_tok, head_dim, kEngramEps, stream);
-    launch_pdl(rows_normed_k, (unsigned) (columns * n_tok), kBlock, 0, static_cast<cudaStream_t>(stream),
-               r, w.lookup_norm, valid, head_dim, columns, r);
+    engram_lookup(rows, w.lookup_norm, valid, head_dim, columns, n_tok, r, stream);
 
     // One fused key/value projection of the flattened lookup, then its bias.
     const MatIn look = mat_stage(mc, r, q8, head_dim * columns, n_tok, stream, kSiteEngramKV);
