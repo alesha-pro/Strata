@@ -429,7 +429,8 @@ int main() try {
         std::printf("posted TP replay T=8 nodes=%zu passed\n", count);
     }
     if (!overlap && stats.slots == experts) check_moe_layout(*team,w,s);
-    if (attention_mode() == 3) {
+    // The optional query projection and sparse key bits must not skip the head checks.
+    if ((attention_mode() & 3) == 3) {
         check_heads(*team,32,0,s);
         check_heads(*team,64,128,s);
     }
