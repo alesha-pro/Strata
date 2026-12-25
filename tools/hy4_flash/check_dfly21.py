@@ -147,7 +147,7 @@ def run(args, label, flags, extra, cases):
         for turn in (0, 1):
             if not any(r["offered"] > r["accepted"] for r in results[turn::2]):
                 raise RuntimeError(f"{label} missing rejection coverage on turn {turn + 1}")
-    if label.startswith("tree"):
+    if label.startswith("tree") or label == "auto":
         packets = re.findall(r"HY4_FLASH_TREE packets=(\d+) forks=(\d+) side_wins=(\d+) suffix=(\d+)", stderr)
         if warmup > 1:
             packets = packets[1:]
@@ -202,6 +202,7 @@ def main():
     graph = {"STRATA_HY4_FLASH_DFLY_PROPOSAL_GRAPH": "1"}
     draft = ["--draft", "dfly", "--draft-model", str(args.draft.resolve()), "--draft-max"]
     if args.arm:
+        arms.append(("auto", draft + ["7", "--draft-window", "auto"], {**graph, **lookup}))
         for k in (1, 3, 7):
             arms.append((f"tree{k}", draft + [str(k), "--draft-window", "tree"], {**graph, **lookup}))
     for k in range(2, 8):

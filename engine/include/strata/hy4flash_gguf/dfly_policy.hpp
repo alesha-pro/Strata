@@ -10,7 +10,7 @@ constexpr int kDflyPolicySlots = 8;   ///< the drafter's block size; the loop's 
 /// `--draft-window`: how many of the drafted rows a round verifies.
 ///  - fixed: all of them, every round (the default, and the path before this switch existed);
 ///  - confidence: the prefix the drafter is sure of (DflyConfidenceGate).
-enum class DflyWindow { fixed, confidence, tree };
+enum class DflyWindow { fixed, confidence, tree, automatic };
 const char* dfly_window_name(DflyWindow w);
 bool dfly_window_parse(const std::string& s, DflyWindow& out);
 

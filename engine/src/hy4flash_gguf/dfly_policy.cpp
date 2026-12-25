@@ -28,12 +28,13 @@ const char* dfly_window_name(DflyWindow w) {
     case DflyWindow::fixed: return "fixed";
     case DflyWindow::confidence: return "confidence";
     case DflyWindow::tree: return "tree";
+    case DflyWindow::automatic: return "auto";
     }
     return "?";
 }
 
 bool dfly_window_parse(const std::string& s, DflyWindow& out) {
-    for (DflyWindow w : {DflyWindow::fixed, DflyWindow::confidence, DflyWindow::tree})
+    for (DflyWindow w : {DflyWindow::fixed, DflyWindow::confidence, DflyWindow::tree, DflyWindow::automatic})
         if (s == dfly_window_name(w)) { out = w; return true; }
     return false;
 }

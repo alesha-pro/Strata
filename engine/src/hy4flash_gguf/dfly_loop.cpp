@@ -137,7 +137,8 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         err = "dfly: k_max must be 1.." + std::to_string(DflyDrafter::kMaxK);
         return DflyFinish::error;
     }
-    const bool tree = req.window == DflyWindow::tree;
+    const bool automatic = req.window == DflyWindow::automatic;
+    const bool tree = req.window == DflyWindow::tree || automatic;
     if (tree && (!req.device_logits || !req.sampler.greedy() || req.sampler.repeat_penalty != 1.f ||
                  fo.host_reference || (req.stop_tokens && req.stop_tokens->size() > 32))) {
         err = "dfly tree needs GPU greedy serving, no repetition penalty and at most 32 stops";
@@ -240,6 +241,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     // The synchronous host reference has no expert tier or async window.
     const bool offload_verify = !fo.host_reference && !dense_experts_complete(dense);
     const int slots = (g.trunk_blocks - g.dense_blocks) * g.n_experts;
+    DflyAuto policy(rt.tree_costs, offload_verify && slots ? double(dense.tier_filled) / slots : 1.);
     if (gcfg.live && offload_verify && slots > 0)
         gate.residency(double(dense.tier_filled) / slots);
     // Both peer and hybrid executors join CPU misses for every verify width.
@@ -297,6 +299,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         const int copied = tree ? 0 : suffix_len;
         if (!copied) cap = std::min(cap, req.k_max);
         int k = copied ? copied : cap;
+        if (automatic) k = policy.budget(cap, suffix_len >= 2);
         if (!kseq.ks.empty()) k = std::min(cap, kseq.at(round_index));
         bool fell_back = false;
         double propose_ms = 0.0;
@@ -315,9 +318,12 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             }
         }
         // How many of the k drafts the verify takes: all of them, or the confidence gate's (or the hook's) prefix.
+        double predicted = 1.;
         int kv = k;
         if (k > 0 && !kvseq.ks.empty()) kv = std::min(k, kvseq.at(round_index));
         else if (!copied && k > 0 && req.window == DflyWindow::confidence) kv = gate.choose(conf, k, propose_ms);
+        else if (automatic && k > 0)
+            kv = policy.choose(k, draft, rt.drafter.alternatives(), conf, copy, suffix_len, predicted);
         ++round_index;
         const int w = kv + 1;
         DflyTree topology;
@@ -418,6 +424,15 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         if (!tree && !dfly_rewind(dense, cache, rt.win, new_len, err))
             return fail("dfly: rewind from " + std::to_string(a + w) + " to " + std::to_string(new_len) + ": " + err);
         const double round_ms = ms_since(t_round);
+        cost.total_ms += round_ms;
+        cost.outputs += m;
+        if (tree && !fell_back && kseq.ks.empty() && kvseq.ks.empty()) {
+            if (dense.offload.hits >= before.hits && dense.offload.misses >= before.misses)
+                policy.routing(dense.offload.hits - before.hits, dense.offload.misses - before.misses);
+            const bool startup = rt.win.execution == DflyCapture::Execution::capture ||
+                                 (round_index == 1 && rt.win.execution != DflyCapture::Execution::replay);
+            policy.observe(k, w, predicted, m, propose_ms, round_ms - propose_ms, startup);
+        }
         // Only a round that ran what the window chose teaches it; a fallback paid for a proposal it did not use,
         // and a forced (test hook) round was not the window's choice.
         if (!copied && req.window == DflyWindow::confidence && k > 0 && !fell_back && kseq.ks.empty() && kvseq.ks.empty())

@@ -1,4 +1,4 @@
-#include "strata/hy4flash_gguf/dfly_tree.hpp"
+#include "strata/hy4flash_gguf/dfly_auto.hpp"
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -80,5 +80,28 @@ int main() {
     check(t.size == 4 && t.child(0, 1) > 0 && t.child(1, 11) == 2);
     t = make_dfly_tree(0, 10, 7, ids, a, ids, 2);
     check(t.size == 8 && t.mask[7] == 255);
+    DflyTreeCosts cost;
+    DflyAuto cold(cost, .5);
+    check(cold.budget(7, false) == 3 && cold.budget(7, true) == 7);
+    for (int i = 0; i < 5; ++i) cold.routing(100, 0);
+    check(cold.budget(7, false) == 7 && cold.budget(5, false) == 3);
+    cold.routing(50, 50);
+    check(cold.budget(7, false) == 3);
+    DflyAuto hot(cost, 1.);
+    DflyAlternative certain[7];
+    float conf[] = {.99f, .99f, .99f, .99f, .99f, .99f, .99f};
+    double predicted = 0;
+    check(hot.choose(7, ids, certain, conf, nullptr, 0, predicted) == 7 && predicted > 7);
+    for (int i = 0; i < 12; ++i) {
+        cost.verify[1].add(10.);
+        cost.verify[2].add(12.);
+        cost.verify[4].add(16.);
+        cost.verify[8].add(150.);
+    }
+    check(hot.choose(7, ids, certain, conf, nullptr, 0, predicted) == 3);
+    certain[0] = {8, .15f, .1f};
+    check(hot.choose(7, ids, certain, conf, nullptr, 0, predicted) == 0);
+    hot.observe(7, 1, 1., 1, 1., 9., false);
+    check(hot.budget(7, false) == 0 && hot.budget(7, true) == 7);
     std::printf("PASS %d topologies, %d paths, all carries\n", shapes, paths);
 }

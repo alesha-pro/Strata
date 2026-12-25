@@ -118,7 +118,7 @@ bool parse_gen(const std::string& line, int& max_new, SamplerConfig& sc, bool& k
             if (v.size()!=1 || v[0]<'0' || v[0]>'7') { err="dfly_max must be 0..7"; return false; }
             draft_max = v[0]-'0';
         } else if (k == "dfly_window") {
-            if (!dfly_window_parse(v,draft_window)) { err="dfly_window must be fixed, confidence or tree"; return false; }
+            if (!dfly_window_parse(v,draft_window)) { err="dfly_window must be fixed, confidence, tree or auto"; return false; }
         }
         else if (k == "ckpt") keep_turn = std::atoi(v.c_str()) != 0;
         else if (k == "seed") sc.seed = std::strtoull(v.c_str(), nullptr, 10);
@@ -152,7 +152,11 @@ int serve_loop(const ServeState& s) {
         std::printf("ERR serve: external drafter requires 1..7 tokens and exclusive verification\n");
         return 2;
     }
-    const bool gpu_sampling = (s.dfly && s.dfly_window == DflyWindow::tree) || [] {const char* e=std::getenv("STRATA_HY4_FLASH_GPU_SAMPLE");return e&&std::atoi(e)!=0;}();
+    const bool tree_window = s.dfly_window == DflyWindow::tree || s.dfly_window == DflyWindow::automatic;
+    const bool gpu_sampling = (s.dfly && tree_window) || [] {
+        const char* e = std::getenv("STRATA_HY4_FLASH_GPU_SAMPLE");
+        return e && std::atoi(e) != 0;
+    }();
     const bool device_accept=[] {const char* e=std::getenv("STRATA_HY4_FLASH_DEVICE_ACCEPT");return e&&std::atoi(e)!=0;}();
     const bool device_continue=[] {const char* e=std::getenv("STRATA_HY4_FLASH_DEVICE_CONTINUE");return e&&std::atoi(e)!=0;}();
     const bool device_loop=[] {const char* e=std::getenv("STRATA_HY4_FLASH_DEVICE_LOOP");return e&&std::atoi(e)!=0;}();
@@ -513,6 +517,10 @@ int serve_loop(const ServeState& s) {
                                  "captures=%ld capture_ms=%.3f replays=%ld replay_ms=%.3f\n",
                                  w, cost.eager, cost.eager_ms, cost.captures, cost.capture_ms,
                                  cost.replays, cost.replay_ms);
+                    if (st.packets)
+                        std::fprintf(stderr, "HY4_FLASH_TREE_COST w=%d steps=%ld outputs=%ld step_ms=%.3f\n",
+                                     w, cost.eager + cost.captures + cost.replays, cost.outputs,
+                                     cost.total_ms / (cost.eager + cost.captures + cost.replays));
                 }
                 const auto fresh = ids.size() - reuse;
                 prompt_cost.record(before_prompt, before_decode, fresh, (fresh+chunk-1)/chunk, st.prefill_ms);
