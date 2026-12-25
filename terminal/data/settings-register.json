@@ -17088,6 +17088,39 @@
    "since": null
   },
   {
+   "name": "STRATA_HY41_FLASH_VERIFY",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/sm86_flash_mla.cuh",
+     "line": 282,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Stream latent attention for small verification windows.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "fecac796dd",
+   "first_date": "2026-12-25",
+   "last_commit": "fecac796dd",
+   "last_date": "2026-12-25",
+   "since": null
+  },
+  {
    "name": "STRATA_HY41_FUSED_MOE",
    "backends": [
     "cuda-hip"
@@ -17367,6 +17400,45 @@
    "note": "Record Hy4 CUDA stage timings. The command-line file path overrides the default hy41-profile.json.",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY41_SAMPLED_TOPK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/indexer.cu",
+     "line": 921,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/indexer.cu",
+     "line": 933,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Select pooled keys from sampled candidates, with optional fused scoring.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "fecac796dd",
+   "first_date": "2026-12-25",
+   "last_commit": "fecac796dd",
+   "last_date": "2026-12-25",
+   "since": null
   },
   {
    "name": "STRATA_HY41_SESSION_SLOTS",
