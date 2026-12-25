@@ -50,7 +50,16 @@ struct Arena {
         if (n == 0) return nullptr;
         if (pinned) check(cudaHostAlloc(&ptr, n * sizeof(T), cudaHostAllocPortable |
                                         (mapped ? cudaHostAllocMapped : 0)), "EP pinned memory");
-        else check(cudaMalloc(&ptr, n * sizeof(T)), "EP VRAM");
+        else {
+            const auto status = cudaMalloc(&ptr, n * sizeof(T));
+            if (status != cudaSuccess) {
+                size_t free = 0, total = 0;
+                cudaMemGetInfo(&free,&total);
+                std::fprintf(stderr,"HY4_FLASH_EP_ALLOC rank=%d requested=%zu free=%zu total=%zu\n",
+                             rank,n*sizeof(T),free,total);
+                check(status, "EP VRAM");
+            }
+        }
         (pinned ? host : device).push_back(ptr);
         return ptr;
     }
@@ -1336,7 +1345,14 @@ public:
     void prepare_gemm(Rank& r) {
         if (r.wo) return;
         constexpr size_t elems = 3072*16384, workspace = 32u << 20;
-        auto* tmp = r.template alloc<uint16_t>(elems);
+        // QB writes at most 256*32 floats per row and WO uses at most
+        // 16384/2 + 3072. Neither uses the upper half of the routed
+        // arena. Keep the dequantization slab size identical in both cases.
+        constexpr int split = dim*picks/2;
+        static_assert(16384/2 + 3072 <= split && 256*32 <= split);
+        auto* tmp = size_t(tile)*split*sizeof(float) >= elems*sizeof(uint16_t)
+            ? reinterpret_cast<uint16_t*>(r.parts + size_t(tile)*split)
+            : r.template alloc<uint16_t>(elems);
         auto* ws = r.template alloc<char>(workspace);
         r.wo = std::make_unique<pgemm::DenseGemm>();
         std::string err;
@@ -1364,6 +1380,7 @@ public:
             mla_attention_scratch_bytes(512,256,h,m,x.stride,x.max_sel,x.pq != nullptr,x.window));
         HeadPackets<R> packets{};
         ProjectionInputs<R> residuals{};
+        char* work[R]{};
         // Temporary query slices fit in the otherwise idle routed parts.
         // Preserve prior allocations referenced by already captured graphs.
         for (int g = R-1; g >= 0; --g) {
@@ -1371,10 +1388,18 @@ public:
             select(g);
             packets.q[g] = r.parts;
             packets.rope[g] = r.parts + 256*ne;
-            auto& buffer = r.head_work;
-            if (buffer.second < absorbed + scratch) {
-                buffer.second = absorbed + scratch;
-                buffer.first = r.template alloc<char>(buffer.second);
+            // The dequantization slab above is dead once QB has finished.
+            // Reuse the space after Q, RoPE and Y for the rest of attention.
+            const size_t used = size_t(ne)*576;
+            if ((size_t(tile)*dim*picks-used)*sizeof(float) >= absorbed+scratch) {
+                work[g] = reinterpret_cast<char*>(r.parts+used);
+            } else {
+                auto& buffer = r.head_work;
+                if (buffer.second < absorbed + scratch) {
+                    buffer.first = r.template alloc<char>(absorbed+scratch);
+                    buffer.second = absorbed+scratch;
+                }
+                work[g] = buffer.first;
             }
             if (qb && gemm) prepare_gemm(r);
             if (!g) continue;
@@ -1425,7 +1450,7 @@ public:
             auto s = r.stream;
             const void* k = g ? r.head_weights.at(x.block) : x.kb;
             const void* v = g ? r.head_weights.at(x.block)+h*kb : x.vb;
-            auto* buf = r.head_work.first;
+            auto* buf = work[g];
             auto* qa = reinterpret_cast<float*>(buf);
             void* sc = buf + absorbed;
             float* y = packets.rope[g] + 64*ne;
