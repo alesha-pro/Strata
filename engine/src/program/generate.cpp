@@ -3985,6 +3985,13 @@ int main(int argc, char** argv) {
         try {
             // A split model carries general.architecture in its first shard only, and the flag may name any
             // shard, so resolve the set before reading the header.
+#if defined(STRATA_HAVE_HY4_FLASH)
+            if (const char* table = std::getenv("STRATA_HY41_ENGRAM_SHARD"); table && *table) {
+                const strata::GgufFile trunk(argv[i + 1]);
+                if (strata::model_family(trunk) == strata::ModelFamily::Hy4Flash)
+                    return strata::hy4_flash::run(argc, argv);
+            }
+#endif
             const strata::GgufFile meta(strata::gguf_split_paths(argv[i + 1]).front());
             family = strata::model_family(meta);
         } catch (const std::exception&) {

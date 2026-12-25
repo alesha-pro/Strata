@@ -5,6 +5,8 @@
 #include "strata/hy4flash_gguf/fp8.hpp"
 #include "strata/hy4flash_gguf/model_file.hpp"
 
+#include "strata/hy4flash_gguf/hy41.hpp"
+#include "strata/hy4flash_gguf/hooks.hpp"
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -188,16 +190,20 @@ void check_fp8() {
     }
 }
 
-int real_model(const char* shard) {
-    const strata::GgufModel m = strata::GgufModel::open(shard);
+int real_model(const char* shard, bool direct) {
+    const strata::GgufModel m(strata::hy4_flash::hy4_shards(shard));
     const std::string guard = strata::check_architecture(m.meta());
     std::printf("guard: %s\n", guard.empty() ? "ok" : guard.c_str());
     if (!guard.empty()) return 1;
     Geometry g;
-    const std::string err = strata::hy4_flash::read_geometry(m.meta(), g, 0);
+    const std::string err = strata::hy4_flash::read_geometry(m.meta(), g, 0, m.find("per_layer_token_embd.weight"));
     if (!err.empty()) {
         std::printf("read_geometry: %s\n", err.c_str());
         return 1;
+    }
+    if (direct) {
+        try { strata::hy4_flash::load_hy41(m, g); }
+        catch (const std::exception& e) { std::printf("direct: %s\n", e.what()); return 1; }
     }
     std::printf("%s\n", strata::hy4_flash::describe(g).c_str());
     for (const strata::hy4_flash::EngramTable& e : g.engram_tables)
@@ -210,13 +216,37 @@ int real_model(const char* shard) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc == 3 && std::strcmp(argv[1], "--real") == 0) return real_model(argv[2]);
+    if (argc == 3 && std::strcmp(argv[1], "--real") == 0) return real_model(argv[2], false);
+    if (argc == 3 && std::strcmp(argv[1], "--hy41") == 0) return real_model(argv[2], true);
 
     const fs::path dir = fs::temp_directory_path() / ("strata-hy4-flash-gguf-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directories(dir);
     try {
         check_model_shards(dir);
+        {
+            auto maya = keys(42, 0);
+            maya.erase(maya.begin() + 2);
+            check(read(dir, "maya", maya, 262144).empty() && parsed.n_mtp_blocks == 0 &&
+                  parsed.trunk_blocks == 42 && parsed.n_expert_ordinals() == 41 && parsed.max_context == 262144,
+                  "Maya has no nextn field and no appended MTP block");
+            for (auto& k : maya)
+                if (k.key == "hy_v4_flash.attention.indexer.types") k.arr.pop_back();
+            check(!read(dir, "maya-short", maya).empty(), "missing MTP key does not hide a short trunk index");
+        }
+        {
+            using namespace strata::hy4_flash;
+            SuffixDrafter d;
+            check(checked_draft(d, {1,2,3,4,1,2}, 2, 5) == std::vector<int32_t>{3,4},
+                  "suffix uses prior continuation");
+            check(checked_draft(d, {1,2,3,4,1,2}, 1, 5) == std::vector<int32_t>{3},
+                  "suffix honors output budget");
+            check(checked_draft(d, {1,2,3}, 7, 5).empty(), "unseen suffix falls back to the target");
+            bool refused = false;
+            try { checked_draft(d, {1,2,9,1,2}, 1, 5); }
+            catch (const std::runtime_error&) { refused = true; }
+            check(refused, "invalid proposal cannot enter the target");
+        }
         check_fp8();
     } catch (const std::exception& err) {
         check(false, err.what());

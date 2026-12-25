@@ -337,6 +337,7 @@ struct MetaValue {
     MetaType elem = MetaType::U32; // arrays
     uint64_t count = 0;
     std::vector<MetaValue> items;
+    uint64_t array_offset = 0; // first element in the mapped file, including for sampled arrays
     bool is_num() const { return type != MetaType::STRING && type != MetaType::ARRAY; }
     double num() const { return (type == MetaType::F32 || type == MetaType::F64) ? f : (double)u; }
 };
@@ -388,6 +389,7 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
     case MetaType::ARRAY: {
         v.elem = (MetaType)c.read<uint32_t>();
         v.count = c.read<uint64_t>();
+        v.array_offset = c.pos();
         if (v.count > (1u << 24)) throw std::runtime_error("GGUF: implausible array length");
         const uint64_t keep = (v.elem != MetaType::STRING && v.elem != MetaType::ARRAY && v.count <= 1024) ? v.count : 64;
         v.items.reserve((size_t)std::min<uint64_t>(v.count, keep));
@@ -783,7 +785,7 @@ inline std::string check_architecture_hy4_flash(const GgufFile& g) {
         "hy_v4_flash.leading_dense_block_count", "hy_v4_flash.expert_count", "hy_v4_flash.expert_used_count",
         "hy_v4_flash.expert_latent_length", "hy_v4_flash.expert_feed_forward_length",
         "hy_v4_flash.expert_shared_count", "hy_v4_flash.expert_gating_func",
-        "hy_v4_flash.rope.dimension_count", "hy_v4_flash.nextn_predict_layers",
+        "hy_v4_flash.rope.dimension_count",
         "hy_v4_flash.embedding_length_per_layer_input", "hy_v4_flash.ple.ngram_size",
         "hy_v4_flash.ple.heads_per_ngram",
     };
@@ -809,7 +811,10 @@ inline std::string check_architecture_hy4_flash(const GgufFile& g) {
 
     // One attention head count per layer, including the draft block where present.
     const uint64_t blocks = g.get("hy_v4_flash.block_count")->u;
-    const uint64_t mtp = g.get("hy_v4_flash.nextn_predict_layers")->u;
+    // Maya ships the complete target without an appended next-token layer.
+    const auto* next = g.get("hy_v4_flash.nextn_predict_layers");
+    if (next && !meta_is_int_type(next->type)) return "hy_v4_flash.nextn_predict_layers is not an integer";
+    const uint64_t mtp = next ? next->u : 0;
     if (mtp >= blocks) return "hy_v4_flash.nextn_predict_layers is not smaller than hy_v4_flash.block_count";
     const uint64_t columns = (g.get("hy_v4_flash.ple.ngram_size")->u - 1) *
                              g.get("hy_v4_flash.ple.heads_per_ngram")->u;

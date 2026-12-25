@@ -265,7 +265,7 @@ struct Mtp::Impl {
         prefix = "blk." + std::to_string(g.trunk_blocks) + ".";
         check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create MTP stream");
         ModelFile source(path);
-        GgufModel model = GgufModel::open(path);
+        GgufModel model(hy4_shards(path));
         std::vector<uint8_t> staging(16u << 20);
         const char* host_option=std::getenv("STRATA_HY4_FLASH_MTP_HOST_EXPERTS");
         const bool host_experts=host_option && std::atoi(host_option)!=0;

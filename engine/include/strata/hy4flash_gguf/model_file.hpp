@@ -2,6 +2,7 @@
 
 #include "strata/artifact/gguf_reader.hpp"
 #include <cstring>
+#include <cstdlib>
 #include <limits>
 #include <map>
 
@@ -10,9 +11,17 @@ namespace strata::hy4_flash {
 // Stable mapped tensor bytes across GGUF shards. Virtual offsets retain the
 // single-file callers' offset arithmetic; they are never passed to file I/O.
 // GgufModel owns the mappings and validates shard membership and duplicate names.
+inline std::vector<std::string> hy4_shards(const std::string& path) {
+    // Maya publishes a shared second shard in Engram/ with a different
+    // filename. Keep the same split counters and tensor membership checks.
+    const char* second = std::getenv("STRATA_HY41_ENGRAM_SHARD");
+    if (second && *second) return {path, second};
+    return gguf_split_paths(path);
+}
+
 class ModelFile {
 public:
-    explicit ModelFile(const std::string& path) : model_(GgufModel::open(path)) {
+    explicit ModelFile(const std::string& path) : model_(hy4_shards(path)) {
         uint64_t base = 0;
         for (std::size_t i = 0; i < model_.size(); ++i) {
             const auto& file = model_.shard(i);

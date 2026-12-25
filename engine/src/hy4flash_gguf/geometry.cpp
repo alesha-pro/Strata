@@ -48,7 +48,7 @@ std::string read_geometry(const GgufFile& f, Geometry& g, int32_t max_context,
     g = Geometry{};
 
     g.block_count = (int32_t) u(f, "block_count");
-    g.n_mtp_blocks = (int32_t) u(f, "nextn_predict_layers");
+    g.n_mtp_blocks = (int32_t) u_or(f, "nextn_predict_layers", 0);
     g.trunk_blocks = g.block_count - g.n_mtp_blocks;
     g.dense_blocks = (int32_t) u(f, "leading_dense_block_count");
 

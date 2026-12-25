@@ -4077,12 +4077,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
 
     // ---- the Engram token map, for the blocks that have a table
     std::vector<int32_t> own_tmap;
-    if (res != nullptr) {
-        if (res->token_map.empty() && !engram_token_map_load(pack_dir, res->token_map, err)) return false;
-    } else if (!engram_token_map_load(pack_dir, own_tmap, err)) {
+    auto& packed_map = res ? res->token_map : own_tmap;
+    if (g.token_map.empty() && packed_map.empty() && !engram_token_map_load(pack_dir, packed_map, err))
         return false;
-    }
-    const std::vector<int32_t>& tmap = res != nullptr ? res->token_map : own_tmap;
+    const auto& tmap = g.token_map.empty() ? packed_map : g.token_map;
     const TensorInfo* table = gg.info("per_layer_token_embd.weight");
     if (table == nullptr) {
         err = "forward_prefill: the Engram table is missing from the model";

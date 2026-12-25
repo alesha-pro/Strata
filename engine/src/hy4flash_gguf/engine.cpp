@@ -14,6 +14,7 @@
 #include "strata/hy4flash_gguf/serve.hpp"
 #include "strata/hy4flash_gguf/mtp.hpp"
 #include "strata/hy4flash_gguf/geometry.hpp"
+#include "strata/hy4flash_gguf/hy41.hpp"
 #include "strata/hy4flash_gguf/indexer.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/hy4flash_gguf/cpu/expert_layout.hpp"
@@ -643,10 +644,11 @@ int run_impl(int argc, char** argv) {
         return 2;
     }
 
+    const bool direct = has_flag(argc, argv, "--hy41-direct");
     std::string guard, shape;
     Geometry g;
     try {
-        const GgufModel model = GgufModel::open(path);
+        const GgufModel model(hy4_shards(path));
         const GgufFile& meta = model.meta();
         guard = check_architecture(meta);
         if (guard.empty()) {
@@ -657,6 +659,9 @@ int run_impl(int argc, char** argv) {
                 std::fprintf(stderr, "\nhy4_flash: %s: %s\n", path, err.c_str());
                 return 2;
             }
+            if (direct) load_hy41(model, g);
+            if (has_flag(argc, argv, "--mtp") && g.n_mtp_blocks == 0)
+                throw std::runtime_error("--mtp needs a next-token layer, absent from this GGUF");
             shape = describe(g);
         }
     } catch (const std::exception& e) {
@@ -672,13 +677,20 @@ int run_impl(int argc, char** argv) {
 
     // Check the pack against the GGUF before loading weights.
     const char* pack = flag_value(argc, argv, "--pack");
+    if (direct && pack) {
+        std::fprintf(stderr, "hy4_flash: choose --hy41-direct or --pack\n");
+        return 2;
+    }
+    if (direct) pack = "";
     if (pack == nullptr) {
         std::fprintf(stderr, "\nhy4_flash: --pack DIR is needed to load the weights (build one with "
                              "tools/iq_pack.py)\n");
         return 2;
     }
     std::string err;
-    {
+    if (direct) {
+        std::printf("  weights        Hy4.1 GGUF direct, %zu Engram token ids\n", g.token_map.size());
+    } else {
         Loaded loaded;
         if (!load_pack(pack, path, g, loaded, err)) {
             std::fprintf(stderr, "\nhy4_flash: %s\n", err.c_str());
@@ -756,6 +768,10 @@ int run_impl(int argc, char** argv) {
         if (const char* v = flag_value(argc, argv, "--context")) reserve = std::max(64, std::atoi(v));
     }
     if (const char* e = std::getenv("HY4_FLASH_DIRECT_CONTEXT")) reserve = std::max(reserve, std::atoi(e));
+    if (direct && reserve > g.max_context) {
+        std::fprintf(stderr, "hy4_flash: context exceeds GGUF context_length %d\n", g.max_context);
+        return 2;
+    }
     KvCache cache;
     if (!kv_cache_init(cache, n_blocks, g.kv_lora_rank, g.rope_dim, reserve, err)) {
         std::fprintf(stderr, "\nhy4_flash: %s\n", err.c_str());

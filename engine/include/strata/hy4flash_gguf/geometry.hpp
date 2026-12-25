@@ -88,6 +88,7 @@ struct Geometry {
     uint32_t engram_table_type = 0;             ///< the merged tensor's ggml type, when this shard holds it
     uint32_t engram_row_bytes = 0;              ///< one row's size in the file; 0 when the type is not known here
     std::vector<EngramTable> engram_tables;
+    std::vector<int32_t> token_map; // direct GGUF mode only
 
     // The engine's own limit, not the file's
     int32_t max_context = 0;
