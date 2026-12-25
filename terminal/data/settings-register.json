@@ -19609,26 +19609,26 @@
    ],
    "reads": [
     {
-     "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 250,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 3712,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 4290,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/hy4flash_gguf/mat.cu",
-     "line": 196,
+     "line": 197,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 304,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 3783,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 4425,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -19645,7 +19645,7 @@
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "string",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -19680,7 +19680,7 @@
    ],
    "parse": "int",
    "default_state": null,
-   "code_default": null,
+   "code_default": "0",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -19706,13 +19706,13 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 338,
+     "line": 339,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 992,
+     "line": 1050,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19728,7 +19728,7 @@
    "doc_mentions": [],
    "status": "research",
    "owner": "HY4 Flash",
-   "note": "",
+   "note": "Use peer copy streams with EP_ROOT. Mode 2 packs the grouped SM86 input on the primary before transfer.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -19740,7 +19740,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 6873,
+     "line": 7095,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19806,7 +19806,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/indexer.cu",
-     "line": 869,
+     "line": 954,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19834,7 +19834,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 921,
+     "line": 1056,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19867,7 +19867,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 972,
+     "line": 1045,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19900,12 +19900,12 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 938,
+     "line": 1075,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
-   "parse": "int",
+   "parse": "string",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -19933,7 +19933,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 941,
+     "line": 1078,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19947,7 +19947,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/hy4-flash/README.md:127"
+    "docs/hy4-flash/README.md:129"
    ],
    "first_commit": "1472c77bca",
    "first_date": "2026-12-25",
@@ -19968,14 +19968,14 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 916,
+     "line": 1048,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "int",
    "default_state": null,
-   "code_default": "0",
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -20001,7 +20001,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 962,
+     "line": 1099,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20034,7 +20034,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 1009,
+     "line": 1146,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20067,7 +20067,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 1079,
+     "line": 1158,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20095,7 +20095,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 1160,
+     "line": 1393,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -22745,7 +22745,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 583,
+     "line": 1071,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -22765,8 +22765,8 @@
    "last_commit": "1472c77bca",
    "last_date": "2026-12-25",
    "status": "research",
-   "owner": "",
-   "note": "",
+   "owner": "HY4 Flash",
+   "note": "Split small output and shared down projections by row. Mode 2 writes each shard directly to the primary output.",
    "retire_after": "",
    "retired_in": ""
   },
