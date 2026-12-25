@@ -78,8 +78,10 @@ def run(args, label, flags, extra, cases):
             if proc.poll() is None:
                 try:
                     proc.stdin.write("QUIT\n")
-                    proc.stdin.flush()
-                    proc.wait(timeout=15)
+                    proc.stdin.close()
+                    # A multi-card process can spend tens of seconds releasing
+                    # mapped expert planes. Teardown is outside decode timing.
+                    proc.wait(timeout=min(args.timeout, 180))
                 except (OSError, subprocess.TimeoutExpired):
                     proc.kill()
                     proc.wait()
