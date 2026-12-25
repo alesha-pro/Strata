@@ -105,7 +105,10 @@ The following names all start with `STRATA_HY4_FLASH_`:
 For a live versus frozen comparison, set `SMART_CANONICAL=1` on both sides.
 For Q8_1 layers the graph sends one packed activation per token through
 the mapped mailbox. The primary or peer merges all 16 ranks in order.
-This costs 6144 bytes per missed rank for a 1536-wide layer. It changes
+The canonical mode limits `SMART_MOVES` to two candidates per window
+across all layers. It releases them after the last routed block. The
+DMA worker checks a completion event before publishing each spare.
+The rank transfer costs 6144 bytes per missed rank for a 1536-wide layer. It changes
 the arithmetic from the default sm86 path. Compare full greedy IDs with
 the same mode and prompt history. Leave the switch unset to roll back.
 

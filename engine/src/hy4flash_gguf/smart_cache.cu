@@ -118,6 +118,27 @@ struct Engine {
     std::condition_variable wake;
     std::array<Move,max_blocks> ring{};
     unsigned head=0, tail=0;
+    cudaEvent_t ready[2]={};
+    size_t stage_stride=0;
+    // Single producer. Keep up to two candidates private until the last
+    // routed layer, and count queued and in-flight fills together.
+    Move deferred[2];
+    unsigned pending=0;
+    std::atomic<unsigned> outstanding{0};
+
+    bool can_defer() const {
+        return pending+outstanding.load(std::memory_order_relaxed)<2;
+    }
+    void flush() {
+        if (!pending) return;
+        {
+            std::lock_guard<std::mutex> guard(mutex);
+            outstanding.fetch_add(pending,std::memory_order_relaxed);
+            for (unsigned j=0;j<pending;++j) ring[tail++%ring.size()]=deferred[j];
+            pending=0;
+        }
+        wake.notify_one();
+    }
 
     void push(Move m) {
         std::lock_guard<std::mutex> guard(mutex);
@@ -132,6 +153,7 @@ struct Engine {
         if (device<0) return;
         own::DeviceGuard guard(device);
         if (dma) { cudaStreamSynchronize(dma); cudaStreamDestroy(dma); }
+        for (auto event:ready) if (event) cudaEventDestroy(event);
         if (compute) { cudaStreamSynchronize(compute); cudaStreamDestroy(compute); }
         if (work) cudaFree(work);
         if (parts) cudaFree(parts);
@@ -140,13 +162,13 @@ struct Engine {
     }
 };
 
-void upload(Engine& engine, const Layer& layer, int id, int slot, bool initializing) {
+void upload(Engine& engine, const Layer& layer, int id, int slot, bool initializing, unsigned buffer=0) {
     // Only the startup pass can use a pageable source directly. During
     // decode even the fallback host memcpy runs on the DMA thread.
     const auto& w=layer.host;
     auto* base=static_cast<const uint8_t*>(layer.gpu.gate);
     const void* targets[]={base,layer.gpu.up,layer.gpu.down};
-    size_t pos=0;
+    size_t pos=buffer*engine.stage_stride;
     for (int r=0;r<3;++r) {
         const size_t size=plane_size(w.fmt,r);
         auto* dst=static_cast<uint8_t*>(const_cast<void*>(targets[r]))+size_t(slot)*size;
@@ -290,11 +312,17 @@ struct SmartExpertCache::Impl {
             cuda_ok(cudaMalloc(&e.parts,rows*width*sizeof(float)));
             cuda_ok(cudaStreamCreateWithFlags(&e.compute,cudaStreamNonBlocking));
         }
-        cuda_ok(cudaStreamCreateWithFlags(&e.dma,cudaStreamNonBlocking));
+        if (cfg.canonical) {
+            int least=0, greatest=0;
+            cuda_ok(cudaDeviceGetStreamPriorityRange(&least,&greatest));
+            cuda_ok(cudaStreamCreateWithPriority(&e.dma,cudaStreamNonBlocking,least));
+            for (auto& event:e.ready) cuda_ok(cudaEventCreateWithFlags(&event,cudaEventDisableTiming));
+            e.stage_stride=max_size;
+        } else cuda_ok(cudaStreamCreateWithFlags(&e.dma,cudaStreamNonBlocking));
         cuda_ok(cudaHostGetDevicePointer(reinterpret_cast<void**>(&e.mail),host,0));
         cuda_ok(cudaMalloc(&e.work,workspace_bytes()));
         if (!cfg.pinned_source || cfg.locked_ram)
-            cuda_ok(cudaHostAlloc(&e.stage,max_size,cudaHostAllocPortable));
+            cuda_ok(cudaHostAlloc(&e.stage,max_size+e.stage_stride,cudaHostAllocPortable));
     }
     void init(std::vector<Weights> src, void* arena, size_t bytes) {
         if (src.empty() || !arena || !bytes || cfg.moves<0 || cfg.moves>max_blocks ||
@@ -390,18 +418,35 @@ struct SmartExpertCache::Impl {
     void dma_loop(Engine& e) try {
         cuda_ok(cudaSetDevice(e.device));
         for (;;) {
-            Move m;
+            Move batch[2];
+            unsigned n=0;
             {
                 std::unique_lock<std::mutex> lock(e.mutex);
                 e.wake.wait(lock,[&]{return e.quit || e.tail!=e.head;});
                 if (e.quit) return;
-                m=e.ring[e.head++%e.ring.size()];
+                do { batch[n++]=e.ring[e.head++%e.ring.size()]; }
+                while (cfg.canonical && n<2 && e.head!=e.tail);
             }
-            upload(e,*m.layer,m.patch.incoming,m.patch.slot,false);
-            // Only this background worker waits, on its own nonblocking
-            // stream. The graph is free to use the previous slot meanwhile.
-            cuda_ok(cudaStreamSynchronize(e.dma));
-            own::store_release(&host->patch[m.layer->host.block],m.patch.encode());
+            for (unsigned i=0;i<n;++i) {
+                const auto& m=batch[i];
+                upload(e,*m.layer,m.patch.incoming,m.patch.slot,false,i);
+                if (cfg.canonical) cuda_ok(cudaEventRecord(e.ready[i],e.dma));
+            }
+            for (unsigned i=0;i<n;++i) {
+                const auto& m=batch[i];
+                if (cfg.canonical) {
+                    for (;;) {
+                        auto status=cudaEventQuery(e.ready[i]);
+                        if (status!=cudaErrorNotReady) { cuda_ok(status); break; }
+                        if (stop.load()) return;
+                        std::this_thread::sleep_for(std::chrono::microseconds(20));
+                    }
+                } else cuda_ok(cudaStreamSynchronize(e.dma));
+                // One release word covers all three planes. The old slot
+                // stays owned until publish applies it and serve sees the ack.
+                own::store_release(&host->patch[m.layer->host.block],m.patch.encode());
+                if (cfg.canonical) e.outstanding.fetch_sub(1,std::memory_order_relaxed);
+            }
         }
     } catch (const std::exception& ex) { fail(ex.what()); }
 
@@ -474,15 +519,20 @@ struct SmartExpertCache::Impl {
             // Rotate the budget over layers, rather than letting the first
             // few layers consume every copy on every round.
             if (!l.ordinal) ++round;
-            const int quota=std::min(count,cfg.moves*nt);
-            const bool admit=!cfg.freeze && (l.ordinal+round*quota)%count < unsigned(quota);
+            auto& owner=l.peer?peer:primary;
+            const int quota=std::min(count,cfg.canonical ? std::min(2,cfg.moves) : cfg.moves*nt);
+            const bool admit=!cfg.freeze && (l.ordinal+round*quota)%count < unsigned(quota)
+                             && (!cfg.canonical || owner.can_defer());
             const uint64_t hints=cfg.hints && b<cfg.hint_blocks ? cfg.hints[b].take() : 0;
             const auto move=policy.observe(f.ids,picks,admit,cfg.min_picks,hints);
             if (hints) {
                 ++hinted_layers;
                 hinted_moves+=move.incoming>=0 && Hints::contains(hints,move.incoming);
             }
-            if (move.incoming>=0) (l.peer?peer:primary).push({&l,move});
+            if (move.incoming>=0) {
+                if (cfg.canonical) owner.deferred[owner.pending++]={&l,move};
+                else owner.push({&l,move});
+            }
             int jobs=0;
             uint64_t ns=0;
             if (hits<picks) {
@@ -521,6 +571,10 @@ struct SmartExpertCache::Impl {
                 }
             }
             own::store_release(&host->cpu_done,epoch);
+            if (cfg.canonical && l.ordinal+1==count) {
+                primary.flush();
+                peer.flush();
+            }
         }
     } catch (const std::exception& ex) { fail(ex.what()); }
 };
