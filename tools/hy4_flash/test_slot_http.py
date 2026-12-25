@@ -9,7 +9,7 @@ import threading
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from profile_table import read_profile  # noqa: E402
+from profile_table import difference, read_profile  # noqa: E402
 from session_probe import request  # noqa: E402
 from slot_http import Server  # noqa: E402
 
@@ -63,6 +63,19 @@ print('DONE 1 6 0 0 length 0 0 4',flush=True)
                     self.assertEqual(p.wait(timeout=5), 0)
                 finally:
                     server.shutdown()
+
+    def test_profile_delta(self):
+        first = dict(rows=8, stage="moe_ep4", mode="replay", calls=1, us=4,
+                     logical_flops=12000000, peak_devices=4)
+        later = dict(first, calls=3, us=14, logical_flops=32000000)
+        self.assertEqual(difference([first], [first]), [])
+        delta, = difference([later], [first])
+        self.assertEqual((delta["calls"], delta["mean_us"], delta["tflops"]), (2, 5, 2))
+        self.assertAlmostEqual(delta["fp16_peak_pct"], 200 / (142 * 4))
+        with self.assertRaises(ValueError):
+            difference([first], [later])
+        with self.assertRaises(ValueError):
+            difference([], [first])
 
     def test_profile(self):
         with tempfile.TemporaryDirectory() as tmp:

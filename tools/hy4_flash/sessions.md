@@ -9,7 +9,8 @@ cumulative totals for this process. With neither option the engine records
 no timing events for this feature.
 
 Run `python3 tools/hy4_flash/profile_table.py run.json --rows 8` for a table.
-The width counts rows in a forward pass. Proposal width counts drafts.
+Add \`--after previous.json\` to measure only the work since an earlier
+saved report from the same process. The width counts rows in a forward pass. Proposal width counts drafts.
 Use `STRATA_HY4_FLASH_DFLY_K_SEQ=0` for single-row target verification,
 or fixed K=7 with suffix disabled for eight-row verification. The final
 window can be shorter. To compare with ordinary execution disable
