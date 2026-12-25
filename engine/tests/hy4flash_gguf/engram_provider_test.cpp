@@ -12,6 +12,7 @@
 
 #include "strata/hy4flash_gguf/fp8.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -519,6 +520,105 @@ void test_host_scales(const std::string& dir) {
     std::remove(path.c_str());
 }
 
+void test_tree_and_pages(const std::string& dir) {
+    constexpr int width = 96;
+    const auto data = make_table(8193, EngramRowFormat::F8_E4M3, width, true);
+    std::vector<uint8_t> file(224, 0x6a); // physical Maya GGUF alignment
+    file.insert(file.end(), data.rows.begin(), data.rows.end());
+    const std::string path = dir + "/unaligned.gguf";
+    CHECK(write_file(path, file));
+    CHECK(write_file(path + ".scales.bf16", data.scales));
+    auto desc = describe("tree", path, data, 0);
+    desc.offset = 224;
+    EngramRowProvider providers[3];
+    const EngramProviderMode modes[] = {EngramProviderMode::Ram, EngramProviderMode::AsyncRam,
+                                        EngramProviderMode::Nvme};
+    std::string err;
+    for (int m = 0; m < 3; ++m) {
+        EngramProviderOptions opts;
+        opts.mode = modes[m];
+        opts.cache_rows = 256;
+        opts.threads = 4;
+        CHECK(providers[m].open({desc}, width, opts, err));
+        if (!providers[m].is_open()) return;
+    }
+    auto check_rows = [&](const std::vector<int64_t>& ids) {
+        std::vector<float> expected(ids.size()*width), got(expected.size());
+        reference_rows(data, width, ids.data(), int(ids.size()), expected.data());
+        for (auto& p : providers) {
+            std::fill(got.begin(), got.end(), -1.f);
+            CHECK(p.gather(ids.data(), int(ids.size()), width, got.data(), err));
+            CHECK(same_bits(expected.data(), got.data(), got.size()));
+        }
+    };
+    // Row 40 straddles the first page, and the last row ends exactly at EOF.
+    check_rows({0, 1, 40, 40, 41, 8192, 8193, -1});
+    auto* stats = providers[2].direct_stats();
+    CHECK(stats && stats->reads == 2 && stats->bytes == 3 * 4096 && stats->dedup_rows == 5);
+    providers[2].reset_stats();
+    check_rows({40, 40, 8192, 41, 0});
+    CHECK(stats && stats->reads == 0 && stats->cache_hits == 5);
+    std::vector<int64_t> random_ids(17011);
+    for (auto& id : random_ids) id = int64_t(next_u64() % 8200) - 3;
+    check_rows(random_ids);
+    std::reverse(random_ids.begin(), random_ids.end());
+    check_rows(random_ids);
+
+    int32_t map[] = {0, 1, 3, -1, 4, 2, 6, 6, 9, 10, 7, 12};
+    EngramHashParams h{3, 2, 4, 0, {812345678901234567ull, 52345678901234567ull, 64678901234567ull},
+                       {2017, 2039, 2029, 2039}, {0, 2017, 4056, 6085}, map, 12};
+    const int32_t tok[] = {2, 3, 1, 8, 6, 11, 10, 9};
+    const int32_t history[] = {4, 1, 8, 5, 6, 10, 7, 0};
+    const int32_t parents[][8] = {{-1,0,0,1,1,2,3,6}, {6,0,1,0,3,6,-1,4},
+                                  {-1,0,1,2,3,4,5,6}, {-1,-1,-1,-1,-1,-1,-1,-1}};
+    std::vector<int64_t> tree, expected;
+    std::vector<float> valid, mask;
+    // Turn 2 truncates a longer history. Every branch has a separate linear oracle.
+    for (auto& parent : parents) for (int len : {8, 3, 1, 0}) {
+        CHECK(engram_tree_row_ids(h, tok, parent, 8, history, len, tree, valid, err));
+        for (int i = 0; i < 8; ++i) {
+            std::vector<int32_t> path(history, history + len);
+            for (int a = parent[i]; a >= 0; a = parent[a]) path.insert(path.begin()+len, tok[a]);
+            int32_t pos = int32_t(path.size());
+            path.insert(path.begin(), 2, 0);
+            CHECK(engram_row_ids(h, tok+i, &pos, path.data()+pos, nullptr, 1, expected, mask, err));
+            CHECK(std::equal(expected.begin(), expected.end(), tree.begin() + 4*i));
+            CHECK(std::equal(mask.begin(), mask.end(), valid.begin() + 4*i));
+        }
+        check_rows(tree);
+    }
+    int32_t invalid[] = {1, 2, 0};
+    CHECK(!engram_tree_row_ids(h, tok, invalid, 3, nullptr, 0, tree, valid, err));
+    CHECK(!engram_tree_row_ids(h, tok, invalid, 1, nullptr, 0, tree, valid, err));
+    CHECK(!engram_tree_row_ids(h, tok, invalid, 9, nullptr, 0, tree, valid, err));
+    CHECK(!engram_tree_row_ids(h, tok, invalid, 2, nullptr, 2, tree, valid, err));
+    for (auto& p : providers) p.close();
+    // A short read after opening must never admit a partly supplied row.
+    EngramProviderOptions opts;
+    opts.mode = EngramProviderMode::Nvme;
+    opts.threads = 2;
+    err.clear();
+    CHECK(providers[2].open({desc}, width, opts, err));
+    CHECK(::truncate(path.c_str(), file.size() - 1) == 0);
+    int64_t last = 8192;
+    float out[width];
+    CHECK(!providers[2].gather(&last, 1, width, out, err));
+    CHECK(!providers[2].gather(&last, 1, width, out, err));
+    providers[2].close();
+    std::remove(path.c_str());
+    std::remove(desc.scales_path.c_str());
+}
+
+void test_half() {
+    // Exact binary16 encodings of signed zero, min E4M3 subnormal, +/-1,
+    // max finite, and half-scale cases. The odd tail checks scalar conversion.
+    const uint8_t in[] = {0,128,1,56,184,126,254,48,64};
+    uint16_t out[9]{};
+    if (!engram_f8_to_half(in, 9, 0x3f00, out)) return;
+    const uint16_t ref[] = {0,0x8000,0x1400,0x3800,0xb800,0x5b00,0xdb00,0x3400,0x3c00};
+    for (int i = 0; i < 9; ++i) CHECK(out[i] == ref[i]);
+}
+
 void test_resolve_mode() {
     auto set = [](const char* v) {
         if (v == nullptr) unsetenv("STRATA_HY4_FLASH_ENGRAM_PROVIDER");
@@ -561,6 +661,7 @@ void test_resolve_mode() {
 
 int main() {
     test_decoders();
+    test_half();
 
     const char* tmp = std::getenv("TMPDIR");
     g_dir = std::string(tmp != nullptr && *tmp != '\0' ? tmp : "/tmp") + "/hy4_engram_provider_test_" +
@@ -578,6 +679,7 @@ int main() {
     test_single_table(g_dir, EngramProviderMode::Direct, "q8_direct", EngramRowFormat::Q8_0, 96, false);
     test_single_table(g_dir, EngramProviderMode::AsyncRam, "async_ram", EngramRowFormat::F8_E4M3, 96, true);
 #if defined(__linux__)
+    test_tree_and_pages(g_dir);
     test_single_table(g_dir, EngramProviderMode::Nvme, "nvme_f8", EngramRowFormat::F8_E4M3, 96, true);
     test_single_table(g_dir, EngramProviderMode::Nvme, "nvme_q8", EngramRowFormat::Q8_0, 96, false);
 #endif

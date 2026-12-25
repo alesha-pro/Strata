@@ -6,6 +6,8 @@
 #include "strata/hy4flash_gguf/own.hpp"
 #include <algorithm>
 #include <future>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 // Include after the runtime headers in forward.cu. The provider itself stays host-only.
@@ -19,6 +21,18 @@ class EngramAsync {
     struct Bank {
         cudaStream_t copy = nullptr;
         cudaEvent_t ready = nullptr;
+        cudaEvent_t before = nullptr, after = nullptr;
+        bool measured = false;
+
+        // The previous forward has drained the compute stream at reuse.
+        void report() {
+            if (!measured) return;
+            measured = false;
+            float ms = 0;
+            if (cudaEventElapsedTime(&ms, before, after) == cudaSuccess)
+                std::fprintf(stderr, "HY41_ENGRAM_WAIT tokens=%d first=%d tables=%d ms=%.6f\n",
+                             n, first, count, ms);
+        }
         float* host = nullptr;
         float* device = nullptr;
         size_t capacity = 0;
@@ -31,6 +45,9 @@ class EngramAsync {
             if (copy) cudaStreamSynchronize(copy);
             if (device) cudaFree(device);
             if (host) cudaFreeHost(host);
+            report();
+            if (before) cudaEventDestroy(before);
+            if (after) cudaEventDestroy(after);
             if (ready) cudaEventDestroy(ready);
             if (copy) cudaStreamDestroy(copy);
         }
@@ -41,7 +58,15 @@ class EngramAsync {
                 err = "Engram DMA did not finish";
                 return false;
             }
+            report();
             if (capacity >= bytes) return true;
+            const char* stats = std::getenv("STRATA_HY4_FLASH_ENGRAM_STATS");
+            if (stats && std::atoi(stats) &&
+                ((!before && cudaEventCreate(&before) != cudaSuccess) ||
+                 (!after && cudaEventCreate(&after) != cudaSuccess))) {
+                err = "Engram timing event creation failed";
+                return false;
+            }
             if (device) cudaFree(device);
             if (host) cudaFreeHost(host);
             device = host = nullptr;
@@ -148,6 +173,10 @@ public:
     bool join(cudaStream_t compute, std::string& err) {
         if (!active) { err = "Engram lookahead was not issued"; return false; }
         if (active->joined) return true;
+        if (active->before && cudaEventRecord(active->before, compute) != cudaSuccess) {
+            err = "Engram timing start failed";
+            return false;
+        }
         if (active->pending.valid()) {
             err = active->pending.get();
             if (!err.empty()) return false;
@@ -155,6 +184,13 @@ public:
         if (cudaStreamWaitEvent(compute, active->ready, 0) != cudaSuccess) {
             err = "Engram injection could not wait for H2D";
             return false;
+        }
+        if (active->after) {
+            if (cudaEventRecord(active->after, compute) != cudaSuccess) {
+                err = "Engram timing stop failed";
+                return false;
+            }
+            active->measured = true;
         }
         active->joined = true;
         return true;
