@@ -19627,6 +19627,12 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/src/hy4flash_gguf/mat.cu",
+     "line": 196,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/hy4flash_gguf/peer_prompt.hpp",
      "line": 11,
      "backend": "cuda-hip",

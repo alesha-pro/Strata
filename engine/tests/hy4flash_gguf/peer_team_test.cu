@@ -6,6 +6,7 @@
 #include "peer_attention.hpp"
 #include "strata/hy4flash_gguf/attention.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
+#include "strata/hy4flash_gguf/mat.hpp"
 #include "strata/hy4flash_gguf/cpu_experts.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 
@@ -102,6 +103,27 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
     for (void* p : std::vector<void*>{k,v,dl,dp,ds,kp}) check(cudaFree(p), "free");
 }
 
+static void check_growth(cudaStream_t stream) {
+    constexpr int width = 16384, weights = 1024 * 1024;
+    auto* input = gpu<float>(1024*width);
+    check(cudaMemsetAsync(input,0,1024*width*sizeof(float),stream), "growth input");
+    for (int m : {129,512,123,1024,129}) {
+        std::string err;
+        MatCtx* mc = mat_ctx(m,width,weights,stream,err);
+        if (!mc) throw std::runtime_error(err);
+        mat_pass_begin(mc);
+        for (int i=0; i<8; ++i)
+            if (!mat_staged(mc,input,nullptr,width,m,stream).f16)
+                throw std::runtime_error("missing FP16 peer activation image");
+        check(cudaStreamSynchronize(stream), "growth sync");
+        if (mat_ctx_owned_bytes() < mat_ctx_plan_bytes(m,width,weights))
+            throw std::runtime_error("peer activation arena below plan");
+    }
+    mat_ctx_release();
+    check(cudaFree(input), "free");
+    std::puts("peer activation growth 129/512/123/1024/129 passed");
+}
+
 int main() try {
     int ranks;
     check(cudaGetDeviceCount(&ranks), "visible devices");
@@ -109,6 +131,9 @@ int main() try {
     check(cudaSetDevice(0), "primary");
     cudaStream_t s;
     check(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "test stream");
+    const char* ep = std::getenv("STRATA_HY4_FLASH_EP");
+    if (ep && std::atoi(ep) == ranks && !std::getenv("STRATA_PGEMM_DENSE_INT8"))
+        check_growth(s);
     const auto stride = own::mmvq_weight_bytes(8,dim,dim);
     std::vector<uint8_t> weights(stride*experts);
     for (int e = 0; e < experts; ++e) {

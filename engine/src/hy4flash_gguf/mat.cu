@@ -191,6 +191,13 @@ MatCtx* mat_ctx(int chunk_max, std::int64_t widest_row, std::int64_t weight_elem
         if (slot != nullptr && slot->device != cur) slot.reset();
     }
     const std::size_t want_f16 = (std::size_t) widest_row * (std::size_t) chunk_max;
+    // Peer admission reserves all eight images for a complete tile. An
+    // earlier 129-row chat can fit one 1024-row image in that memory but
+    // cannot hold the rest of the attention/FFN images or a 1024-row map.
+    const auto* ep = std::getenv("STRATA_HY4_FLASH_EP");
+    if (slot && ep && std::atoi(ep) > 1 &&
+        (slot->chunk_max < chunk_max || slot->widest_row < widest_row))
+        slot.reset();
     if (slot != nullptr && slot->ok && slot->gemm_deferred && slot->chunk_max >= chunk_max &&
         slot->widest_row >= widest_row && slot->want_weight_elems >= weight_elems) {
         // Nothing to rebuild: the deferred context owns no stream-bound object except the router's handle,
