@@ -19831,7 +19831,35 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 924,
+     "line": 931,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_EP_WO",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/peer_team.cu",
+     "line": 1067,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
