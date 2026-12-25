@@ -347,6 +347,7 @@ from serve import inkling_kind  # noqa: E402
 from serve import inkling_dialect  # noqa: E402
 from serve import ling32_kind  # noqa: E402
 from serve import ling32_dialect  # noqa: E402
+from serve import mistral_dialect  # noqa: E402
 from serve import qwen4_kind  # noqa: E402
 from serve import qwen4_dialect  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
@@ -830,6 +831,13 @@ def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -
         env.pop("STRATA_BATCH_TELEMETRY", None)
 
 
+def wire_v1(engine) -> bool:
+    """True while `engine` speaks wire protocol version 1 (the Nemochonk engine's original format; StrataEngine.protocol).
+    getattr: the engine's readers are also lent to objects that are no StrataEngine (the tests' stand-ins), which
+    carry no such value - for them, as for every other engine, the wire is the server's own format."""
+    return getattr(engine, "protocol", 2) == 1
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -843,6 +851,10 @@ class StrataEngine:
     gpu_busy = None                      # #1317: () -> bool, "the GPU is working" (the telemetry's reading); a GPU at work is not frozen
     last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
+    protocol = 2                         # the wire protocol the engine speaks: 2 is the server's own (T, the 4-field PP,
+                                         # the 5+-field DONE); a Nemochonk engine starts on 1, its original format, and
+                                         # __init__ asks it to move to 2.  A class value on purpose: an engine built without
+                                         # __init__ (the tests' StrataEngine.__new__) then reads the server's own format
     _ctl_mode = _RequestOwned()          # the request that has the control lines: solo / batch (see _RequestOwned)
     _ctl_result = _RequestOwned()
     _yielded = _RequestOwned()
@@ -1092,6 +1104,20 @@ class StrataEngine:
                 self.info.update(drafting.engine_info(args, start_log_text(log, log_start), drafting.take_note()))
         except Exception:                               # noqa: BLE001 - a note must never stop a start
             pass
+        # Wire protocol negotiation (Nemochonk): its engine's original format is version 1 - TOK, "PP <tokens>
+        # <ms>", a 2-field DONE - and stays the default there, for clients written against it.  Version 2 is
+        # what the server itself parses, so ask a Nemochonk engine to switch: it answers "PROTO 2" (which
+        # _pump reads) and speaks 2 from its next line on.  An engine that does not answer - an older build -
+        # is left on 1 and the parsers read that format.  Before `ended = False`: no request can write GEN
+        # first, and the answer waits in the pipe for _pump to start reading.
+        self.protocol = 2
+        if self.info.get("arch") == "nemochonk" or str(self.info.get("engine", "")).startswith("strata-nemochonk-serve"):
+            self.protocol = 1
+            try:
+                self.proc.stdin.write("PROTOCOL 2\n")
+                self.proc.stdin.flush()
+            except (OSError, AttributeError, ValueError):
+                pass                                    # the pipe is gone: the engine's own lines end the start
         self.ended = False                              # READY: alive from here (restart() set it True, #344)
         self.closing = False                            # #6055: close() is ending this engine (set before its STOP)
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
@@ -1171,6 +1197,10 @@ class StrataEngine:
         log = getattr(self, "log", None)                # retain this process's log across a restart
         line = None
         for line in proc.stdout:
+            if line.strip() == "PROTO 2":                  # the Nemochonk engine took the "PROTOCOL 2" asked at
+                if self.proc is proc:                    # its start: from its next line on it speaks version 2
+                    self.protocol = 2
+                continue
             # stderr already reaches the log; native ERR diagnostics use the protocol pipe.
             if line.startswith("ERR ") and log not in (None, subprocess.DEVNULL):
                 try:
@@ -1437,6 +1467,40 @@ class StrataEngine:
                     self.last[key] = int(value)
                 except ValueError:
                     pass
+
+    def _parse_done_v1(self, line):
+        """The Nemochonk engine's original DONE, wire protocol version 1: "DONE <generated> <decode_ms>".
+        The prompt's numbers come from this request's PP line; the line carries no finish field, so "stop".
+        One that does not read leaves the last figures as they were.  One with version 2's fields is not this
+        format: a Nemochonk engine that speaks version 2 unasked (the first build of that format knows no PROTOCOL
+        line, so it never answers) has its DONE read by the parser made for it."""
+        f = line.split()
+        if len(f) >= 6:
+            try:
+                self._parse_done(line)
+            except (IndexError, ValueError):
+                pass
+            return
+        try:
+            last = {"generated": int(f[1]),
+                    "prompt_tokens": self.progress[0] if self.progress else 0,
+                    "prompt_ms": self.progress_ms or 0.0,
+                    "decode_ms": float(f[2]),
+                    "finish": "stop"}
+        except (IndexError, ValueError):
+            return
+        self.last = last
+
+    @staticmethod
+    def _pp_v1(fields):
+        """Protocol 1's prompt line, "PP <tokens> <ms>" (the whole prompt in one, no tok/s field): (tokens, ms),
+        or None when the line is not one."""
+        if len(fields) < 3 or not fields[1].isdigit():
+            return None
+        try:
+            return int(fields[1]), float(fields[2])
+        except ValueError:
+            return None
 
     @contextlib.contextmanager
     def _exclusive_control(self):
@@ -1795,7 +1859,14 @@ class StrataEngine:
                 raise self._engine_died()
             if not line.startswith(("PP ", "INFO")):
                 btrace("ctl<", self._ctl_mode, line.strip()[:60])
-            if line.startswith("T "):
+            if wire_v1(self) and line.startswith("TOK "):   # protocol 1 (the Nemochonk engine's original format):
+                t = int(line[4:])                       # the token line; that wire carries no logprobs
+                on_token(t)
+                if not stopped and (cancel.is_set() or (stop_when is not None and stop_when())):
+                    send_stop()
+                    stopped = True
+                yield False                              # a token is pending (not a heartbeat)
+            elif line.startswith("T "):
                 t = int(line[2:])
                 if want_lp:
                     # the engine writes the token and its LP line in one flush: the next line is that one, or a
@@ -1816,7 +1887,12 @@ class StrataEngine:
                 yield False                              # a token is pending (not a heartbeat)
             elif line.startswith("PP "):
                 f = line.split()
-                if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
+                v1 = self._pp_v1(f) if wire_v1(self) else None
+                if v1:
+                    self.progress = (v1[0], v1[0])
+                    self.progress_ms = v1[1]
+                    self.prefill_tok_s_mean = v1[0] * 1000.0 / v1[1] if v1[1] > 0 else None
+                elif len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                     self.progress = (int(f[1]), int(f[2]))
                     self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
                     self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
@@ -1832,7 +1908,10 @@ class StrataEngine:
                 except (IndexError, ValueError):
                     pass
             elif line.startswith("DONE"):
-                self._parse_done(line)
+                if wire_v1(self):
+                    self._parse_done_v1(line)
+                else:
+                    self._parse_done(line)
                 self._last_done = line
             elif line.startswith("BADM "):
                 f = line.split()
@@ -1887,7 +1966,10 @@ class StrataEngine:
                 return None
             end = time.monotonic() + wait_s                  # any line is progress
             if line.startswith("DONE"):
-                self._parse_done(line)
+                if wire_v1(self):
+                    self._parse_done_v1(line)
+                else:
+                    self._parse_done(line)
             if line.startswith(until) or line.startswith("ERR"):
                 return line
         return None
@@ -3021,7 +3103,12 @@ class StrataEngine:
                 beat = heard
                 if stall_state:
                     stall_state.clear()
-                if line.startswith("T "):
+                if wire_v1(self) and line.startswith("TOK "):   # protocol 1 (the Nemochonk engine's original
+                    allow = silence                         # format): the token line; that wire carries no logprobs
+                    if cancel.is_set():
+                        return
+                    yield int(line[4:])
+                elif line.startswith("T "):
                     allow = silence
                     if cancel.is_set():
                         return
@@ -3039,7 +3126,16 @@ class StrataEngine:
                     yield t
                 elif line.startswith("PP "):
                     f = line.split()
-                    if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
+                    v1 = self._pp_v1(f) if wire_v1(self) else None
+                    if v1:
+                        self.progress = (v1[0], v1[0])
+                        self.progress_ms = v1[1]
+                        self.prefill_tok_s_mean = v1[0] * 1000.0 / v1[1] if v1[1] > 0 else None
+                        rate, chunk = self.prefill_tok_s_mean or 0.0, v1[0] - read_to
+                        read_to = v1[0]
+                        if silence > 0 and rate > 0 and chunk > 0:   # #481: the next chunk, as long as this one
+                            allow = max(silence, PP_SLACK * chunk / rate)
+                    elif len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                         self.progress = (int(f[1]), int(f[2]))             # prompt progress, one per chunk: also a heartbeat (the
                         self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
                         self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
@@ -3058,7 +3154,10 @@ class StrataEngine:
                 elif line.startswith("STAT "):             # Ling-3.2-Air: the lookahead hit rate, bytes per token, tok/s of the request (ling32_kind.parse_stat)
                     self.stat = ling32_kind.parse_stat(line)
                 elif line.startswith("DONE"):
-                    self._parse_done(line)
+                    if wire_v1(self):
+                        self._parse_done_v1(line)
+                    else:
+                        self._parse_done(line)
                     done = True
                     if self.last.get("finish") == "nonfinite":   # #879
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
@@ -3104,7 +3203,10 @@ class StrataEngine:
                     if line.startswith("STAT "):
                         self.stat = ling32_kind.parse_stat(line)
                     if line.startswith("DONE"):
-                        self._parse_done(line)
+                        if wire_v1(self):
+                            self._parse_done_v1(line)
+                        else:
+                            self._parse_done(line)
                         break
                     if not self.can_stop:
                         heard = time.monotonic()
@@ -9891,6 +9993,63 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     return (tpath / "vocab.json").exists()
 
 
+def _ensure_tekken_tokenizer(tokenizer) -> Path | None:
+    """The tokenizer directory of a Mistral model from its `tekken.json` (tools/tekken_tokenizer.py), for a `tokenizer` setting that names the
+    file or a directory holding it (the model's) and has no `vocab.json` of its own. The files are written beside the tekken.json, or under this
+    Strata's own `pack/` directory (`pack/tekken-tokenizer-<hash>`) when that place cannot be written or already holds a tokenizer another tool
+    made (never replaced). They record the file's SHA-256: a directory built from the same file is reused, any other file builds it again. None
+    when there is no tekken.json there; the file is not a Tekken vocabulary when it raises."""
+    import tekken_tokenizer
+    src = tekken_tokenizer.find_tekken(tokenizer)
+    if src is None:
+        return None
+    st = tekken_tokenizer.stamp(src)
+
+    def build(out: Path) -> bool:                         # True when the files were written, False when they were already there
+        if not tekken_tokenizer.is_built(out, st) and any((out / n).exists() for n in tekken_tokenizer.FILES):
+            raise FileExistsError(f"{out} holds a tokenizer this did not build; it is left as it is")
+        fresh = not tekken_tokenizer.is_built(out, st)
+        tekken_tokenizer.convert_files(src, out)
+        return fresh
+
+    out = src.parent
+    try:
+        fresh = build(out)
+    except OSError:                                     # a read-only model directory, or one with another tool's files: build inside this Strata
+        out = ROOT / "pack" / f"tekken-tokenizer-{st['sha256'][:16]}"
+        fresh = build(out)
+    if fresh:
+        print(f"[strata] generated the tokenizer directory from {src} -> {out}", flush=True)
+    else:
+        print(f"[strata] the tokenizer directory built from {src.name} is current: {out}", flush=True)
+    return out
+
+
+def _chat_template_path(tpath: Path, pre) -> Path:
+    """The chat template the server reads: the tokenizer directory's own when it has one (exported with the tokenizer), else the original
+    model's.  A Tekken tokenizer is Mistral's, and a directory made without a template gets Mistral 5 Nano's
+    (serve/mistral_chat_template.jinja, which tools/tekken_tokenizer.py writes into a directory it builds): another model's template would
+    give prompts that look right and are wrong."""
+    tpl = tpath / "chat_template.jinja"
+    if not tpl.exists() and pre:
+        import strata_tokenizer as ST
+        if ST.pre_tokenizer_kind(pre) == "tekken":
+            return ROOT / "serve" / "mistral_chat_template.jinja"
+    return tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"
+
+
+def _house_think_spelling(tokens: list[str]) -> list[str]:
+    """The vocabulary with Mistral's `[THINK]` / `[/THINK]` spelled `<think>` / `</think>`, for a tokenizer directory another converter made
+    with that writing. The server reads and renders the markers the house way (serve/mistral_dialect.py, serve/frontend.py); the ids stay.
+    The list is returned as it is when there is nothing to rename."""
+    import tekken_tokenizer
+    if not any(m in tokens and h not in tokens for m, h in tekken_tokenizer.THINK_MAP.items()):
+        return tokens
+    print("[strata] the tokenizer spells its thinking markers [THINK] and [/THINK] (Mistral's writing); they are read as "
+          "<think> and </think>", flush=True)
+    return tekken_tokenizer.spell_think(tokens)
+
+
 def thinking_level_line(config_effort: str | None, inkling: bool, source: str | None = None) -> str | None:
     """The start-up line about the thinking level of requests that name none, or None when nothing is set.  It names only a
     level that is used (#7035): the config's `reasoning_effort` (every model), else, for Inkling-2-Mini, the level it falls
@@ -10123,6 +10282,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     tpath = Path(a.tokenizer)
     if a.engine == "strata" and not (tpath / "vocab.json").exists():
         _ensure_shape_tokenizer(cfg, tpath)
+    if a.engine == "strata" and not (tpath / "vocab.json").exists():      # a Mistral model: the directory comes from its tekken.json
+        import tekken_tokenizer
+        try:
+            tpath = _ensure_tekken_tokenizer(a.tokenizer) or tpath
+        except tekken_tokenizer.NotTekkenTokenizer as e:
+            ap.error(f"the model's tekken.json is not one this Strata reads: {e}")
     if a.engine == "strata" and not (tpath / "vocab.json").exists():
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
     if (tpath / "vocab.json").exists():
@@ -10131,6 +10296,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         tokens = [None] * len(vocab)
         for t, i in vocab.items():
             tokens[i] = t
+        tokens = _house_think_spelling(tokens)
         merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
         types = json.loads((tpath / "token_type.json").read_text())
         try:                                            # the pack's pre-tokenizer name and special ids
@@ -10278,9 +10444,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             "Thinking about it.</think>\n\nHello from the mock engine."],
             cycle=getattr(a, "script_cycle", False),
             delay_s=getattr(a, "script_delay", 0.0) or 0.0), None, {}
-    # the model's own chat template (exported with its tokenizer), else the original model's
-    tpl = tpath / "chat_template.jinja"
-    svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
+    svc = Service(engine, tok, ChatTemplate(_chat_template_path(tpath, tcfg.get("pre"))),
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
@@ -10291,9 +10455,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.max_queue = max_queue
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
-        svc.model_arch = cfg.get("arch") or "qwen4exp"
+        # Mistral's template (serve/mistral_dialect.py) names the model too: not Qwen3.8's card
+        svc.model_arch = cfg.get("arch") or ("mistral5-nano" if getattr(svc.template, "_is_mistral", False) else "qwen4exp")
         svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "hy4-flash" if svc.model_arch == "hy4-flash"
-                       else "qwen4" if (qwen4_kind.is_qwen4(cfg) or getattr(svc.template, "_is_qwen4", False)) else None)
+                       else "qwen4" if (qwen4_kind.is_qwen4(cfg) or getattr(svc.template, "_is_qwen4", False))
+                       else "mistral" if getattr(svc.template, "_is_mistral", False) else None)
         if svc.hy4:
             svc._force_text = hy4_dialect.force_text
         elif svc.inkling:
@@ -10302,6 +10468,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             svc._force_text = ling32_dialect.force_text
             ling32_dialect.set_default(ling32_kind.thinking_default(cfg))      # `--thinking on|off` of the launcher (cfg "thinking"); a request's own setting wins
             print(f"[strata] Ling-3.2-Air: thinking is {ling32_kind.thinking_default(cfg)} for requests that name none", flush=True)
+        elif svc.family == "mistral":             # Mistral (serve/mistral_dialect.py): a forced call opens with the model's own markers
+            svc._force_text = mistral_dialect.force_text
         requested = cfg.get("parallel")
         if requested is None:
             args = cfg.get("args", [])

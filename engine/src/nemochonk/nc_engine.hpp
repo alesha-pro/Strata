@@ -86,6 +86,10 @@ struct NcEngineOpts {
     float cvec_scale = 1.0f;
     int cvec_first = 0, cvec_last = 1000000; // inclusive block indices
     bool quiet = false;
+    bool prompt_cache = false;   // serve: a prompt that starts with tokens the engine has already read resumes at a checkpoint (--prompt-cache)
+    int cache_step = 256;        // prompt cache: a recent checkpoint every N tokens read for good, on multiples of the chunk; the newest 16
+    int cache_coarse = 2048;     // prompt cache: also one checkpoint per block of N tokens; up to 48 (a new conversation that shares a system prompt)
+    int cpu_idle_sleep_us = 0;   // > 0: the CPU expert pool sleeps N us between polls once no work came for 20 ms (--cpu-idle-sleep)
 
     void resolve_freeze() {
         if (freeze_cache) cache_budget = cache_warm = stage_warm = promote_thresh = 0;
@@ -133,6 +137,14 @@ struct NcPlacementSummary {
     bool mtp_loaded = false;
 };
 
+// One checkpoint of the sequence state for the prompt cache: the position, the draft's own position and the trunk's
+// last hidden state, and every GDP block's conv and SSM state. The KV caches are not copied: their first `pos`
+// positions are still the ones this state was taken over.
+struct NcSeqState {
+    int pos = 0, mtp_pos = 0;
+    std::vector<unsigned char> gdp, last_h;
+};
+
 class NcEngine {
 public:
     NcEngine();
@@ -144,8 +156,17 @@ public:
     bool load(const NcEngineOpts& opts, std::string& err);
     void unload();
 
-    // Reset sequence state (KV caches, indexer K caches, GDP conv+ssm states, pos=0)
+    // Reset sequence state (KV caches, indexer K caches, GDP conv+ssm states, pos=0) and forget the prompt cache.
     void reset_state();
+
+    // Prompt cache (--prompt-cache). `ids` is a prompt. Where it starts with tokens the engine has read since its
+    // last reset, the newest checkpoint inside that common prefix is restored and its position is returned; the caller
+    // then reads `ids` from there. 0: nothing to reuse, the engine was reset and the whole prompt is read.
+    int resume(const std::vector<int>& ids, std::string& err);
+    // Prompt cache: take a checkpoint now (the serve loop does it at the end of a reply).
+    bool checkpoint(std::string& err);
+    bool save_state(NcSeqState& out, std::string& err);
+    bool load_state(const NcSeqState& in, std::string& err);
 
     // Process a batch of tokens (prefill chunk or single decode token).
     // Returns host pointer to FP32 logits for the LAST token in the batch (size vocab_size) if need_logits=true,
@@ -177,6 +198,17 @@ public:
 private:
     bool step_split(int token,int depth,std::vector<int>& out,std::string& err,
                     std::vector<float>* first_logits);
+    // Prompt cache
+    struct Checkpoint { int pos; NcSeqState state; };
+    bool cache_on() const { return opts_.prompt_cache && opts_.cache_step > 0 && !tp_; }
+    void track_fed(const int* tokens, int n);
+    bool checkpoint_if_due(std::string& err);
+    bool push_checkpoint(std::vector<Checkpoint>& list, size_t cap, std::string& err);
+    void cache_forget();
+    std::vector<int> fed_;                      // every token read for good since the last reset: fed_[i] is at position i
+    std::vector<Checkpoint> ck_coarse_, ck_recent_;
+    int ck_recent_pos_ = 0;                     // where the newest recent checkpoint was taken
+    int ck_serial_ = 0;                         // NC_CACHE_DUMP: the file number of the next checkpoint
     struct Tp;
     std::unique_ptr<Tp> tp_;
     struct Cvec;

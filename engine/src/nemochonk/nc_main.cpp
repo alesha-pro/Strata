@@ -168,6 +168,10 @@ void print_usage() {
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
         "  --cpu-threads N        AVX2 CPU cold-expert threads (default: auto)\n"
+        "  --cpu-idle-sleep N     The CPU pool sleeps N us between polls once no work came for 20 ms (default: 0 = spins)\n"
+        "  --prompt-cache         Serve: a prompt that starts with tokens already read resumes at a checkpoint (--serve)\n"
+        "  --prompt-cache-step N  Prompt cache: a checkpoint every N tokens of a reply, on multiples of the chunk (default: 256)\n"
+        "  --prompt-cache-coarse N Prompt cache: also one checkpoint per N tokens of the whole sequence (default: 2048)\n"
         "  --temp F               Sampling temperature (default: 0.0 greedy; recommended: 1.0)\n"
         "  --top-p F              Top-p nucleus sampling (default: 1.0)\n"
         "  --min-p F              Min-p threshold (default: 0.005)\n"
@@ -243,10 +247,41 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     std::printf("READY %d 2\n", opts.max_ctx);
     std::fflush(stdout);
 
+    // Wire protocol.  1 (the default) is this engine's original format - TOK, "PP <tokens> <ms>", a 2-field
+    // DONE - so clients written against it keep working.  2 is what the Python server speaks (T, the 4-field
+    // PP, a 5+-field DONE): the server sends "PROTOCOL 2" after READY and the engine answers "PROTO 2" and
+    // switches.  A server that never sends it leaves the engine on 1.
+    int protocol = 1;
+    auto emit_token = [&protocol](int id) {
+        if (protocol == 1) std::printf("TOK %d\n", id);
+        else                std::printf("T %d\n", id);
+        std::fflush(stdout);
+    };
+    // `read` of the `total` prompt tokens were read for this request (the prompt cache may have reused the rest):
+    // version 2's tok/s is theirs; version 1's line is the same whatever was reused.
+    auto emit_pp = [&protocol](size_t total, size_t read, double ms) {
+        if (protocol == 1) {
+            std::printf("PP %zu %.2f\n", total, ms);
+        } else {
+            double tok_s = ms > 0.0 ? static_cast<double>(read) * 1000.0 / ms : 0.0;
+            std::printf("PP %zu %zu %.0f %.1f\n", total, total, ms, tok_s);
+        }
+        std::fflush(stdout);
+    };
+
     std::string line;
     while (std::getline(std::cin, line)) {
         if (line.empty()) continue;
+        if (protocol == 1 && line == "PROTOCOL 2") {
+            protocol = 2;
+            std::printf("PROTO 2\n");
+            std::fflush(stdout);
+            continue;
+        }
         if (line == "QUIT" || line == "EXIT") break;
+        // A test aid, only with --prompt-cache: forget what was read, placement untouched.  It answers nothing, so
+        // the wire is the same on both versions; without the flag the line is an unknown one, as before.
+        if (line == "FORGET" && opts.prompt_cache) { eng.reset_state(); continue; }
         if (line.rfind("GEN ", 0) == 0) {
             std::istringstream iss(line.substr(4));
             int max_new = 128;
@@ -267,31 +302,40 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             auto ids = parse_csv_ints(tok_csv);
             if (ids.empty()) { std::printf("ERR empty_prompt\n"); std::fflush(stdout); continue; }
 
-            eng.reset_state();
+            // --prompt-cache: read from the newest checkpoint inside the tokens this prompt shares with what was read
+            // before.  Without the flag, or with nothing in common, the engine is reset and the whole prompt is read.
+            std::string err;
+            const NcStats stats0 = opts.prompt_cache ? eng.stats() : NcStats{};
+            int reuse = opts.prompt_cache ? eng.resume(ids, err) : 0;
+            err.clear();
+            if (reuse <= 0) eng.reset_state();
             std::mt19937_64 rng(seed);
             std::vector<float> logits;
             int next_id = 0;
-            std::string err;
             auto t0 = std::chrono::steady_clock::now();
-            if (!eng.forward_tokens(ids.data(), (int)ids.size(), temp > 0.0f,
+            if (!eng.forward_tokens(ids.data() + reuse, (int)ids.size() - reuse, temp > 0.0f,
                                     temp > 0.0f ? &logits : nullptr, &next_id, err)) {
                 std::printf("ERR %s\n", err.c_str());
                 std::fflush(stdout);
+                if (opts.prompt_cache) eng.reset_state();    // what was read no longer matches the prompt: the next one starts at token 0
                 continue;
             }
             if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
             auto t1 = std::chrono::steady_clock::now();
             double pp_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            std::printf("PP %zu %.2f\n", ids.size(), pp_ms);
-            std::fflush(stdout);
+            if (reuse > 0 && protocol == 2) {    // version 2 only: the server takes the reused tokens out of its count
+                std::printf("RESUME %d\n", reuse);
+                std::fflush(stdout);
+            }
+            emit_pp(ids.size(), ids.size() - static_cast<size_t>(reuse), pp_ms);
 
             int gen_cnt = 0;
+            bool hit_eos = false;                     // the end-of-turn token was produced (the finish reason below)
             auto tg0 = std::chrono::steady_clock::now();
             while (gen_cnt < max_new) {
-                std::printf("TOK %d\n", next_id);
-                std::fflush(stdout);
+                emit_token(next_id);
                 gen_cnt++;
-                if (next_id == TekkenTokenizer::ID_EOS) break;
+                if (next_id == TekkenTokenizer::ID_EOS) { hit_eos = true; break; }
                 if (gen_cnt >= max_new) break;
                 if (opts.load_mtp && temp <= 0.0f) {
                     std::vector<int> step_toks;
@@ -304,10 +348,13 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     for (size_t si = 0; si < step_toks.size(); ++si) {
                         int tid = step_toks[si];
                         if (si + 1 < step_toks.size()) {
-                            std::printf("TOK %d\n", tid);
-                            std::fflush(stdout);
+                            emit_token(tid);
                             gen_cnt++;
-                            if (tid == TekkenTokenizer::ID_EOS || gen_cnt >= max_new) { stop = true; break; }
+                            if (tid == TekkenTokenizer::ID_EOS || gen_cnt >= max_new) {
+                                hit_eos = tid == TekkenTokenizer::ID_EOS;
+                                stop = true;
+                                break;
+                            }
                         } else {
                             next_id = tid;
                         }
@@ -322,10 +369,31 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     }
                     if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
                 }
+                // A plain decode step takes its own checkpoint; the rows of an MTP step are final only now
+                if (opts.prompt_cache && !eng.checkpoint(err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    std::fflush(stdout);
+                    break;
+                }
             }
             auto tg1 = std::chrono::steady_clock::now();
             double tg_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
-            std::printf("DONE %d %.2f\n", gen_cnt, tg_ms);
+            const char* finish = (hit_eos || gen_cnt < max_new) ? "stop" : "length";
+            if (protocol == 1) {
+                std::printf("DONE %d %.2f\n", gen_cnt, tg_ms);
+            } else if (opts.prompt_cache) {
+                // v2 with the prompt cache: the server's conversation-cache fields follow - the reply's MTP drafts
+                // and the prompt tokens not read again
+                const NcStats& st = eng.stats();
+                std::printf("DONE %d %zu %.1f %.1f %s %llu %llu %d\n", gen_cnt, ids.size(), pp_ms, tg_ms, finish,
+                            (unsigned long long)(st.mtp_accepted - stats0.mtp_accepted),
+                            (unsigned long long)(st.mtp_drafted - stats0.mtp_drafted), reuse);
+            } else {
+                // v2 carries what the server's parser reads: the prompt's token count and both phases' ms, and
+                // how the decode ended.  As in Strata's other engines, the end-of-turn token is "stop" even on
+                // the last token; "length" only when max_new cut the reply; an error before either is "stop" too.
+                std::printf("DONE %d %zu %.1f %.1f %s\n", gen_cnt, ids.size(), pp_ms, tg_ms, finish);
+            }
             std::fflush(stdout);
         }
     }
@@ -420,6 +488,10 @@ int main(int argc, char** argv) {
         else if (a == "--promote") opts.promote_thresh = std::atoi(nx().c_str());
         else if (a == "--overlap") opts.shortcut_overlap = (std::atoi(nx().c_str()) != 0);
         else if (a == "--cpu-threads") opts.cpu_threads = std::atoi(nx().c_str());
+        else if (a == "--cpu-idle-sleep") opts.cpu_idle_sleep_us = std::atoi(nx().c_str());
+        else if (a == "--prompt-cache") opts.prompt_cache = true;
+        else if (a == "--prompt-cache-step") opts.cache_step = std::atoi(nx().c_str());
+        else if (a == "--prompt-cache-coarse") opts.cache_coarse = std::atoi(nx().c_str());
         else if (a == "--temp") temp = std::strtof(nx().c_str(), nullptr);
         else if (a == "--top-p") top_p = std::strtof(nx().c_str(), nullptr);
         else if (a == "--min-p") min_p = std::strtof(nx().c_str(), nullptr);
