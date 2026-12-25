@@ -163,3 +163,31 @@ For a model, replace `fixture` with its pack directory and `-` with a fixed
 file of comma- or whitespace-separated token IDs. Provide at least
 `prefix + positions - 1` IDs. Keep the model, placement, tile, input IDs and
 all other switches identical. Time fresh prefill separately from parity.
+
+## Checking the transition to speculative decode
+
+Run a single `--serve` process with `--hy41-direct`, `--expert-vram`,
+`--draft dfly`, the draft model, and a context of at least 263680 rows.
+Enable `STRATA_HY4_FLASH_SMART_CACHE=1`, set
+`STRATA_HY4_FLASH_SMART_PROFILE` to the answer profile and collect
+`STRATA_HY4_FLASH_OFFLOAD_STATS=1`. The requested expert budget is an upper
+bound. Check `HY4_FLASH_SMART_BUDGET` for the actual arena after reserving
+the split model's lazy trunk, sparse index, verification and graph space.
+`HY4_FLASH_SMART_INIT` reports admitted slots.
+
+Save stdout and stderr separately. Keep the conversation and suppress
+early stopping for this length test. Send 262144 IDs, request 448 tokens,
+then resend the same IDs, the exact reply and 256 more IDs for another
+448 tokens. Check both transcripts together.
+
+```sh
+python3 tools/hy4_flash/check_prefill_handoff.py serve.out serve.err
+python3 tools/hy4_flash/check_prefill_handoff.py serve.out serve.err --max-transition-ms 120
+```
+
+Use `--ep` for a partial two-rank run. A speculative checkpoint may replay
+up to eight IDs. The check counts every fresh row including these IDs and
+rejects new cache instances, missing grouped rows, short replies and DFly
+fallbacks. The optional limit checks each reported return to decode. It
+excludes work overlapped with the prompt. Compare generated IDs, retrieval
+and logit divergence separately. Forced length can repeat an answer.

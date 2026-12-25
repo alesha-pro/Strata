@@ -3894,9 +3894,23 @@ static bool grouped_phase_transition(DenseResidency& res,const Geometry& g,const
             base=static_cast<char*>(wk.prompt_workspace.p);
         } else {
             bytes=base ? 0 : span;
-            // The GGUF direct loader materializes the non-expert weights on
-            // demand. Leave room for them, the drafter and decode workspaces.
-            const size_t reserve=res.bytes ? size_t(512)<<20 : size_t(8)<<30;
+            // The split files have different trunk sizes. Reserve the
+            // unmaterialized dense weights and sparse index on this card.
+            // An already loaded drafter and the KV ring are in memGetInfo.
+            size_t reserve=size_t(512)<<20;
+            if (!es.smart_cache && !res.bytes) {
+                const int blocks=int(g.layers.size())-g.n_mtp_blocks;
+                const size_t dense=gg.peer_weights(blocks,0,1);
+                int sparse=0;
+                for (int i=0;i<blocks;++i)
+                    sparse+=g.layers[i].attention!=Attention::Sliding;
+                const auto index=wk.idx || !sparse || g.idx_kpool<=0 ? 0 :
+                    indexer_cache_bytes(sparse,g.idx_key_dim,g.idx_kpool,
+                                        opt.cache->max_tokens,indexer_format_default());
+                // Leave room for transient matmul and verification buffers,
+                // CUDA modules and the decode graphs after the first pass.
+                reserve=dense+index+(size_t(1664)<<20);
+            }
             if (!es.prepare_smart(gg,g,err,bytes,reserve)) return false;
             if (base) es.smart_cache->lend_prompt(0,true);
             else base=static_cast<char*>(es.smart_tier.p)+es.smart_capacity-bytes;
@@ -3917,8 +3931,9 @@ static bool grouped_phase_transition(DenseResidency& res,const Geometry& g,const
     wk.borrowed_super=phase;
     wk.borrow_failed=false;
     const auto space=own::device_budget(own::engine_device(),0);
-    std::fprintf(stderr,"HY4_FLASH_%s_LOAN phase=%s tile=%d arena=%zu scratch=%zu free=%zu "
+    std::fprintf(stderr,"HY4_FLASH_%s_LOAN phase=%s tile=%d arena=%zu scratch=%zu free=%zu dense=%zu "
                  "transition_ms=%.3f\n",wk.team?"EP":"SMART",phase?"prefill":"decode",nt,es.smart_capacity,bytes,space.free_b,
+                 size_t(res.bytes),
                  std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-began).count());
     return true;
 }
