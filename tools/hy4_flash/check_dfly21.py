@@ -17,6 +17,24 @@ import subprocess
 import threading
 
 
+def target_replayed(stderr, width):
+    # Separate graph caches exist for each width and sparse-indexer mode.
+    # Both the persistent and DFly verifier paths execute the full target.
+    captured = set()
+    for path, event, rows, engaged in re.findall(
+            r"HY4_FLASH_(DFLY|PERSISTENT)_GRAPH (captured T|replay w)=(\d+) "
+            r"(?:engaged=([01])\b|carry=\d+\b)", stderr):
+        if int(rows) != width:
+            continue
+        if event == "captured T":
+            captured.add((path, engaged))
+        # Old DFly captures logged only the carry. Replay still identifies
+        # the indexer mode. Persistent captures always report both.
+        elif engaged and ((path, engaged) in captured or (path == "DFLY" and (path, "") in captured)):
+            return True
+    return False
+
+
 def run(args, label, flags, extra, cases):
     warmup = getattr(args, "warmup", 0)
     env = os.environ.copy()
@@ -110,8 +128,7 @@ def run(args, label, flags, extra, cases):
             width = args.require_verify_replay
             # Proposal graphs run on the drafter alone. Demand a launch of an
             # already instantiated target graph at the requested width.
-            captured = stderr.find(f"HY4_FLASH_DFLY_GRAPH captured T={width} ")
-            if captured < 0 or f"HY4_FLASH_DFLY_GRAPH replay w={width} " not in stderr[captured:]:
+            if not target_replayed(stderr, width):
                 raise RuntimeError(f"{label} missing target graph capture and replay at width {width}")
         if warmup:
             stats = stats[1:]
