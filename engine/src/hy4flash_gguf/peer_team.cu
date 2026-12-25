@@ -276,6 +276,7 @@ template<int R> class Group final : public Team {
     bool tp = true;
     bool direct_tp = false;
     bool packed_dma = false;
+    bool graph_return = false;
     bool prefetch = false;
     int tile = max_tile;
 
@@ -340,8 +341,11 @@ template<int R> class Group final : public Team {
             if (v && std::atoi(v))
                 check(cudaStreamCreateWithFlags(&r.peer_copy, cudaStreamNonBlocking), "EP peer DMA stream");
         }
-        dma[g] = {r.alloc<__half2>(tile*dim/2), r.alloc<__half2>(tile*dim/2),
-                  r.alloc<__half2>(tile*dim/2), r.sent, r.gathered, r.stream,
+        // Root and ordered reductions never pack the legacy FP16 ring.
+        const bool ring = !root && !ordered;
+        dma[g] = {ring ? r.alloc<__half2>(tile*dim/2) : nullptr,
+                  ring ? r.alloc<__half2>(tile*dim/2) : nullptr,
+                  ring ? r.alloc<__half2>(tile*dim/2) : nullptr, r.sent, r.gathered, r.stream,
                   r.alloc<float>(tile*dim), b.error};
         check(cudaDeviceSynchronize(), "EP setup");
     }
@@ -883,7 +887,13 @@ template<int R> class Group final : public Team {
                 check(cudaMemcpyAsync(r.input, x, m*dim*4, cudaMemcpyDefault, s), "EP input");
             }
             const bool small = R == 4 && m < 4;
+            // Only a coordinated capture contains the cross-device join.
+            // Its producers may write straight into stable primary storage.
+            // Independent rank graphs keep the replay-tagged mailbox.
+            const bool direct = graph_return && whole_pass;
+            float* sum = direct && g ? gathered + (g-1)*tile*dim : dma[g].x;
             auto reduce = [&] {
+                if (direct) return;
                 if (root) {
                     static_assert(dim % threads == 0 && window * dim <= max_pairs);
                     posted_root<R><<<m*dim/threads,threads,0,s>>>(box[g], g, dma[g].x);
@@ -898,7 +908,7 @@ template<int R> class Group final : public Team {
                 // checks still require separate per-pick outputs.
                 if (!prompt && m <= 8 && use_sm86(b.layer) && sm86::fused_window()) {
                     sm86::weighted(v.hot, b.layer.type[0], b.layer.type[2], r.input, r.ids,
-                                   v.live ? v.live : v.slots, r.weights, dma[g].x, m,
+                                   v.live ? v.live : v.slots, r.weights, sum, m,
                                    b.layer.clamp, r.sm_scratch, s);
                     reduce();
                     return;
@@ -916,7 +926,7 @@ template<int R> class Group final : public Team {
                     if (next && !mapped) stage(*next, g);
                 }
                 if (ordered) return;
-                own::moe_combine_multi(r.parts, r.weights, nullptr, dma[g].x, dim, picks, m, s);
+                own::moe_combine_multi(r.parts, r.weights, nullptr, sum, dim, picks, m, s);
                 if (!prompt) reduce();
             };
             if (profile::active && !g && (prompt || whole_pass))
@@ -1007,7 +1017,13 @@ template<int R> class Group final : public Team {
             profile::stop(prompt ? a[0].stream : main);
             if (!cpu) profile::stop(main);
         }
-        check(cudaMemcpyAsync(latent, dma[0].x, m*dim*4, cudaMemcpyDeviceToDevice, main), "EP result");
+        if (whole_pass && graph_return) {
+            gathered_root<R><<<m*dim/threads,threads,0,main>>>(dma[0].x, gathered, latent,
+                                                               tile*dim, m*dim, box[0].error);
+            check(cudaPeekAtLastError(), "EP graph FP32 reduction");
+        } else {
+            check(cudaMemcpyAsync(latent, dma[0].x, m*dim*4, cudaMemcpyDeviceToDevice, main), "EP result");
+        }
         if (add) add_cpu<<<(m*dim+255)/256,256,0,main>>>(latent, cpu_dev, m*dim);
 #ifdef STRATA_HY41_SM86_MOE
         if (extra) {
@@ -1047,6 +1063,8 @@ public:
         mapped_checks = order && std::atoi(order) == 2;
         const auto* gather = std::getenv("STRATA_HY4_FLASH_EP_ROOT");
         root = !ordered && gather && std::atoi(gather);
+        graph_return = root && std::atoi(gather) == 2;
+        if (graph_return) std::fprintf(stderr, "HY4_FLASH_EP_ROOT graph_direct=1\n");
         const auto* transport = std::getenv("STRATA_HY4_FLASH_EP_DMA");
         packed_dma = root && transport && std::atoi(transport) == 2;
         if (packed_dma) std::fprintf(stderr, "HY4_FLASH_EP_DMA packed_row_bytes=%d\n", 2*dim);

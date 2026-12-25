@@ -127,6 +127,10 @@ to zero to return to ordinary EP.
   float and a replay counter. Both paths accumulate ranks in ascending
   order. Changing the number of ranks still changes the partial sums.
   EP_ORDERED takes precedence for comparisons across different layouts.
+  With EP_ROOT=2 a coordinated multi-device graph writes partial FP32
+  sums directly into disjoint primary rows. One rank-ordered kernel
+  consumes those rows after the graph join. Independent rank graphs
+  keep the tagged stores because they have no cross-device join.
 - STRATA_HY4_FLASH_EP_DMA=1 with EP_ROOT moves prefill packets and return
   vectors to a separate nonblocking stream per remote rank. The primary's
   expert kernel can run during transfers. The local product waits for the

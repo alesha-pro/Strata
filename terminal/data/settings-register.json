@@ -19706,13 +19706,13 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 339,
+     "line": 340,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 1050,
+     "line": 1068,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19834,7 +19834,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 1056,
+     "line": 1074,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19867,7 +19867,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 1045,
+     "line": 1061,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19900,7 +19900,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 1075,
+     "line": 1093,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19933,7 +19933,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 1078,
+     "line": 1096,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19968,14 +19968,14 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 1048,
+     "line": 1064,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "int",
    "default_state": null,
-   "code_default": null,
+   "code_default": "2",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -20001,7 +20001,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 1099,
+     "line": 1117,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20034,7 +20034,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 1146,
+     "line": 1164,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20067,7 +20067,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 1158,
+     "line": 1176,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20095,7 +20095,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 1393,
+     "line": 1411,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21936,25 +21936,25 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 4681,
+     "line": 4800,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 6354,
+     "line": 6486,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 971,
+     "line": 1060,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
-   "default_state": "off",
+   "parse": "int",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
