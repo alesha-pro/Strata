@@ -61,10 +61,10 @@ void setup() {
     int n;
     check(cudaGetDeviceCount(&n), "devices");
     if (n != R) throw std::runtime_error("CUDA_VISIBLE_DEVICES count differs from FNX_NCARD");
-    unsigned* scratch[R];
+    p::Word* scratch[R];
     for (int g = 0; g < R; ++g) {
         device(g);
-        scratch[g] = alloc<unsigned>(1);
+        scratch[g] = alloc<p::Word>(1);
         char bus[32];
         check(cudaDeviceGetPCIBusId(bus, sizeof(bus), g), "PCI address");
         printf("rank=%d pci=%s\n", g, bus);

@@ -21,15 +21,17 @@ struct Restore {
     ~Restore() { cudaSetDevice(device); }
 };
 
-static __global__ void posted_probe(unsigned* remote, unsigned value) {
-    *reinterpret_cast<volatile unsigned*>(remote) = value;
+using Word = unsigned long long;
+
+static __global__ void posted_probe(Word* remote, Word value) {
+    *reinterpret_cast<volatile Word*>(remote) = value;
     __threadfence_system();
 }
 
 // Do not issue a collective on a partial mesh. A false result means use the
 // existing single-device path. CUDA runtime faults propagate instead of retrying
 // in a potentially poisoned context. Probe storage: one device word per rank.
-inline bool connect(int ranks, unsigned* const* scratch) {
+inline bool connect(int ranks, Word* const* scratch) {
     Restore restore;
     if (ranks != 2 && ranks != 4) return false;
     for (int a = 0; a < ranks; ++a) for (int b = 0; b < ranks; ++b) if (a != b) {
@@ -40,24 +42,23 @@ inline bool connect(int ranks, unsigned* const* scratch) {
         auto status = cudaDeviceEnablePeerAccess(b, 0);
         if (status == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
         else check(status, "peer enable");
-        const unsigned magic = 0xa7150000u | (a << 8) | b;
-        unsigned got = 0;
-        check(cudaMemcpy(scratch[a], &magic, 4, cudaMemcpyHostToDevice), "probe seed");
-        check(cudaMemcpyPeer(scratch[b], b, scratch[a], a, 4), "probe DMA");
+        const Word magic = 0xa7150123fedc0000ULL | (a << 8) | b;
+        Word got = 0;
+        check(cudaMemcpy(scratch[a], &magic, sizeof(Word), cudaMemcpyHostToDevice), "probe seed");
+        check(cudaMemcpyPeer(scratch[b], b, scratch[a], a, sizeof(Word)), "probe DMA");
         check(cudaSetDevice(b), "probe destination");
-        check(cudaMemcpy(&got, scratch[b], 4, cudaMemcpyDeviceToHost), "probe DMA result");
+        check(cudaMemcpy(&got, scratch[b], sizeof(Word), cudaMemcpyDeviceToHost), "probe DMA result");
         if (got != magic) return false;
         check(cudaSetDevice(a), "probe source");
         posted_probe<<<1, 1>>>(scratch[b], ~magic);
         check(cudaDeviceSynchronize(), "posted write");
         check(cudaSetDevice(b), "probe destination");
-        check(cudaMemcpy(&got, scratch[b], 4, cudaMemcpyDeviceToHost), "posted result");
+        check(cudaMemcpy(&got, scratch[b], sizeof(Word), cudaMemcpyDeviceToHost), "posted result");
         if (got != ~magic) return false;
     }
     return true;
 }
 
-using Word = unsigned long long;
 constexpr int threads = 256;
 constexpr int max_pairs = 9 * 3072 / 2;
 constexpr int max_blocks = (max_pairs + threads - 1) / threads;
@@ -68,6 +69,49 @@ template<int R> struct Mailbox {
     unsigned* epoch;                // local: max_blocks counters, zeroed
     unsigned* error;                // sticky: 1 timeout, 2 nonfinite or overflow
 };
+
+// The trunk consumes only rank zero's latent. Send one exact float plus a
+// replay epoch per store. Each sender advances on the same stream as its
+// previous publication. The next input is published after rank zero reads
+// the entire result, including in a captured, variable-width verification.
+template<int R>
+static __global__ void posted_root(Mailbox<R> box, int rank, float* x) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    __shared__ unsigned tag;
+    if (!threadIdx.x) tag = ++box.epoch[blockIdx.x];
+    __syncthreads();
+    const int offset = (tag & 1u) * R * max_pairs + i;
+    auto* inbox = reinterpret_cast<volatile Word*>(box.inbox[0]) + offset;
+    float sum = x[i];
+    if (rank) {
+        inbox[rank * max_pairs] = (Word(tag) << 32) | __float_as_uint(sum);
+        __threadfence_system();
+        return;
+    }
+    #pragma unroll
+    for (int src = 1; src < R; ++src) {
+        const auto start = clock64();
+        Word p;
+        while (unsigned((p = inbox[src * max_pairs]) >> 32) != tag) {
+            if (clock64() - start > 1000000000ULL) { atomicOr(box.error, 1u); return; }
+        }
+        sum += __uint_as_float(unsigned(p));
+    }
+    if (!isfinite(sum)) atomicOr(box.error, 2u);
+    x[i] = sum;
+}
+
+template<int R>
+static __global__ void gathered_root(const float* x, const float* peers, float* dst,
+                                     int stride, int n, unsigned* error) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float sum = x[i];
+    #pragma unroll
+    for (int src = 1; src < R; ++src) sum += peers[(src - 1) * stride + i];
+    if (!isfinite(sum)) atomicOr(error, 2u);
+    dst[i] = sum;
+}
 
 // One 8-byte PCIe write carries its own readiness tag. No remote polling.
 // Per-block counters advance on replay, including variable-size windows. A

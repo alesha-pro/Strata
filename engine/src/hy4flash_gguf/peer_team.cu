@@ -216,6 +216,8 @@ template<int R> class Group final : public Team {
     // Keep packet banks and replay epochs independent across the layouts.
     Mailbox<R> box[R]{}, small_box[R]{};
     bool ordered = false;
+    bool root = false;
+    float* gathered = nullptr;
     size_t grouped_rows = 0, live_hits = 0;
     int live_slots = 0;
     Dma dma[R]{};
@@ -236,10 +238,17 @@ template<int R> class Group final : public Team {
     void init_rank(int g, size_t stage) {
         Rank& r = a[g];
         select(g);
-        r.ids = r.alloc<int32_t>(tile*picks);
+        // A single aligned DMA packet for prefill, with a variable-length
+        // activation tail. Stable addresses are also used by decode graphs.
+        auto* packet = r.alloc<float>(tile*(dim + 2*picks));
+        r.ids = reinterpret_cast<int32_t*>(packet);
         r.index = r.alloc<int32_t>(tile*picks);
-        r.weights = r.alloc<float>(tile*picks);
-        r.input = r.alloc<float>(tile*dim);
+        r.weights = packet + tile*picks;
+        r.input = packet + tile*2*picks;
+        if (root && !g) {
+            check(cudaMemset(packet, 0, tile*2*picks*sizeof(float)), "EP packet padding");
+            gathered = r.alloc<float>((R-1)*tile*dim);
+        }
         inputs.x[g] = r.input;
         inputs.weights[g] = r.weights;
         inputs.ids[g] = r.ids;
@@ -585,7 +594,14 @@ template<int R> class Group final : public Team {
         cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
         if (!prompt && !cpu) check(cudaStreamIsCapturing(main, &capture), "EP capture status");
         const bool whole_pass = capture == cudaStreamCaptureStatusActive;
-        if (prompt) fork(main);
+        if (prompt) {
+            if (root) {
+                Inputs<1> first{{a[0].input}, {a[0].ids}, {a[0].weights}};
+                publish<1><<<(m*dim/4+255)/256,256,0,main>>>(first,x,ids,weights,m);
+                check(cudaPeekAtLastError(), "EP prompt packet");
+            }
+            fork(main);
+        }
         else {
             if (profile::active)
                 profile::start("p2p_exchange", main, 0, 4ull * m * (dim * 2 + picks * 2) * (R-1));
@@ -607,13 +623,22 @@ template<int R> class Group final : public Team {
             auto& v = b.local[g];
             auto s = r.stream;
             if (prompt && !base) stage(b, g);
-            if (prompt) {
+            if (prompt && root) {
+                if (g) check(cudaMemcpyPeerAsync(r.ids, g, a[0].ids, 0,
+                    (2*tile*picks + m*dim)*sizeof(float), s), "EP prompt DMA");
+            } else if (prompt) {
                 check(cudaMemcpyAsync(r.ids, ids, count*4, cudaMemcpyDefault, s), "EP ids");
                 check(cudaMemcpyAsync(r.weights, weights, count*4, cudaMemcpyDefault, s), "EP weights");
                 check(cudaMemcpyAsync(r.input, x, m*dim*4, cudaMemcpyDefault, s), "EP input");
             }
             const bool small = R == 4 && m < 4;
             auto reduce = [&] {
+                if (root) {
+                    static_assert(dim % threads == 0 && window * dim <= max_pairs);
+                    posted_root<R><<<m*dim/threads,threads,0,s>>>(box[g], g, dma[g].x);
+                    check(cudaPeekAtLastError(), "EP posted FP32 reduction");
+                    return;
+                }
                 decode(small ? small_box[g] : box[g], g, dma[g].x, m*dim, s, !small);
             };
             auto product = [&] {
@@ -644,7 +669,12 @@ template<int R> class Group final : public Team {
             };
             if (profile::active && !g && (prompt || whole_pass))
                 profile::start("moe_gemm_gpu", s);
-            if (prompt || whole_pass) product();
+            if (prompt || whole_pass) {
+                product();
+                if (prompt && root && g)
+                    check(cudaMemcpyPeerAsync(gathered+(g-1)*tile*dim, 0, dma[g].x, g,
+                                              m*dim*sizeof(float), s), "EP return DMA");
+            }
             else {
                 // Only stable per-rank inputs, slots and workspaces are captured.
                 // Instantiate all ranks before any replay can wait on its peers.
@@ -683,6 +713,14 @@ template<int R> class Group final : public Team {
             return;
         }
 #endif
+        if (prompt && root) {
+            join(main);
+            gathered_root<R><<<m*dim/threads,threads,0,main>>>(dma[0].x, gathered, latent,
+                                                               tile*dim, m*dim, box[0].error);
+            check(cudaPeekAtLastError(), "EP prompt FP32 reduction");
+            if (!b.partial) stats.gpu_picks += count;
+            return;
+        }
         if (prompt) prefill<R>(dma, m*dim);
         else if (!whole_pass) for (int g = R-1; g >= 0; --g) {
             select(g);
@@ -744,6 +782,9 @@ public:
         if (const auto* v = std::getenv("STRATA_HY4_FLASH_PREFILL_PROFILE")) timing = std::atoi(v) != 0;
         const char* order = std::getenv("STRATA_HY4_FLASH_EP_ORDERED");
         ordered = order && std::atoi(order) != 0;
+        const auto* gather = std::getenv("STRATA_HY4_FLASH_EP_ROOT");
+        root = !ordered && gather && std::atoi(gather);
+        if (root) std::fprintf(stderr, "HY4_FLASH_EP_ROOT fp32=1 packet_bytes=8 ranks=%d\n", R);
         if (ordered && !std::all_of(layers.begin(), layers.end(), use_sm86))
             throw std::invalid_argument("EP ordered reduction needs SM86 MoE on every layer");
         if (const auto* live = std::getenv("STRATA_HY4_FLASH_EP_LIVE_SLOTS")) {
@@ -754,12 +795,13 @@ public:
         check(cudaGetDeviceCount(&devices), "EP devices");
         if (devices != R || restore.device != 0 || layers.empty())
             throw std::invalid_argument("EP needs exactly 2 or 4 visible devices and primary device 0");
-        unsigned* scratch[R];
+        Word* scratch[R];
         for (int g = 0; g < R; ++g) {
             a[g].open(g);
-            scratch[g] = a[g].template alloc<unsigned>(1);
+            scratch[g] = a[g].template alloc<Word>(1);
         }
-        if (!connect(R, scratch)) throw std::runtime_error("EP peer mesh failed; unset STRATA_HY4_FLASH_EP");
+        if (!connect(R, scratch)) throw MeshUnavailable();
+        std::fprintf(stderr, "HY4_FLASH_EP_PROBE pairs=%d dma=8 posted=8 passed\n", R*(R-1));
         const char* flag = std::getenv("STRATA_HY4_FLASH_TP");
         tp = !flag || std::string(flag) != "0";
         const char* ahead = std::getenv("STRATA_HY4_FLASH_EP_PREFETCH");

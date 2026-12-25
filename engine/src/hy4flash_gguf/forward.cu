@@ -4133,13 +4133,19 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
                                                 int64_t(g.q_lora_rank)*g.qk_head_dim*heads);
         work += mat_ctx_plan_bytes(ct, widest, elems);
         std::fprintf(stderr, "HY4_FLASH_EP_WORKSPACE chunk=%d context=%d bytes=%zu\n", ct, ctx, work);
-        auto team = peer::Team::create(ranks, layers, opt.expert_vram_bytes, reserve, ct, work);
-        const auto stats = team->finish();
-        res.peer_ranks = ranks;
-        res.peer_full = size_t(stats.slots) == layers.size()*512;
-        res.work->team = std::move(team);
-        if (opt.on_expert_tier) opt.on_expert_tier(stats.slots, stats.bytes);
-        return true;
+        try {
+            auto team = peer::Team::create(ranks, layers, opt.expert_vram_bytes, reserve, ct, work);
+            const auto stats = team->finish();
+            res.peer_ranks = ranks;
+            res.peer_full = size_t(stats.slots) == layers.size()*512;
+            res.work->team = std::move(team);
+            if (opt.on_expert_tier) opt.on_expert_tier(stats.slots, stats.bytes);
+            return true;
+        } catch (const peer::MeshUnavailable& e) {
+            // Never continue after a runtime fault in a poisoned CUDA context.
+            // Only a clean capability/data mismatch can use the ordinary tier.
+            std::fprintf(stderr, "HY4_FLASH_EP_FALLBACK ranks=1 reason=%s\n", e.what());
+        }
     }
     if (opt.resident_experts) {
         s.exclusive = true;

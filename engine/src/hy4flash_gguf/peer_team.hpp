@@ -5,8 +5,13 @@
 #include <cstdint>
 #include <memory>
 #include <vector>
+#include <stdexcept>
 
 namespace strata::hy4_flash::peer {
+
+struct MeshUnavailable : std::runtime_error {
+    MeshUnavailable() : std::runtime_error("EP peer mesh failed the capability or data check") {}
+};
 
 struct Layer {
     int block;
