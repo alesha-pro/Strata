@@ -7554,7 +7554,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 4260,
+     "line": 4266,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -16898,7 +16898,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 112,
+     "line": 113,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -16939,7 +16939,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/engine.cpp",
-     "line": 816,
+     "line": 817,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17007,7 +17007,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 2165,
+     "line": 2166,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -17244,13 +17244,13 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 1723,
+     "line": 1724,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 4241,
+     "line": 4247,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17283,7 +17283,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 4196,
+     "line": 4202,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17319,7 +17319,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 1730,
+     "line": 1731,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17385,7 +17385,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 1794,
+     "line": 1795,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -17424,7 +17424,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 4237,
+     "line": 4243,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17694,7 +17694,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 5398,
+     "line": 5530,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17727,7 +17727,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 5403,
+     "line": 5535,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -17799,7 +17799,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 1680,
+     "line": 1681,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17832,7 +17832,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 6003,
+     "line": 6135,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -17871,7 +17871,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 1694,
+     "line": 1695,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17904,7 +17904,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 1698,
+     "line": 1699,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17937,13 +17937,13 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 1671,
+     "line": 1672,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 4229,
+     "line": 4235,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17976,7 +17976,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 1682,
+     "line": 1683,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -18050,7 +18050,7 @@
     },
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 1700,
+     "line": 1701,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -18086,7 +18086,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 4389,
+     "line": 4395,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -18119,7 +18119,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 451,
+     "line": 452,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -18152,7 +18152,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 404,
+     "line": 405,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -18284,7 +18284,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 1728,
+     "line": 1729,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -18323,7 +18323,7 @@
     },
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 6366,
+     "line": 6498,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -18397,7 +18397,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 5475,
+     "line": 5607,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -18430,7 +18430,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 4203,
+     "line": 4209,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -18529,13 +18529,13 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 5888,
+     "line": 6020,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 5894,
+     "line": 6026,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -18568,7 +18568,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 5893,
+     "line": 6025,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -18601,7 +18601,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 5887,
+     "line": 6019,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -18634,7 +18634,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 5695,
+     "line": 5827,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -18667,7 +18667,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 5452,
+     "line": 5584,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -18837,6 +18837,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY4_FLASH_ENGRAM_PREFETCH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 4702,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "fb69a32785",
+   "first_date": "2026-12-25",
+   "since": null,
+   "last_commit": "fb69a32785",
+   "last_date": "2026-12-25",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY4_FLASH_ENGRAM_PROVIDER",
    "backends": [
     "cuda-hip"
@@ -18844,7 +18877,13 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/engram_provider.cpp",
-     "line": 489,
+     "line": 524,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/engram_provider.cpp",
+     "line": 533,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -18861,7 +18900,7 @@
    "first_commit": "50609d1fb1",
    "first_date": "2026-12-25",
    "since": null,
-   "last_commit": "50609d1fb1",
+   "last_commit": "fb69a32785",
    "last_date": "2026-12-25",
    "status": "opt-in",
    "owner": "hy4flash_gguf",
@@ -18877,7 +18916,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 132,
+     "line": 133,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -18910,7 +18949,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 4789,
+     "line": 4905,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -18943,7 +18982,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 3720,
+     "line": 3726,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19141,7 +19180,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/indexer.cu",
-     "line": 852,
+     "line": 858,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19306,7 +19345,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 1689,
+     "line": 1690,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19372,13 +19411,13 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/engine.cpp",
-     "line": 1515,
+     "line": 1518,
      "backend": "cuda-hip",
      "fn": "env_on"
     },
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 601,
+     "line": 602,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19444,7 +19483,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 2191,
+     "line": 2192,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19477,7 +19516,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 2193,
+     "line": 2194,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19510,7 +19549,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 4938,
+     "line": 5067,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19543,7 +19582,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/indexer.cu",
-     "line": 862,
+     "line": 868,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20006,7 +20045,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/engine.cpp",
-     "line": 1982,
+     "line": 1985,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20039,13 +20078,13 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 1842,
+     "line": 1843,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 4362,
+     "line": 4368,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20078,19 +20117,19 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 3164,
+     "line": 3165,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 6079,
+     "line": 6211,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 6180,
+     "line": 6312,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20123,7 +20162,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 257,
+     "line": 258,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20162,7 +20201,7 @@
     },
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 238,
+     "line": 239,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20200,19 +20239,19 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/engine.cpp",
-     "line": 866,
+     "line": 867,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 251,
+     "line": 252,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 3397,
+     "line": 3403,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20249,13 +20288,13 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 2466,
+     "line": 2467,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 4367,
+     "line": 4373,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20288,13 +20327,13 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/engine.cpp",
-     "line": 819,
+     "line": 820,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 221,
+     "line": 222,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20365,7 +20404,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 2274,
+     "line": 2275,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20398,7 +20437,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 262,
+     "line": 263,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20435,13 +20474,13 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 3492,
+     "line": 3498,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 4486,
+     "line": 4492,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20474,7 +20513,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 232,
+     "line": 233,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20507,13 +20546,13 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 228,
+     "line": 229,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 6098,
+     "line": 6230,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20548,7 +20587,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 2333,
+     "line": 2334,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20614,13 +20653,13 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 2614,
+     "line": 2615,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 5875,
+     "line": 6007,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20725,7 +20764,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 3410,
+     "line": 3416,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20760,7 +20799,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 3626,
+     "line": 3632,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20892,7 +20931,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 3852,
+     "line": 3858,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20958,7 +20997,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 3893,
+     "line": 3899,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21240,7 +21279,7 @@
     },
     {
      "file": "engine/src/hy4flash_gguf/engine.cpp",
-     "line": 1825,
+     "line": 1828,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -21315,7 +21354,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 5102,
+     "line": 5231,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21414,7 +21453,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 2961,
+     "line": 2962,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21447,7 +21486,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 5365,
+     "line": 5497,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21480,7 +21519,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 5369,
+     "line": 5501,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21579,13 +21618,13 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/engine.cpp",
-     "line": 1514,
+     "line": 1517,
      "backend": "cuda-hip",
      "fn": "env_on"
     },
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 5447,
+     "line": 5579,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21618,7 +21657,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 4975,
+     "line": 5104,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21651,7 +21690,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 6559,
+     "line": 6691,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21786,7 +21825,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 5107,
+     "line": 5236,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -54199,7 +54238,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/engine.cpp",
-     "line": 902,
+     "line": 903,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
