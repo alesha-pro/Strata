@@ -123,6 +123,94 @@ Use `--promote 3` (default, async `copy_stream` LRU) for maximum sustained throu
 
 Emits `INFO ...`, `READY <max_ctx> 2`, and accepts `GEN <max_new> [temperature=...] <comma_token_ids>` and `QUIT`.
 
+The wire has two versions. Version 1 is the engine's original format and stays the default, so clients
+written against it keep working. Version 2 is what the Python server and Strata's other engines speak; after
+`READY` the client sends `PROTOCOL 2` on stdin, the engine answers `PROTO 2` on stdout and speaks version 2
+from its next line on. An engine that never gets `PROTOCOL 2` stays on version 1.
+
+| Line | Version 1 (default) | Version 2 |
+| --- | --- | --- |
+| token | `TOK <id>` | `T <id>` |
+| prompt read | `PP <tokens> <ms>` (ms is decimal) | `PP <done> <total> <ms> <tok_s>` |
+| request end | `DONE <generated> <decode_ms>` | `DONE <generated> <prompt_tokens> <pp_ms> <tg_ms> <finish>` |
+
+`finish` is `stop` when the reply ended with the end-of-turn token, and `length` when `max_new` cut it short.
+The end-of-turn token is `stop` even on the last token, as in Strata's other engines. Version 1 has no `finish`;
+the server reads it as `stop`. `terminal/serve/test_nemochonk_protocol.py` reads both versions' transcripts
+through the server's parsers, and the negotiation through a fake engine process.
+
+### The Python Server's Tokenizer
+
+The engine reads the checkpoint's `tekken.json` itself. The Python server (`terminal/serve/server.py`) does not: it reads a directory of
+`vocab.json`, `merges.txt`, `token_type.json` and `tokenizer.json` and takes the chat template from the same directory, and the checkpoint ships
+neither. The server builds the directory at its start when its `tokenizer` setting names the `tekken.json` file or the directory holding it, and
+that directory has no `vocab.json` of its own:
+
+```json
+{"arch": "mistral5-nano", "tokenizer": "/path/to/NemoChonk-Nano-95B-A7B-Preview", "args": ["--model", "/path/to/NemoChonk-Nano-95B-A7B-Preview", "--serve"]}
+```
+
+The four files and Mistral 5 Nano's chat template (`chat_template.jinja`) are written beside the `tekken.json`, or under this Strata's own
+`pack/` directory (`pack/tekken-tokenizer-<hash>`) when that place is read-only or already holds a tokenizer another tool made (it is never
+replaced); a `chat_template.jinja` already there is left alone. They are reused while the file's SHA-256 is the same. A tokenizer directory of
+this model that has no template is given Mistral's (`terminal/serve/mistral_chat_template.jinja`), not another model's. To build the
+directory without starting the server:
+
+```sh
+python tools/tekken_tokenizer.py --tekken /path/to/NemoChonk-Nano-95B-A7B-Preview --out pack/tokenizer
+```
+
+One name differs from the file. Mistral spells its thinking markers `[THINK]` (id 34) and `[/THINK]` (id 35); Strata's server and its other
+models write `<think>` and `</think>`, so the directory names those two tokens that way. The ids are the same and the model sees no difference.
+A directory built by another tool with Mistral's spelling still works: the server notices at its start, says so in a `[strata]` line and reads the
+two tokens as `<think>` and `</think>`. Without this, nothing fails at load, but the server cannot tell the reasoning from the answer.
+
+The directory was checked against tiktoken (0.14.0), the reference encoding of the same `tekken.json`, on 68 strings covering scripts and emoji,
+digits, whitespace runs, combining marks, control bytes and chat prompts with special tokens: the same ids on all of them, and the same ids on
+`server.py` as a whole (160,682 tokens). `terminal/tools/test_tekken_tokenizer.py` keeps those ids as its test (it needs the real file in
+`TEKKEN_JSON`), and `terminal/serve/test_tekken_tokenizer.py` covers the server's start.
+
+### Serving flags
+
+All of these are opt-in; without them the serve loop behaves as before (the `RESUME` line and the extra `DONE`
+fields exist only with `--prompt-cache` on).
+
+`--prompt-cache` keeps checkpoints of the sequence state for prompt tokens read for good: every GDP block's conv
+and SSM state, the trunk's last hidden row and the draft's position. A prompt that starts with tokens the engine
+has already read resumes at the newest checkpoint inside that common prefix and reads only the rest. Checkpoints
+sit on multiples of `--chunk`, so a resumed read keeps the chunk boundaries of a full read. `--prompt-cache-step N`
+(default 256) is how often a recent checkpoint is taken; `--prompt-cache-coarse N` (default 2048) is the block of
+a coarse one, for a new conversation that shares a system prompt.
+
+The cache changes no line of version 1. On version 2 a request that resumed says so:
+
+| Line | Version 1 | Version 2 |
+| --- | --- | --- |
+| resumed | no line | `RESUME <reused>` before `PP` |
+| request end | `DONE <generated> <decode_ms>` | `DONE <generated> <prompt_tokens> <pp_ms> <tg_ms> <finish> <drafts_accepted> <drafts_offered> <reused>` |
+
+`FORGET` makes the engine forget what it read (its expert placement stays), and `NC_CACHE_DUMP=DIR` writes every
+checkpoint to a file. Both are test aids. `terminal/serve/test_nemochonk_protocol.py` reads both versions'
+transcripts with the cache off and on.
+
+`--cpu-idle-sleep N` parks the CPU expert pool: after 20 ms without work its threads sleep N microseconds between
+polls instead of spinning. Measured on 1x RTX 3090 (Windows): idle engine CPU fell from 22.9 cores to 0.85-1.0 with
+`--cpu-idle-sleep 500`, the reply's speed unchanged.
+
+`--no-host-pin` leaves the expert host arena pageable instead of pinning it (`cudaHostRegister`), which the split
+preset does once `--stage-min` or `--cache-budget` is on. The pin is one call on the whole arena, and it has a
+ceiling: measured on a 64 GiB PC (Windows, RTX 3090), a 31.10 GiB block registers and a 31.20 GiB one fails with
+`out of memory` while 50 GiB of RAM are free. So at `--fixed-slots 160` (a 31.78 GiB arena) the split preset with
+`--stage-min 128` does not load without the flag and loads with it. At `--fixed-slots 180` (29.97 GiB, which pins)
+the greedy replies to four prompts are token for token the same pinned and pageable.
+
+`--exclusive-tiers` keeps no host copy for experts resident in VRAM: an eviction writes the victim back to host RAM,
+and the arena slice it frees is reused. Measured on 1x RTX 3090 (Windows), the split preset with
+`--stage-min 128 --cache-warm 64 --cache-budget 16` at `--fixed-slots 160`, both runs with `--no-host-pin`: the
+engine's host arena is 46.22 GiB without the flag and 31.78 GiB with it, and the greedy replies to four prompts are
+token for token the same (two runs each). The replies took 2.9-4.2 s without the flag and 2.8-5.0 s with it: about
+the same on two prompts and 15-35% longer on the two that answer the 188-token prompt.
+
 ---
 
 ## Mixed-Precision Safetensors Spec (Flash-422B / Custom Quants)

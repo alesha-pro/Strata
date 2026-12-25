@@ -2,8 +2,17 @@
 #include "nc_cpu_mxfp4.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <thread>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #include <intrin.h>
@@ -24,6 +33,30 @@ static inline void cpu_relax() noexcept {
     asm volatile("yield" ::: "memory");
 #endif
 }
+
+namespace {
+
+// Sleep for `us` on a high-resolution waitable timer (Windows 10 1803+): Sleep() and plain waits step by the system
+// timer, 15.6 ms by default. Elsewhere, and on an older Windows, std::this_thread::sleep_for.
+void sleep_us(int us) noexcept {
+#if defined(_WIN32)
+    constexpr DWORD HIGH_RESOLUTION = 0x00000002;       // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+    static thread_local HANDLE timer =
+        CreateWaitableTimerExW(nullptr, nullptr, HIGH_RESOLUTION | CREATE_WAITABLE_TIMER_MANUAL_RESET,
+                                TIMER_MODIFY_STATE | SYNCHRONIZE);
+    if (timer) {
+        LARGE_INTEGER due;
+        due.QuadPart = -(LONGLONG)us * 10;               // relative, in 100 ns units
+        if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, 0)) {
+            WaitForSingleObject(timer, INFINITE);
+            return;
+        }
+    }
+#endif
+    std::this_thread::sleep_for(std::chrono::microseconds(us));
+}
+
+}  // namespace
 
 bool nc_cpu_has_avx2() noexcept {
 #if defined(NC_HAVE_AVX2_TU)
@@ -237,7 +270,7 @@ void CpuMxfp4Pool::async_loop() {
                 cpu_relax();
             }
             if (cur == seen) {
-                std::this_thread::yield();
+                if (!idle_sleep()) std::this_thread::yield();
                 continue;
             }
         }
@@ -265,6 +298,7 @@ void CpuMxfp4Pool::start_groups_async(const CpuExpertGroup* groups, int n_groups
     async_inter_dim_ = inter_dim;
     async_clamp_ = clamp_scale;
     async_done_.store(false, std::memory_order_release);
+    last_work_ns_.store(now_ns(), std::memory_order_relaxed);
     async_epoch_.fetch_add(1, std::memory_order_release);
 }
 
@@ -278,6 +312,20 @@ void CpuMxfp4Pool::wait_groups_async() {
     }
 }
 
+int64_t CpuMxfp4Pool::now_ns() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// The pool stays awake while dispatches keep coming (the gaps inside a forward step are far shorter than 20 ms);
+// only a pool that is really idle, between requests, sleeps.
+bool CpuMxfp4Pool::idle_sleep() {
+    const int us = idle_sleep_us_.load(std::memory_order_relaxed);
+    if (us <= 0) return false;
+    if (now_ns() - last_work_ns_.load(std::memory_order_relaxed) < 20'000'000) return false;
+    sleep_us(us);
+    return true;
+}
+
 void CpuMxfp4Pool::worker_loop(int tid) {
     uint64_t seen = 0;
     while (true) {
@@ -289,7 +337,7 @@ void CpuMxfp4Pool::worker_loop(int tid) {
                 cpu_relax();
             }
             if (cur == seen) {
-                std::this_thread::yield();
+                if (!idle_sleep()) std::this_thread::yield();
                 continue;
             }
         }
@@ -580,6 +628,7 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
         phase_.store(ph, std::memory_order_relaxed);
         next_work_.store(0, std::memory_order_relaxed);
         done_count_.store(0, std::memory_order_release);
+        last_work_ns_.store(now_ns(), std::memory_order_relaxed);
         if (num_threads_ > 1) epoch_.fetch_add(1, std::memory_order_release);
         run_single_range(0);
         while (done_count_.load(std::memory_order_acquire) < num_threads_ - 1) {

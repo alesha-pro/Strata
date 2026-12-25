@@ -1,0 +1,92 @@
+{#- Mistral 5 Nano (NemoChonk-Nano, Tekken v15): the v15 chat template of mistral-common (reasoning_effort, thinking, tools), for serve's Jinja.
+    There are no bos_token / eos_token globals here: `<s>` and `</s>` are written as text, and the server encodes them to their tokens.  [THINK] and
+    [/THINK] are spelled <think> and </think>, as the tokenizer directory's vocab spells their ids (34, 35).  The model opens its thinking itself:
+    nothing is written after the last [/INST] or [/TOOL_RESULTS]. #}
+{{- '<s>' }}
+{%- macro text_of(content) -%}
+    {%- if content is string -%}
+        {{- content }}
+    {%- elif content is none or content is undefined -%}
+        {{- '' }}
+    {%- elif content is iterable and content is not mapping -%}
+        {%- for part in content -%}
+            {%- if part is mapping and part.text is defined and (part.type is not defined or part.type in ('text', 'input_text')) -%}
+                {{- part.text }}
+            {%- else -%}
+                {{- raise_exception('Only text parts are supported in a message: this model is served without its vision encoder.') }}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- else -%}
+        {{- raise_exception('Unexpected content type.') }}
+    {%- endif -%}
+{%- endmacro -%}
+{%- if messages | length == 0 %}
+    {{- raise_exception('Conversation must have at least one message') }}
+{%- endif %}
+{#- Tools and model settings #}
+{%- set ns_t = namespace(tools=[]) %}
+{%- if tools is defined and tools is not none and tools | length > 0 %}
+    {%- for tool in tools %}
+        {%- set fn = tool['function'] if tool is mapping and tool['function'] is defined else tool %}
+        {%- set ns_t.tools = ns_t.tools + [{'type': 'function', 'function': {'name': fn['name'], 'description': fn['description'] if fn['description'] is defined and fn['description'] is not none else '', 'parameters': fn['parameters'] if fn['parameters'] is defined and fn['parameters'] is not none else {}}}] %}
+    {%- endfor %}
+{%- endif %}
+{%- set available_tools = '[AVAILABLE_TOOLS]' ~ (ns_t.tools | tojson) ~ '[/AVAILABLE_TOOLS]' if ns_t.tools else '' %}
+{#- The template's levels are low, high and max (tekken.json: model_settings_builder).  The model has no setting that turns its thinking off: a
+    request that asks for none gets low.  medium and high are its high, xhigh and max its max; a request that names none gets its default, high. #}
+{%- if enable_thinking is defined and enable_thinking is sameas false %}
+    {%- set effort = 'low' %}
+{%- elif reasoning_effort is defined and reasoning_effort is string and reasoning_effort | lower in ('low', 'medium', 'high', 'xhigh', 'max') %}
+    {%- set effort = {'low': 'low', 'medium': 'high', 'high': 'high', 'xhigh': 'max', 'max': 'max'}[reasoning_effort | lower] %}
+{%- else %}
+    {%- set effort = 'high' %}
+{%- endif %}
+{%- set model_settings = '[MODEL_SETTINGS]{"reasoning_effort": "' ~ effort ~ '"}[/MODEL_SETTINGS]' %}
+{#- The tool list and the settings go in front of the first user turn (with no user turn: in front of the first other one) #}
+{%- set has_user = messages | selectattr('role', 'equalto', 'user') | list | length > 0 %}
+{%- set ns = namespace(emitted=false) %}
+{%- for m in messages %}
+    {%- if m.role == 'system' or m.role == 'developer' %}
+        {%- if m.content is not none and text_of(m.content) != '' %}
+            {{- '[SYSTEM_PROMPT]' ~ text_of(m.content) ~ '[/SYSTEM_PROMPT]' }}
+        {%- endif %}
+        {%- if not has_user and not ns.emitted and (loop.last or loop.nextitem.role not in ('system', 'developer')) %}
+            {{- available_tools ~ model_settings }}
+            {%- set ns.emitted = true %}
+        {%- endif %}
+    {%- elif m.role == 'user' %}
+        {%- if not ns.emitted %}
+            {{- available_tools ~ model_settings }}
+            {%- set ns.emitted = true %}
+        {%- endif %}
+        {{- '[INST]' ~ text_of(m.content) ~ '[/INST]' }}
+    {%- elif m.role == 'assistant' %}
+        {%- if not ns.emitted %}
+            {{- available_tools ~ model_settings }}
+            {%- set ns.emitted = true %}
+        {%- endif %}
+        {%- set reasoning = m.reasoning_content if m.reasoning_content is defined and m.reasoning_content is not none else (m.reasoning if m.reasoning is defined and m.reasoning is not none else '') %}
+        {%- if reasoning is string and reasoning != '' %}
+            {{- '<think>' ~ reasoning ~ '</think>' }}
+        {%- endif %}
+        {{- text_of(m.content) }}
+        {%- if m.tool_calls is defined and m.tool_calls is not none %}
+            {%- for call in m.tool_calls %}
+                {%- set fn = call['function'] if call is mapping and call['function'] is defined else call %}
+                {%- set args = fn['arguments'] if fn['arguments'] is defined and fn['arguments'] is not none else {} %}
+                {%- if args is string %}
+                    {%- set args = args | trim %}
+                    {%- set args = '{}' if args == '' else args %}
+                {%- else %}
+                    {%- set args = args | tojson %}
+                {%- endif %}
+                {{- '[TOOL_CALLS]' ~ fn['name'] ~ '[ARGS]' ~ args }}
+            {%- endfor %}
+        {%- endif %}
+        {{- '</s>' }}
+    {%- elif m.role == 'tool' %}
+        {{- '[TOOL_RESULTS]' ~ text_of(m.content) ~ '[/TOOL_RESULTS]' }}
+    {%- else %}
+        {{- raise_exception('Unexpected message role.') }}
+    {%- endif %}
+{%- endfor %}
