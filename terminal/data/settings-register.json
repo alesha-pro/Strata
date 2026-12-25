@@ -16956,6 +16956,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY41_FLASH_BMM",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/sm86_flash_mla.cuh",
+     "line": 330,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Use shared panels for batched attention projections on Ampere.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "d46cdb4b3b",
+   "first_date": "2026-12-25",
+   "last_commit": "d46cdb4b3b",
+   "last_date": "2026-12-25",
+   "since": null
+  },
+  {
+   "name": "STRATA_HY41_FLASH_MLA",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/sm86_flash_mla.cuh",
+     "line": 255,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Use streaming latent attention on Ampere.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "d46cdb4b3b",
+   "first_date": "2026-12-25",
+   "last_commit": "d46cdb4b3b",
+   "last_date": "2026-12-25",
+   "since": null
+  },
+  {
    "name": "STRATA_HY41_FUSED_MOE",
    "backends": [
     "cuda-hip"
@@ -19304,6 +19370,39 @@
    "since": null
   },
   {
+   "name": "STRATA_HY4_FLASH_EP_HEADS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/peer_attention.hpp",
+     "line": 15,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Distribute attention heads across expert ranks.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "f10488c01f",
+   "first_date": "2026-12-25",
+   "last_commit": "f10488c01f",
+   "last_date": "2026-12-25",
+   "since": null
+  },
+  {
    "name": "STRATA_HY4_FLASH_EP_LIVE_SLOTS",
    "backends": [
     "cuda-hip"
@@ -19436,6 +19535,39 @@
    "note": "",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_EP_ROOT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/peer_team.cu",
+     "line": 789,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Gather expert results on the trunk for reduction.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "db06391d7b",
+   "first_date": "2026-12-25",
+   "last_commit": "db06391d7b",
+   "last_date": "2026-12-25",
+   "since": null
   },
   {
    "name": "STRATA_HY4_FLASH_EP_SLOTS",
