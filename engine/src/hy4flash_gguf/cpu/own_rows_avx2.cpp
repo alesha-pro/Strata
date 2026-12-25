@@ -5,8 +5,103 @@
 #endif
 #define OWN_VNNI 0
 #include "own_rows_x86.inc"
+#include "own/lowbit.hpp"
 
 namespace strata::hy4_flash::cpu::own_rows {
+namespace {
+// Decode a weight group once, irrespective of how many rows of a verify
+// window chose it. AVX2 maddubs cannot saturate here: magnitudes <= 127,
+// activations in [-127,127]. The signed scale enters the widening madd.
+template<int T>
+inline __m256i unpack(const uint8_t* p, int g) {
+    if constexpr (T == 11) {
+        const auto lo = _mm256_and_si256(_mm256_srli_epi16(load256(p+32+32*(g/4)), 2*(g&3)), _mm256_set1_epi8(3));
+        const auto hi = _mm256_and_si256(_mm256_srli_epi16(load256(p), g), _mm256_set1_epi8(1));
+        const auto neg = _mm256_cmpeq_epi8(hi, _mm256_setzero_si256());
+        return _mm256_sub_epi8(lo, _mm256_and_si256(neg, _mm256_set1_epi8(4)));
+    } else {
+        const auto a = lowbit::grid<T>(p,g,0), b = lowbit::grid<T>(p,g,1);
+        const auto c = lowbit::grid<T>(p,g,2), d = lowbit::grid<T>(p,g,3);
+        const auto mag = _mm256_set_epi64x(d.mag,c.mag,b.mag,a.mag);
+        const auto sign = _mm256_set_epi64x(d.neg,c.neg,b.neg,a.neg);
+        const auto bits = _mm256_shuffle_epi8(sign, _mm256_set_epi64x(0x0808080808080808LL,0,0x0808080808080808LL,0));
+        const auto sel = _mm256_set1_epi64x(0x8040201008040201ULL);
+        const auto neg = _mm256_cmpeq_epi8(_mm256_and_si256(bits,sel),sel);
+        return _mm256_sub_epi8(_mm256_xor_si256(mag,neg),neg);
+    }
+}
+
+template<int T, int N>
+inline void dot_chunk(const uint8_t* w, size_t stride, int64_t k, const void* const* act,
+                      int r0, int r1, float* const* out) {
+    for (int r=r0; r<r1; ++r) {
+        __m256 sums[N][4] = {};
+        for (int b=0; b<k/256; ++b) {
+            const auto* p = w + stride*r + b*lowbit::bytes(T);
+            const float d = h2f(lowbit::d<T>(p)) * lowbit::unit<T>();
+            for (int g=0; g<8; ++g) {
+                const __m256i q = unpack<T>(p,g);
+                const auto scale = _mm256_set_m128i(_mm_set1_epi16(short(lowbit::scale<T>(p,g,1))),
+                                                    _mm_set1_epi16(short(lowbit::scale<T>(p,g,0))));
+                for (int t=0; t<N; ++t) {
+                    const auto& a = ab(act[t])[8*b+g];
+                    const auto pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(q),_mm256_sign_epi8(load256(a.q),q));
+                    auto& s = sums[t][g&3];
+                    s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(pairs,scale)),_mm256_set1_ps(d*a.d),s);
+                }
+            }
+        }
+        for (int t=0; t<N; ++t) out[t][r] = butterfly_x4(sums[t][0],sums[t][1],sums[t][2],sums[t][3]);
+    }
+}
+
+template<int T>
+void dot_lowbit(const uint8_t* w, size_t stride, int64_t k, const void* const* act,
+                int nt, int r0, int r1, float* const* out) {
+    // Widths up to eight share the same weight pass. Only the N=1 case
+    // needs to keep the four lane accumulators resident at all times.
+    while (nt >= 8) {
+        dot_chunk<T,8>(w,stride,k,act,r0,r1,out);
+        act += 8; out += 8; nt -= 8;
+    }
+    switch (nt) {
+        case 1: return dot_chunk<T,1>(w,stride,k,act,r0,r1,out);
+        case 2: return dot_chunk<T,2>(w,stride,k,act,r0,r1,out);
+        case 3: return dot_chunk<T,3>(w,stride,k,act,r0,r1,out);
+        case 4: return dot_chunk<T,4>(w,stride,k,act,r0,r1,out);
+        case 5: return dot_chunk<T,5>(w,stride,k,act,r0,r1,out);
+        case 6: return dot_chunk<T,6>(w,stride,k,act,r0,r1,out);
+        case 7: return dot_chunk<T,7>(w,stride,k,act,r0,r1,out);
+    }
+}
+} // namespace
+
+bool weighted_half_avx2(const float* parts, const float* weights, uint32_t mask, int dim, uint16_t* sums) {
+    __m128i bad = _mm_setzero_si128();
+    const auto exp = _mm_set1_epi16(0x7c00);
+    for (int i=0; i<dim; i+=8) {
+        __m256 sum = _mm256_setzero_ps();
+        for (unsigned j=0, bits=mask; bits; ++j, bits>>=1) if (bits&1)
+            sum = _mm256_fmadd_ps(_mm256_loadu_ps(parts + size_t(j)*dim + i), _mm256_set1_ps(weights[j]), sum);
+        const auto v = _mm256_cvtps_ph(sum, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        bad = _mm_or_si128(bad, _mm_cmpeq_epi16(_mm_and_si128(v,exp),exp));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(sums+i), v);
+    }
+    return !_mm_movemask_epi8(bad);
+}
+
+DotRowsFn lowbit_avx2(int type) {
+    switch (type) {
+        case 11: return dot_lowbit<11>;
+        case 16: return dot_lowbit<16>;
+        case 17: return dot_lowbit<17>;
+        case 18: return dot_lowbit<18>;
+        case 21: return dot_lowbit<21>;
+        case 22: return dot_lowbit<22>;
+        default: return nullptr;
+    }
+}
+
 const Kernels& avx2_kernels() {
     static const Kernels k = {Tier::Avx2, "avx2", quant_x86, q4k_rows, q6k_rows, q8_0_rows};
     return k;

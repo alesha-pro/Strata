@@ -11,7 +11,7 @@ namespace strata::hy4_flash {
 /// Persistent CPU expert pool. Every row quantises its activations by rule E, the GPU's own activation block.
 class CpuExperts {
 public:
-    explicit CpuExperts(int workers = 8);
+    explicit CpuExperts(int workers = 8, bool spread_ccx = false);
     ~CpuExperts();
     CpuExperts(const CpuExperts&) = delete;
     CpuExperts& operator=(const CpuExperts&) = delete;
@@ -31,6 +31,16 @@ public:
     };
     bool compute_window(const cpu::NativeFmt& layer, const WindowJob* jobs,
                         int count, int tokens, const float* input, float* parts, std::string& err);
+    // Reduce just the masked ranks in router order. Only one half vector per
+    // token crosses the bus; unselected parts are never read.
+    static bool weighted_half(const float* parts, const float* weights, const uint32_t* masks,
+                              int tokens, int dim, uint16_t* sums);
+    // Three contiguous GGUF planes, 512 experts each. Bit j of masks[t]
+    // selects rank j of token t. Repeated experts share the weight pass.
+    bool compute_masked(const cpu::NativeFmt& layer, const uint8_t* const planes[3],
+                        const int32_t* ids, const float* weights, const uint32_t* masks,
+                        int tokens, const float* input, uint16_t* sums, std::string& err,
+                        int* unique = nullptr);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

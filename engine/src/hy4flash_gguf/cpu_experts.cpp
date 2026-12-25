@@ -1,8 +1,11 @@
 #include "strata/hy4flash_gguf/cpu_experts.hpp"
 #include "strata/hy4flash_gguf/cpu/pool.hpp"
+#include "strata/hy4flash_gguf/cpu/own_rows.hpp"
+#include "strata/quant/fp16.hpp"
 
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <mutex>
 #include <stdexcept>
 
@@ -12,24 +15,53 @@ namespace strata::hy4_flash {
 struct CpuExperts::Impl {
     cpu::ExpertPool pool;
     std::mutex mutex;
+    std::mutex reduce_mutex;
+    std::vector<float> masked_parts;
     alignas(64) std::array<uint8_t, cpu::kNativeActBytes> activation{};
     std::array<cpu::NativeFmt, 16> formats{};
     std::array<cpu::ExpertJobMulti, 16> jobs{};
     alignas(64) uint8_t window_activations[kWindowTokens][cpu::kNativeActBytes]{};
     std::array<cpu::NativeFmt, kWindowEntries> window_formats{};
     std::array<cpu::ExpertJobMulti, kWindowEntries> window_jobs{};
-    explicit Impl(int workers) : pool(workers > 0 ? workers : 8, true, true) {
+    Impl(int workers, bool spread) : pool(workers > 0 ? workers : 8, true, !spread, cpu::PoolAffinity::All, 0, spread) {
+        if (spread) std::fprintf(stderr,"HY4_FLASH_SMART_CPU tier=%s %s\n",
+                                 cpu::own_rows::best().name, pool.placement_line().c_str());
         // The adaptive split uses the first CPU job to estimate execution cost.
         pool.prepare_split_multi_native();
     }
 };
 
-CpuExperts::CpuExperts(int workers) {
+CpuExperts::CpuExperts(int workers, bool spread_ccx) {
     if (!cpu::native_experts_available())
         throw std::runtime_error("hy4-flash CPU experts require native CPU kernels");
-    impl_ = std::make_unique<Impl>(workers);
+    impl_ = std::make_unique<Impl>(workers, spread_ccx);
 }
 CpuExperts::~CpuExperts() = default;
+
+bool CpuExperts::weighted_half(const float* parts, const float* weights, const uint32_t* masks,
+                               int tokens, int dim, uint16_t* sums) {
+    if (!parts || !weights || !masks || !sums || tokens < 1 || tokens > kWindowTokens || dim <= 0) return false;
+    for (int t = 0; t < tokens; ++t) {
+        if (masks[t] >> kWindowTopK) return false;
+        const auto* p = parts + size_t(t)*kWindowTopK*dim;
+        const auto* w = weights + t*kWindowTopK;
+        auto* dst = sums + size_t(t)*dim;
+#if defined(STRATA_OWN_ROWS_X86)
+        if (dim % 8 == 0 && cpu::own_rows::best().tier != cpu::own_rows::Tier::Scalar) {
+            if (!cpu::own_rows::weighted_half_avx2(p,w,masks[t],dim,dst)) return false;
+            continue;
+        }
+#endif
+        for (int i=0; i<dim; ++i) {
+            float sum = 0;
+            for (int j=0; j<kWindowTopK; ++j)
+                if (masks[t] & (1u<<j)) sum = std::fmaf(p[size_t(j)*dim+i],w[j],sum);
+            dst[i] = quant::fp32_to_fp16(sum);
+            if ((dst[i] & 0x7c00) == 0x7c00) return false;
+        }
+    }
+    return true;
+}
 
 static bool make_base_format(int gu_type, int down_type, int64_t dim, int64_t ff, float clamp,
                              cpu::NativeFmt& out, std::string& err) {
@@ -107,6 +139,49 @@ bool CpuExperts::compute(const cpu::NativeFmt& layer,
     } catch (const std::exception& e) {
         err = std::string("hy4-flash CPU experts: ") + e.what(); return false;
     }
+}
+
+bool CpuExperts::compute_masked(const cpu::NativeFmt& layer, const uint8_t* const planes[3],
+                                const int32_t* ids, const float* weights, const uint32_t* masks,
+                                int tokens, const float* input, uint16_t* sums, std::string& err, int* unique) {
+    if (!planes || !planes[0] || !planes[1] || !planes[2] || !ids || !weights || !masks ||
+        !input || !sums || tokens < 1 || tokens > kWindowTokens) {
+        err = "invalid masked expert batch"; return false;
+    }
+    cpu::NativeFmt f;
+    if (!validate_layer(layer, f, err)) return false;
+    std::lock_guard<std::mutex> lock(impl_->reduce_mutex);
+    const size_t size = kWindowEntries * size_t(f.n_embd);
+    if (impl_->masked_parts.size() < size) impl_->masked_parts.resize(size);
+    WindowJob jobs[kWindowEntries];
+    int16_t index[512] = {}; // one-based: zero means not selected yet
+    int count = 0;
+    for (int t=0; t<tokens; ++t) {
+        if (masks[t] >> kWindowTopK) { err = "invalid CPU mask"; return false; }
+        for (int r=0; r<kWindowTopK; ++r) if (masks[t] & (1u<<r)) {
+            const int e=t*kWindowTopK+r, id=ids[e];
+            if (id<0 || id>=512 || !std::isfinite(weights[e])) { err = "invalid CPU route"; return false; }
+            if (!index[id]) {
+                auto& j=jobs[count];
+                j.plane[0]=planes[0]+size_t(id)*f.up_off;
+                j.plane[1]=planes[1]+size_t(id)*f.up_off;
+                j.plane[2]=planes[2]+size_t(id)*(f.bytes-f.down_off);
+                index[id]=int16_t(++count);
+            }
+            auto& job=jobs[index[id]-1];
+            if (job.count && job.entries[job.count-1]/kWindowTopK == t) {
+                err = "duplicate CPU expert in token"; return false;
+            }
+            job.entries[job.count++]=e;
+        }
+    }
+    if (unique) *unique = count;
+    float* parts = impl_->masked_parts.data();
+    if (count && !compute_window(f,jobs,count,tokens,input,parts,err)) return false;
+    if (!weighted_half(parts,weights,masks,tokens,int(f.n_embd),sums)) {
+        err = "non-finite FP16 expert sum"; return false;
+    }
+    return true;
 }
 
 bool CpuExperts::compute_window(const cpu::NativeFmt& layer, const WindowJob* jobs, int count,

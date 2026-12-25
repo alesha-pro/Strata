@@ -22,7 +22,13 @@ namespace c = strata::hy4_flash::cpu;
 using strata::hy4_flash::CpuExperts;
 using Clock = std::chrono::steady_clock;
 
-static size_t block_bytes(int t) { return t == 8 ? 34 : t == 12 ? 144 : 210; }
+static size_t block_bytes(int t) {
+#ifdef BENCH_OWN_ROWS
+    return c::own_rows::block_bytes(t);
+#else
+    return t == 8 ? 34 : t == 12 ? 144 : 210;
+#endif
+}
 static int block_elems(int t) { return t == 8 ? 32 : 256; }
 
 static void fill(std::uint8_t* row, int type, long k, std::uint32_t& s) {
@@ -31,7 +37,9 @@ static void fill(std::uint8_t* row, int type, long k, std::uint32_t& s) {
         std::uint8_t* p = row + b * bb;
         for (size_t i = 0; i < bb; ++i) { s = s * 1664525u + 1013904223u; p[i] = static_cast<std::uint8_t>(s >> 16); }
         auto put = [&](size_t at) { s = s * 1664525u + 1013904223u; const unsigned h = 0x0900 + (s >> 16) % 0x300; p[at] = h & 255; p[at + 1] = h >> 8; };
-        if (type == 8) put(0); else if (type == 12) { put(0); put(2); } else put(208);
+        if (type == 14) put(208);
+        else if (type == 12) { put(0); put(2); }
+        else put(type == 11 ? 108 : 0);
     }
 }
 

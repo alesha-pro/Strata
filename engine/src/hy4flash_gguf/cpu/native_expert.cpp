@@ -37,7 +37,7 @@ bool native_experts_available() noexcept { return true; }
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
     if (!rows::type_supported(gu_type) || !rows::type_supported(d_type)) {
-        err = "native experts: only Q4_K, Q6_K and Q8_0 planes are supported (got types " + std::to_string(gu_type) +
+        err = "native experts: expected IQ2, IQ3, Q3_K, Q4_K, Q6_K or Q8_0 planes (got types " + std::to_string(gu_type) +
               " and " + std::to_string(d_type) + ")";
         return false;
     }
@@ -51,7 +51,7 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     }
     if (n_embd % rows::block_elems(gu_type) != 0 || n_ff % rows::block_elems(d_type) != 0) {
         err = "native experts: widths " + std::to_string(n_embd) + " / " + std::to_string(n_ff) +
-              " are not whole blocks of the plane types (256 for Q4_K/Q6_K, 32 for Q8_0)";
+              " are not whole blocks of the plane types (32 for Q8_0, 256 otherwise)";
         return false;
     }
     if (act_row_bytes(n_embd) > kNativeActBytes || act_row_bytes(n_ff) > kNativeHBytesMax) {

@@ -1,6 +1,6 @@
 // include/strata/hy4flash_gguf/cpu/native_expert.hpp - one routed Hy4 expert in its GGUF form on the CPU.
 //
-// A native expert is the three GGUF planes [gate rows | up rows | down rows] (Q4_K, Q6_K or Q8_0, read in place; the
+// A native expert is the three GGUF planes [gate rows | up rows | down rows] (IQ2, IQ3, Q3_K, Q4_K, Q6_K or Q8_0; the
 // planes may also be three separate pointers, see NativeFmt::gate_data).  The activation x and the intermediate h are
 // quantised by RULE E (own/act_format.hpp: 40-byte blocks of 32 values) and multiplied by Strata's own row kernels
 // (cpu/own_rows.hpp).  The per-expert maths is the model's own:
@@ -53,7 +53,7 @@ struct NativeFmt {
 
 /// Whether this build has the native CPU row kernels (always: the scalar tier is portable).
 bool native_experts_available() noexcept;
-/// Fills `f` for a layer; false (with a reason) for a type other than Q4_K / Q6_K / Q8_0, a width that is not a whole
+/// Fills `f` for a layer; false (with a reason) for an unsupported plane type, a width that is not a whole
 /// number of blocks (256 for the K-quants, 32 for Q8_0), n_ff > kNativeFfMax or an activation that does not fit the buffers.
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err);
 

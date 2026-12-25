@@ -23,6 +23,8 @@
 // So a token's row is bit for bit the same alone, in a window of any width, in any job order, on any worker, in every
 // tier (scalar, AVX2, AVX-512 VNNI) of the same build, and as the GPU decode kernels' row.
 //
+//   Q3_K / IQ2 / IQ3: 8*(32-value group mod 4)+i owns four adjacent products,
+//          a = fma(float(scale * isum_4), (d * unit) * da, a), same butterfly.
 // The activation quantiser is RULE E exactly; the vector tiers equal the scalar one bit for bit.
 #pragma once
 
@@ -57,7 +59,7 @@ struct Kernels {
     const char* name;
     QuantFn quant;
     DotRowsFn q4k, q6k, q8_0;
-    DotRowsFn for_type(int type) const { return type == kTypeQ4_K ? q4k : type == kTypeQ6_K ? q6k : q8_0; }
+    DotRowsFn for_type(int type) const;
 };
 
 /// Whether this CPU (and OS) can run the tier and this build contains it.
@@ -74,6 +76,8 @@ float half_to_float(std::uint16_t h);
 const Kernels& scalar_kernels();
 #if defined(STRATA_OWN_ROWS_X86)   // set by cmake/hy4_flash_gguf.cmake for x86-64 builds
 const Kernels& avx2_kernels();
+DotRowsFn lowbit_avx2(int type);
+bool weighted_half_avx2(const float* parts, const float* weights, uint32_t mask, int dim, uint16_t* sums);
 const Kernels& vnni_kernels();
 #endif
 

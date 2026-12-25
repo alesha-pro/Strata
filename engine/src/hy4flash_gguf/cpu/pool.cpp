@@ -741,7 +741,7 @@ void ExpertPool::diag(std::FILE* f) const {
     std::fprintf(f, " for %lld ms\n", (long long) (now_ms() - hstate_ms_.load()));
 }
 
-ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity affinity, int tasks)
+ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity affinity, int tasks, bool spread_ccx)
     : tasks_(tasks), host_works_(host_works), affinity_(affinity), topo_(detect_cpu_topology(true, affinity)) {
     if (tasks < 0 || tasks > kMaxTasks) throw std::invalid_argument("expert pool tasks must be in 0..4096");
     pinned_ = pin;
@@ -779,6 +779,45 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
             explicit_cores_ = true;
         }
     }
+    // On Rome an LLC is a CCX. Start with one physical core per LLC before
+    // reusing one. The existing NUMA pass below then interleaves nodes.
+    // The topology above has already discarded unavailable CPUs and SMT.
+#if defined(__linux__)
+    if (spread_ccx && !explicit_cores_ && topo_.worker_package.size() == topo_.worker_cores.size()) {
+        const auto& cpus = topo_.worker_cores;
+        std::vector<int> llc;
+        for (int c : cpus) {
+            const auto name = sysfs_root() + "/devices/system/cpu/cpu" + std::to_string(c) + "/cache/index3/id";
+            int id = -1;
+            if (auto* f = std::fopen(name.c_str(), "r")) {
+                if (std::fscanf(f, "%d", &id) != 1) id = -1;
+                std::fclose(f);
+            }
+            if (id < 0) break;
+            llc.push_back(id);
+        }
+        if (llc.size() == cpus.size()) {
+            auto order = interleave_packages(llc);
+            // Also spread a sub-CCX-count team over the socket (8 of 16).
+            auto ids = llc;
+            std::sort(ids.begin(),ids.end());
+            int groups = int(std::unique(ids.begin(),ids.end()) - ids.begin());
+            if (numa_nodes == 1 && n_workers > 0 && n_workers < groups)
+                for (int j = 0; j < n_workers; ++j) std::swap(order[j],order[j*groups/n_workers]);
+            std::vector<int> cores, packages;
+            for (size_t i : order) {
+                cores.push_back(cpus[i]);
+                packages.push_back(topo_.worker_package[i]);
+            }
+            topo_.worker_cores.swap(cores);
+            topo_.worker_package.swap(packages);
+        } else {
+            std::fprintf(stderr, "hy4-flash: no LLC topology; using the physical-core order\n");
+        }
+    }
+#endif
+    if (spread_ccx && !topo_.worker_cores.empty())
+        n_workers = (std::min)(n_workers, int(topo_.worker_cores.size()));
     // the split needs workers on both nodes: its cores are taken round-robin over the nodes (the packages when a core's node
     // is unknown), so any count under the core count (the default or a configured one) spans them evenly (one node: the order
     // is kept)

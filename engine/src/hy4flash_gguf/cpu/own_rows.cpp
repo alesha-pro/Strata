@@ -7,6 +7,7 @@
 #include "strata/hy4flash_gguf/cpu/own_rows.hpp"
 
 #include "own/act_format.hpp"
+#include "own/lowbit.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -30,9 +31,11 @@
 namespace strata::hy4_flash::cpu::own_rows {
 using own::ActBlock;
 
-bool type_supported(int type) { return type == kTypeQ8_0 || type == kTypeQ4_K || type == kTypeQ6_K; }
-int block_elems(int type) { return type == kTypeQ8_0 ? 32 : (type == kTypeQ4_K || type == kTypeQ6_K) ? 256 : 0; }
-std::size_t block_bytes(int type) { return type == kTypeQ8_0 ? 34 : type == kTypeQ4_K ? 144 : type == kTypeQ6_K ? 210 : 0; }
+bool type_supported(int type) { return block_bytes(type) != 0; }
+int block_elems(int type) { return type == kTypeQ8_0 ? 32 : type_supported(type) ? 256 : 0; }
+std::size_t block_bytes(int type) {
+    return type == kTypeQ8_0 ? 34 : type == kTypeQ4_K ? 144 : type == kTypeQ6_K ? 210 : lowbit::bytes(type);
+}
 std::size_t row_bytes(int type, std::int64_t k) {
     const int be = block_elems(type);
     return be == 0 ? 0 : static_cast<std::size_t>(k / be) * block_bytes(type);
@@ -241,6 +244,29 @@ void q8_0_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, con
     }
 }
 
+template<int T>
+void lowbit_scalar(const uint8_t* w, size_t stride, int64_t k, const void* const* act, int nt,
+                   int r0, int r1, float* const* out) {
+    for (int r = r0; r < r1; ++r) for (int t = 0; t < nt; ++t) {
+        float sums[32] = {};
+        for (int b = 0; b < k / 256; ++b) {
+            const auto* p = w + stride*r + b*lowbit::bytes(T);
+            const float d = half_to_float(lowbit::d<T>(p)) * lowbit::unit<T>();
+            for (int g = 0; g < 8; ++g) {
+                const auto& a = ab(act[t])[8*b + g];
+                for (int i = 0; i < 8; ++i) {
+                    const auto word = lowbit::word<T>(p, g, i);
+                    int dot = 0;
+                    for (int j = 0; j < 4; ++j) dot += int8_t(word >> (8*j)) * a.q[4*i + j];
+                    auto& x = sums[8*(g&3) + i];
+                    x = std::fmaf(float(lowbit::scale<T>(p, g, i/4) * dot), d * a.d, x);
+                }
+            }
+        }
+        out[t][r] = butterfly32(sums);
+    }
+}
+
 const Kernels g_scalar = {Tier::Scalar, "scalar", quant_scalar, q4k_rows_scalar, q6k_rows_scalar, q8_0_rows_scalar};
 
 #if defined(STRATA_OWN_ROWS_X86)
@@ -299,6 +325,23 @@ const CpuFeatures& features() {
 
 }  // namespace
 
+DotRowsFn Kernels::for_type(int type) const {
+    if (type == kTypeQ4_K) return q4k;
+    if (type == kTypeQ6_K) return q6k;
+    if (type == kTypeQ8_0) return q8_0;
+#if defined(STRATA_OWN_ROWS_X86)
+    if (tier != Tier::Scalar) return lowbit_avx2(type);
+#endif
+    switch (type) {
+        case 11: return lowbit_scalar<11>;
+        case 16: return lowbit_scalar<16>;
+        case 17: return lowbit_scalar<17>;
+        case 18: return lowbit_scalar<18>;
+        case 21: return lowbit_scalar<21>;
+        case 22: return lowbit_scalar<22>;
+        default: return nullptr;
+    }
+}
 const Kernels& scalar_kernels() { return g_scalar; }
 
 bool available(Tier tier) {
