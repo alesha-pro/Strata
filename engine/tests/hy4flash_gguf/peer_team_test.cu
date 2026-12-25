@@ -131,8 +131,9 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
     auto* kp = gpu(stride, positions.data());
     // Prime a 128-row prefix with a deliberately invalid tail. Append a
     // second tile and then replace the prefix as a fresh request would.
-    for (int pass = window ? 2 : 0; pass < 6; ++pass) {
-        const int m = pass == 3 || pass == 5 ? 8 : 128;
+    for (int pass = window ? 2 : 0; pass < (window ? 6 : 7); ++pass) {
+        const int m = pass == 3 || pass >= 5 ? 8 : 128;
+        const int cells = pass == 6 ? 64 : 0;
         const int live = pass == 0 ? m : stride;
         if (pass == 0) {
             check(cudaMemsetAsync(dl + m*544,0xff,m*544,stream), "poison tail");
@@ -153,7 +154,7 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
         auto* qa = gpu<float>(ne*512);
         auto* out = gpu<float>(ne*256);
         auto* sc = gpu<char>(std::max(mla_absorb_scratch_bytes(192,m,heads),
-            mla_attention_scratch_bytes(512,256,heads,m,stride,0,m==8,window)));
+            mla_attention_scratch_bytes(512,256,heads,m,stride,cells,m==8,window)));
         std::vector<int32_t> pos(m), len(m), groups(ne);
         for (int i=0; i<m; ++i) { pos[i]=live-m+i; len[i]=pos[i]+1; }
         for (int i=0; i<ne; ++i) groups[i] = i/m;
@@ -189,16 +190,28 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
         }
         auto* ends = gpu(m, len.data());
         auto* map = gpu(ne, groups.data());
+        int32_t* selection = nullptr;
+        if (cells) {
+            // Overlapping queries with padding, reordered storage and a
+            // replacement prefix. A stale peer copy cannot match all rows.
+            std::vector<int32_t> indices(m*cells);
+            for (int i=0; i<m; ++i) for (int j=0; j<cells; ++j)
+                indices[i*cells+j] = j == cells-1 ? -1 : 3*j + i;
+            selection = gpu(indices.size(),indices.data());
+            std::swap(positions[0],positions[10]);
+            check(cudaMemcpyAsync(kp,positions.data(),stride*4,cudaMemcpyHostToDevice,stream),"swap key indices");
+            check(cudaMemcpyAsync(dl,lat.data(),lat.size(),cudaMemcpyHostToDevice,stream),"refresh sparse prefix");
+        }
         MlaPerQuery meta{ends, map};
         const auto* pq = m == 8 ? &meta : nullptr;
         const int ring = window ? stride-1 : 0;
         mla_absorb(dq,k,8,256,192,512,heads,m,qa,sc,stream,pq);
         mla_attention(qa,dr,dl,dp,kKvQ8,ds,v,8,512,64,256,heads,m,live,at,kp,
-                      window,1.f/16,out,sc,stream,stride,nullptr,nullptr,0,0,pq,ring,true,false);
+                      window,1.f/16,out,sc,stream,stride,nullptr,selection,cells,cells,pq,ring,!cells,false);
         check(cudaMemcpyAsync(ref.data(),out,ref.size()*4,cudaMemcpyDeviceToHost,stream), "heads reference");
         check(cudaMemsetAsync(out,0xff,got.size()*4,stream), "heads poison");
         team.attend({heads,heads,m,live,stride,window,ring,dq,dr,ds,k,v,dl,dp,8,8,
-                     at,kp,nullptr,nullptr,0,0,true,false,pq,out,pass==1 ? m : 0,
+                     at,kp,nullptr,selection,cells,cells,!cells,false,pq,out,pass==1 ? m : 0,
                      residual ? qb : nullptr,residual,8,10000.f},stream);
         check(cudaMemcpyAsync(got.data(),out,got.size()*4,cudaMemcpyDeviceToHost,stream), "heads result");
         check(cudaStreamSynchronize(stream), "heads join");
@@ -210,6 +223,7 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
         std::printf("heads=%d T=%d window=%d live=%d pass=%d max_abs=%g\n",heads,m,window,live,pass,delta);
         if (delta != 0) throw std::runtime_error("peer head mismatch with fixed split count");
         if (residual) check(cudaFree(residual),"free query image");
+        if (selection) check(cudaFree(selection),"free selection");
         for (void* p : std::vector<void*>{dq,dr,qa,out,sc,at,ends,map}) check(cudaFree(p), "free");
     }
     for (void* p : std::vector<void*>{k,v,qb,dl,dp,ds,kp}) check(cudaFree(p), "free");

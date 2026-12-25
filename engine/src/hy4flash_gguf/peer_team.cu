@@ -266,6 +266,7 @@ template<int R> class Group final : public Team {
     // Keep packet banks and replay epochs independent across the layouts.
     Mailbox<R> box[R]{}, small_box[R]{};
     int reported_heads = 0;
+    std::pair<unsigned*, size_t> visible_slots{};
     bool reported_wo = false;
     bool ordered = false;
     bool mapped_checks = false;
@@ -1376,6 +1377,8 @@ public:
             (!x.ring && m > window && (x.n_kv < m || x.n_kv > x.stride)))
             throw std::invalid_argument("EP head geometry");
         const size_t absorbed = size_t(ne)*512*4;
+        const bool stage_keys = (attention_mode() & 8) && m <= window && !x.ring && !x.slots &&
+            !x.window && x.kv_pos && (!x.sel || (x.n_sel > 0 && x.max_sel >= x.n_sel));
         const size_t scratch = std::max(mla_absorb_scratch_bytes(192,m,h),
             mla_attention_scratch_bytes(512,256,h,m,x.stride,x.max_sel,x.pq != nullptr,x.window));
         HeadPackets<R> packets{};
@@ -1412,7 +1415,7 @@ public:
                                               0,qb,r.stream), "EP query weights");
                 }
             }
-            const size_t rows = x.ring ? x.ring+1 : m > window ? x.stride : 0;
+            const size_t rows = x.ring ? x.ring+1 : m > window || stage_keys ? x.stride : 0;
             const size_t bytes = rows * (x.ring ? 672 : 672 + sizeof(int32_t));
             if (bytes > r.head_kv.second) {
                 if (x.resident_rows) throw std::invalid_argument("EP missing peer KV prefix");
@@ -1441,6 +1444,17 @@ public:
         if (x.ring) {
             scatter_window<R><<<((m+x.window-1)*42+255)/256,256,0,main>>>(packets,
                 static_cast<const uint4*>(x.lat), static_cast<const uint4*>(x.pe), x.pos,x.window,m,x.ring);
+        } else if (stage_keys) {
+            // Reserve the mask in the dense warm-up too. A newly engaged
+            // indexer can then be captured without growing this allocation.
+            const size_t words = (size_t(x.stride)+31)/32;
+            if (visible_slots.second < words)
+                visible_slots = {a[0].template alloc<unsigned>(words),words};
+            if (x.sel) check(cudaMemsetAsync(visible_slots.first,0,words*sizeof(unsigned),main),
+                             "EP clear sparse key marks");
+            scatter_visible<R><<<256,256,0,main>>>(packets,
+                static_cast<const uint4*>(x.lat),static_cast<const uint4*>(x.pe),x.kv_pos,x.sel,x.n_sel,
+                x.pq ? x.pq->n_kv : x.length,x.pq != nullptr,x.n_kv,m,x.stride,visible_slots.first);
         }
         check(cudaPeekAtLastError(), "EP query and ring scatter");
         fork(main);
@@ -1471,10 +1485,10 @@ public:
             const void* lat = x.lat;
             const void* pe = x.pe;
             const int32_t* positions = x.kv_pos;
-            if (g && (x.ring || m > window)) {
+            if (g && (x.ring || m > window || stage_keys)) {
                 char* to = packets.ring[g];
                 char* rot = to + size_t(x.ring ? x.ring+1 : x.stride)*544;
-                if (!x.ring) {
+                if (!x.ring && !stage_keys) {
                     const size_t first = x.resident_rows, count = x.n_kv - first;
                     auto append = [&](char* dst, const void* src, size_t width, const char* label) {
                         check(cudaMemcpyPeerAsync(dst + first*width,g,

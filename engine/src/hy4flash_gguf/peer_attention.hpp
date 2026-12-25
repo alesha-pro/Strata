@@ -7,9 +7,8 @@ namespace strata::hy4_flash {
 struct MlaPerQuery;
 namespace peer {
 
-// 1 = prompt, 2 = decode/verify, 3 = both. Add 4 to shard QB and RoPE.
-// The unsharded paths retain their
-// original kernel selection and graph layout.
+// 1 = prompt, 2 = decode/verify, 3 = both. Add 4 to shard QB and RoPE,
+// 8 to publish the union of selected linear keys during verification.
 inline int attention_mode() {
     static const int mode = [] {
         const char* ep = std::getenv("STRATA_HY4_FLASH_EP");

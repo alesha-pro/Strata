@@ -48,6 +48,50 @@ static __global__ void scatter_window(HeadPackets<R> packet, const uint4* lat, c
     for (int g = 1; g < R; ++g) reinterpret_cast<uint4*>(packet.ring[g])[dest] = data;
 }
 
+// A direct read of a sparse key on another device is repeated for every
+// query and head group. Copy each selected slot once instead. Keep the
+// physical offsets, list order and rotary positions used by sel_slots_k.
+// Deduplication is per launch, so rollbacks need no mirror invalidation.
+template<int R>
+static __global__ void scatter_visible(HeadPackets<R> packets, const uint4* lat, const uint4* pe,
+                                      const int32_t* keys, const int32_t* sel, int cells,
+                                      const int32_t* lengths, bool per_query, int live,
+                                      int rows, int stride, unsigned* seen) {
+    constexpr int lat4 = 544/16, pe4 = 128/16;
+    const int lane = threadIdx.x%32;
+    const int first = (blockIdx.x*blockDim.x+threadIdx.x)/32;
+    const int total = sel ? rows*cells : lengths ? lengths[per_query ? rows-1 : 0] : live;
+    for (int i = first; i < total; i += gridDim.x*blockDim.x/32) {
+        int slot = i;
+        if (sel) {
+            if (!lane) {
+                const int end = lengths ? lengths[per_query ? i/cells : 0] : live;
+                const int pos = sel[i];
+                slot = -1;
+                if (pos >= 0) {
+                    if (pos < end && keys[pos] == pos) slot = pos;
+                    else for (int j = 0; j < end; ++j)
+                        if (keys[j] == pos) { slot = j; break; }
+                }
+                if (slot >= 0 && slot < stride) {
+                    const unsigned bit = 1u << (slot & 31);
+                    if (atomicOr(seen+(slot>>5),bit) & bit) slot = -1;
+                }
+            }
+            slot = __shfl_sync(~0u,slot,0);
+        }
+        if (unsigned(slot) >= unsigned(stride)) continue;
+        #pragma unroll
+        for (int j = lane; j < lat4+pe4; j += 32) {
+            const int off = j < lat4 ? slot*lat4+j : slot*pe4+j-lat4;
+            const uint4 data = j < lat4 ? lat[off] : pe[off];
+            const int dst = off + (j < lat4 ? 0 : stride*lat4);
+            #pragma unroll
+            for (int g = 1; g < R; ++g) reinterpret_cast<uint4*>(packets.ring[g])[dst] = data;
+        }
+    }
+}
+
 static __global__ void gather_heads(float4* out, const float4* in, int rank, int ranks, int width, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[(i / width * ranks + rank) * width + i % width] = in[i];
