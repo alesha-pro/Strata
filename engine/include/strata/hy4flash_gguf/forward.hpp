@@ -111,6 +111,7 @@ struct ForwardOptions {
     /// back empty. What a prompt chunk that is not the last one wants: nothing reads its rows, and the head
     /// is 371 MB of weight (120,832 x 3,072), 0.24 ms a chunk that would otherwise be spent per chunk.
     bool want_logits = true;
+    int greedy_candidates = 0; ///< Zero requires the full distribution, two allows an excluded EOS.
     /// Return only the last vocabulary row when the caller needs the next-token logits.
     bool logits_last_only = false;
     // Optional caller-owned device rows after hc_head + output_norm, for MTP.

@@ -114,10 +114,11 @@ int main(int argc, char** argv) try {
     cudaStream_t s;
     check(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
     Observer observer;
-    Hybrid split(8);
+    Hybrid split(8,4);
     CpuExperts oracle(4);
     std::vector<uint16_t> sums(x.size());
     for (int m = 1; m <= kWindowTokens; ++m) for (int hits : {0, 7, 16}) {
+        const auto before = split.picks();
         for (int e = 0; e < E; ++e) slots[e] = (e%K) < hits ? K-1-(e%K) : -1;
         split.bind(gpu, slots.data(), K, planes, gu, dn, 10, &observer);
         split.routed({3, 42, m, 3072, E, K, nullptr, index.p, rw.p, s});
@@ -142,6 +143,32 @@ int main(int argc, char** argv) try {
             if (!std::isfinite(y[i]) || y[i] != ref[i] + __half2float(h))
                 throw std::runtime_error("hybrid sum differs from serial split");
         }
+        split.bind(gpu, slots.data(), K, planes, gu, dn, 10, nullptr);
+        cudaGraph_t graph;
+        cudaGraphExec_t exec;
+        check(cudaStreamBeginCapture(s,cudaStreamCaptureModeThreadLocal));
+        split.routed({3, 42, m, 3072, E, K, nullptr, index.p, rw.p, s});
+        split.execute(input.p, parts.p, out.p, workspace.p);
+        check(cudaStreamEndCapture(s,&graph));
+        check(cudaGraphInstantiate(&exec,graph,nullptr,nullptr,0));
+        check(cudaGraphDestroy(graph));
+        // Poison the output and change the live input between launches.
+        // A callback that reuses stale host sums must fail the zero pass.
+        for (int pass=0;pass<3;pass++) {
+            if (pass==1) check(cudaMemsetAsync(input.p,0,m*D*4,s));
+            if (pass==2) input.upload(x);
+            check(cudaMemsetAsync(out.p,0xff,m*D*4,s));
+            check(cudaGraphLaunch(exec,s));
+            check(cudaMemcpyAsync(ref.data(), out.p, m*D*4, cudaMemcpyDeviceToHost, s));
+            check(cudaStreamSynchronize(s));
+            if (!split.finish(error)) throw std::runtime_error(error);
+            for (int i=0;i<m*D;++i)
+                if (ref[i]!=(pass==1 ? 0.f : y[i])) throw std::runtime_error("graph differs from eager");
+        }
+        check(cudaGraphExecDestroy(exec));
+        const auto after = split.picks();
+        if (after.hits-before.hits != 4u*m*hits || after.misses-before.misses != 4u*m*(K-hits))
+            throw std::runtime_error("incorrect live hybrid hit count");
     }
     if (observer.called != 24) throw std::runtime_error("routing callback count");
     check(cudaStreamDestroy(s));

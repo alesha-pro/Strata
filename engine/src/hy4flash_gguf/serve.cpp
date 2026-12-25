@@ -91,7 +91,7 @@ double ms_since(const std::chrono::steady_clock::time_point& t) {
 /// `GEN <max_new> [key=value ...] <id,id,...>`. The ids are the LAST field, so the keys are everything
 /// between that and max_new - which is the main engine's grammar, not a convenience of this one.
 bool parse_gen(const std::string& line, int& max_new, SamplerConfig& sc, bool& keep_turn, bool& reuse_prompt, bool& ignore_eos,
-               std::vector<std::int32_t>& ids,
+               std::vector<std::int32_t>& ids, int& draft_max, DflyWindow& draft_window,
                std::string& err) {
     std::vector<std::string> f;
     for (std::size_t i = 0; i < line.size();) {
@@ -112,6 +112,12 @@ bool parse_gen(const std::string& line, int& max_new, SamplerConfig& sc, bool& k
         else if (k == "top_k") sc.top_k = std::atoi(v.c_str());
         else if (k == "cache_prompt") reuse_prompt = v != "0";
         else if (k == "ignore_eos") ignore_eos = v == "1";
+        else if (k == "dfly_max") {
+            if (v.size()!=1 || v[0]<'1' || v[0]>'7') { err="dfly_max must be 1..7"; return false; }
+            draft_max = v[0]-'0';
+        } else if (k == "dfly_window") {
+            if (!dfly_window_parse(v,draft_window)) { err="dfly_window must be fixed or confidence"; return false; }
+        }
         else if (k == "ckpt") keep_turn = std::atoi(v.c_str()) != 0;
         else if (k == "seed") sc.seed = std::strtoull(v.c_str(), nullptr, 10);
         // every other key is the main engine's and not this one's: ignored rather than refused, so a
@@ -239,8 +245,15 @@ int serve_loop(const ServeState& s) {
         std::string err;
         bool keep_turn = true;
         bool reuse_prompt = true, ignore_eos = false;
-        if (!parse_gen(line, max_new, sc, keep_turn, reuse_prompt, ignore_eos, ids, err)) {
+        int draft_max = s.dfly_k_max;
+        DflyWindow draft_window = s.dfly_window;
+        if (!parse_gen(line, max_new, sc, keep_turn, reuse_prompt, ignore_eos, ids, draft_max, draft_window, err)) {
             std::printf("ERR %s\n", err.c_str());
+            std::fflush(stdout);
+            continue;
+        }
+        if (draft_max > s.dfly_k_max || (!s.dfly && draft_window != s.dfly_window)) {
+            std::printf("ERR requested DFly window exceeds the configured drafter\n");
             std::fflush(stdout);
             continue;
         }
@@ -390,8 +403,8 @@ int serve_loop(const ServeState& s) {
             DflyRequest req;
             req.prompt = &ids;
             req.max_new = max_new;
-            req.k_max = s.dfly_k_max;
-            req.window = s.dfly_window;
+            req.k_max = draft_max;
+            req.window = draft_window;
             req.stop_tokens = &stop_tokens;
             req.sampler = sc;
             req.draft_path = *s.dfly_model;
@@ -432,7 +445,10 @@ int serve_loop(const ServeState& s) {
             std::string derr;
             DflyFinish fin = DflyFinish::error;
             try {
-                fin = dfly_generate(*s.gguf, *s.g, *s.pack, *s.fo, *s.fo->dense, *s.cache, *s.dfly, req, out, st, derr);
+                ForwardOptions verified = *s.fo;
+                if (sc.greedy() && sc.repeat_penalty == 1.f)
+                    verified.greedy_candidates = sc.excluded_token >= 0 ? 2 : 1;
+                fin = dfly_generate(*s.gguf, *s.g, *s.pack, verified, *s.fo->dense, *s.cache, *s.dfly, req, out, st, derr);
             } catch (const std::exception& e) {
                 // Thrown from inside a pass or a pick: the device may be ahead of the host, so reset the target
                 // as the loop's own failures do.

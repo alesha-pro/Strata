@@ -44,12 +44,20 @@ def main():
     ap.add_argument("--engine", default="build/strata")
     draft = ap.add_mutually_exclusive_group()
     draft.add_argument("--suffix", action="store_true")
-    draft.add_argument("--dfly", type=Path, help="Q8_0 DFly2.1 GGUF, fixed K=7 using GPU experts")
+    draft.add_argument("--dfly", type=Path, help="Q8_0 DFly2.1 GGUF using GPU experts")
+    ap.add_argument("--draft-max", type=int, choices=range(1, 8), default=7)
+    ap.add_argument("--draft-window", choices=["fixed", "confidence"], default="fixed")
+    ap.add_argument("--dfly-suffix", action="store_true", help="enable suffix lookup with --dfly")
+    ap.add_argument("--context", type=int, default=4096, help="reserve this many KV positions")
     ap.add_argument("--gpu-experts", action="store_true")
     ap.add_argument("--expert-vram", type=float, help="GPU expert cache size in GiB")
     ap.add_argument("--measure", action="store_true", help="also run a longer greedy decode after both turns")
     ap.add_argument("--render-only", action="store_true", help="check chat formatting only")
     args = ap.parse_args()
+    if not args.dfly and (args.dfly_suffix or args.draft_max != 7 or args.draft_window != "fixed"):
+        ap.error("DFly options require --dfly")
+    if args.context <= 0:
+        ap.error("--context must be positive")
     md = GGUFFile(args.model).metadata
     tok = Tokenizer.from_gguf(args.model)
     with TemporaryDirectory() as tmp:
@@ -59,12 +67,13 @@ def main():
     env = os.environ.copy()
     if args.engram_shard:
         env["STRATA_HY41_ENGRAM_SHARD"] = str(args.engram_shard)
-    cmd = [args.engine, "--model", str(args.model), "--hy41-direct", "--serve", "--context", "4096"]
+    cmd = [args.engine, "--model", str(args.model), "--hy41-direct", "--serve", "--context", str(args.context)]
     if args.scales:
         cmd.extend(["--hy41-scales", str(args.scales)])
     if args.dfly:
-        cmd.extend(["--draft", "dfly", "--draft-model", str(args.dfly), "--draft-max", "7"])
-        env.update(STRATA_HY4_FLASH_DFLY_PROPOSAL_GRAPH="1", STRATA_HY4_FLASH_SUFFIX="0")
+        cmd.extend(["--draft", "dfly", "--draft-model", str(args.dfly), "--draft-max", str(args.draft_max),
+                    "--draft-window", args.draft_window])
+        env.update(STRATA_HY4_FLASH_DFLY_PROPOSAL_GRAPH="1", STRATA_HY4_FLASH_SUFFIX=str(int(args.dfly_suffix)))
     if args.dfly or args.gpu_experts:
         if args.expert_vram is not None:
             cmd.extend(["--expert-vram", str(args.expert_vram)])

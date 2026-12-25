@@ -3283,7 +3283,8 @@ struct DenseResidency::Work {
     // Opt-in T1 trunk/Engram/head graph. Embedding and all host input preparation remain outside.
     cudaGraphExec_t token_graph = nullptr;
     struct WindowGraph { cudaGraphExec_t exec=nullptr; cudaGraph_t source=nullptr; bool warm=false; };
-    WindowGraph window_graph[9][4];
+    static_assert(DflyDrafter::kMaxK + 1 <= kWindowTokens, "DFly verifier must fit the expert window");
+    WindowGraph window_graph[kWindowTokens+1][4];
     Buf window_hidden;
     uint64_t window_generation=0;
     int window_kv_stride=0;
@@ -3308,9 +3309,7 @@ struct DenseResidency::Work {
     // One entry per (width, engaged). All entries use the persistent scratch and are invalidated
     // together when any captured allocation changes. A real eager pass warms each new width first.
     struct VerifyGraph { cudaGraphExec_t exec = nullptr; bool warm = false, replay_reported = false; };
-    static constexpr int kMaxVerifyNt =
-        (DflyDrafter::kMaxK + 1 > kWindowTokens) ? (DflyDrafter::kMaxK + 1) : kWindowTokens;
-    std::array<VerifyGraph, kMaxVerifyNt * 2> verify_graphs{};
+    std::array<VerifyGraph, (DflyDrafter::kMaxK + 1) * 2> verify_graphs{};
     uint64_t verify_scratch_generation = 0;
     std::vector<const void*> verify_addresses;
     std::vector<int> verify_shape;
@@ -3329,7 +3328,6 @@ struct DenseResidency::Work {
     std::vector<const void*> persistent_addresses;
     std::vector<int> persistent_shape;
     bool persistent_prewarmed = false;
-    cudaStream_t persistent_stream = nullptr;
     int32_t* pinned_meta = nullptr; // [tokens(8), pos(8), len(2), pad(6)] pinned host staging
     Buf d_tokens_fixed;             // [8] device token IDs for in-graph embed_tokens_dev
     Buf router_fused_sc;            // dedicated zero-initialized scratch for fused single-launch router
@@ -3371,7 +3369,6 @@ struct DenseResidency::Work {
         invalidate_persistent_graphs();
         head_screen.release();
         if (pinned_meta) { cudaFreeHost(pinned_meta); pinned_meta = nullptr; }
-        if (persistent_stream) { cudaStreamDestroy(persistent_stream); persistent_stream = nullptr; }
         for (cudaGraphExec_t g : attn_graph)
             if (g != nullptr) cudaGraphExecDestroy(g);
     }
@@ -4174,8 +4171,6 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     };
     // The pass runs on the residency's persistent stream when there is one; only the stateless
     // per-call path still makes and destroys its own.
-    const bool want_persistent_stream = persistent_graph_enabled() && opt.dense != nullptr;
-    if (want_persistent_stream && opt.dense->work == nullptr) opt.dense->work = new DenseResidency::Work();
     cudaStream_t stream{};
     bool stream_owned_pass = false;
     if (opt.dense != nullptr && opt.dense->work != nullptr) {
@@ -4199,7 +4194,6 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     } stream_scope(stream);
     struct StreamGuard {
         cudaStream_t s;
-        bool owns = true;
         DenseResidency* packed_owner = nullptr;
         int exceptions = std::uncaught_exceptions();
         bool verify_barrier = false, completed = false, destroy_stream = true;
@@ -4309,7 +4303,12 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         err = "Hy4.1 hybrid and ASYNC_MOE are mutually exclusive";
         return false;
     }
-    const bool observe_routes = hy41_split_enabled() || opt.host_reference || (opt.hooks && opt.hooks->observes_routes());
+    // Only the built-in split executor has a graph-safe route callback.
+    // External taps still require an eager pass on every token.
+    const bool hybrid_verify = hy41_split_enabled() && !wk.team && opt.dfly && opt.exact_columns &&
+                               std::getenv("STRATA_HY4_FLASH_DFLY_GRAPH") && dfly_graph_option;
+    const bool observe_routes = (hy41_split_enabled() && !hybrid_verify) || opt.host_reference ||
+                                (opt.hooks && opt.hooks->observes_routes());
     if (opt.host_reference && (async_option || opt.resident_experts || g_layer_major)) {
         err = "Hy4.1 CPU reference requires eager full-host mode without async or layer-major prefill";
         return false;
@@ -4320,11 +4319,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     const bool peer_verify = wk.team && res && res->peer_full &&
                              std::getenv("STRATA_HY4_FLASH_DFLY_GRAPH") != nullptr;
     const bool verify_prepare = (!wk.team || peer_verify) && !observe_routes && dfly_graph_option && graphs_enabled() && opt.exact_columns &&
-        opt.dfly != nullptr && opt.dfly->mode == DflyCapture::Mode::verify_window && nt >= 1 &&
-        nt <= DenseResidency::Work::kMaxVerifyNt && nt <= opt.dfly->capacity_rows &&
+        opt.dfly != nullptr && opt.dfly->mode == DflyCapture::Mode::verify_window && nt >= 1 && nt <= DflyDrafter::kMaxK + 1 && nt <= opt.dfly->capacity_rows &&
         res != nullptr && opt.cache != nullptr && kv_format(*opt.cache) != kKvF32 && !g_layer_major &&
         !opt.on_block && !opt.on_attn && !opt.on_routing && !opt.teacher_state && !pt && !opt.poison_scratch;
     const bool persistent_prepare = persistent_graph_enabled() && graphs_enabled() &&
+        !wk.team && !observe_routes && wk.slices.complete && (!opt.dfly || verify_prepare) &&
         nt >= 1 && nt <= DenseResidency::Work::kPersistentMaxM &&
         res != nullptr && opt.cache != nullptr && kv_format(*opt.cache) != kKvF32 && !g_layer_major &&
         !opt.picture && (opt.dfly == nullptr || opt.dfly->mode == DflyCapture::Mode::verify_window) &&
@@ -4449,13 +4448,14 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if (wk.router_fused_sc.p) cudaMemset(wk.router_fused_sc.p, 0, rbytes);
     }
 
-    if (persistent_prepare && wk.pinned_meta != nullptr) {
+    if (persistent_prepare) {
         std::memcpy(wk.pinned_meta, tokens.data(), (std::size_t) nt * sizeof(int32_t));
-        cudaMemcpyAsync(wk.d_tokens_fixed.p, wk.pinned_meta, (std::size_t) nt * sizeof(int32_t),
-                        cudaMemcpyHostToDevice, stream);
+        if (cudaMemcpyAsync(wk.d_tokens_fixed.p, wk.pinned_meta, (std::size_t) nt * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            err = "persistent graph: token upload failed";
+            return false;
+        }
     }
-
-    // Cached positions are absolute. Initialize the position table once to capacity.
     S d_kv_pos, d_len;
     if (opt.cache != nullptr) {
         if (opt.cache->len + nt > opt.cache->max_tokens) {
@@ -4793,7 +4793,6 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             embed_tokens(te.p, te.type, tokens.data(), n_embd, hc, nt, state.as<float>(), sc.p, stream);
             if (opt.picture) {
                 opt.picture->embed(state.as<float>(), base_pos, nt, stream);
-                // The text path has no host reader of `state`: the next kernels are stream-ordered.
                 cudaStreamSynchronize(stream);
             }
         }
@@ -5430,9 +5429,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // Build opt-in HeadScreenIndex BEFORE any whole-pass CUDA graph capture so its device
     // addresses are fixed and included safely in captured graphs.
     const own::HeadScreenMode head_screen_mode = own::head_screen_env_mode();
-    const int head_screen_topk = own::head_screen_env_topk();
+    const int head_screen_topk = std::max(opt.greedy_candidates, own::head_screen_env_topk());
     const own::HeadScreenIndex* active_head_screen = nullptr;
-    if (head_screen_mode != own::HeadScreenMode::Off && res != nullptr && opt.want_logits &&
+    if (opt.greedy_candidates && head_screen_mode != own::HeadScreenMode::Off && res != nullptr && opt.want_logits &&
         logit_rows >= 1 && logit_rows <= DenseResidency::Work::kPersistentMaxM) {
         W ow_pre = take(gg, head_slot, budget, "output.weight");
         if (ow_pre.p != nullptr &&
@@ -5441,7 +5440,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 std::string hs_err;
                 if (!own::head_screen_build(wk.head_screen, head_screen_mode, ow_pre.type, ow_pre.p, n_embd, vocab,
                                             DenseResidency::Work::kPersistentMaxM, own::head_screen_env_cap(),
-                                            /*alloc_topk_hist=*/head_screen_topk > 1, stream, hs_err)) {
+                                            /*alloc_topk_hist=*/true, stream, hs_err)) {
                     std::fprintf(stderr, "HY4_FLASH_HEAD_SCREEN build declined: %s\n", hs_err.c_str());
                 } else {
                     std::fprintf(stderr, "HY4_FLASH_HEAD_SCREEN built mode=%d wtype=%d bytes=%zu topk=%d\n",
@@ -5540,7 +5539,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // workspaces. Use DFly's capture buffers and rewind metadata, not
     // the separate NextN output buffer.
     const bool window_verify = window_graph_option && window_decode;
-    const bool verify_path = verify_geometry && wk.warm && (wk.slices.complete || peer_verify || window_verify) &&
+    const bool verify_path = verify_geometry && wk.warm && (wk.slices.complete || peer_verify || window_verify || hybrid_verify) &&
                              !async_decode &&
                              !opt.logits_last_only && opt.want_logits;
     if (opt.dfly && opt.exact_columns && !verify_path && wk.warm && dfly_graph_option &&
@@ -5565,15 +5564,22 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             return false;
         }
         std::vector<const void*> addresses{opt.cache, wk.idx.get(), opt.dfly->hidden,
+                                          active_head_screen ? active_head_screen->screen_data : nullptr,
                                           wk.idx ? wk.idx->counters : nullptr};
         for (const auto& v : {opt.cache->kv_cmpr, opt.cache->k_pe, wk.idx->pooled, wk.idx->vg,
                              opt.dfly->sel, opt.dfly->vg})
             addresses.insert(addresses.end(), v.begin(), v.end());
         for (const auto& b : wk.async_engram_rows) addresses.push_back(b.p);
         for (const auto& b : wk.async_engram_valid) addresses.push_back(b.p);
-        std::vector<int> shape{kv_stride, kv_format(*opt.cache), opt.dfly->capacity_rows,
+        std::vector<int> shape{kv_stride, kv_format(*opt.cache), opt.dfly->capacity_rows, head_screen_topk,
                               opt.dfly->sel_cap, opt.dfly->n_embd, opt.dfly->key_dim, opt.dfly->kpool};
         shape.insert(shape.end(), opt.dfly->sel_blocks.begin(), opt.dfly->sel_blocks.end());
+        if (hybrid_verify) {
+            // A prompt can change which experts are resident without moving
+            // the arena. Never replay an earlier split on that new mapping.
+            addresses.push_back(wk.slices.tier.p);
+            shape.insert(shape.end(),wk.slices.slot_of.begin(),wk.slices.slot_of.end());
+        }
         if (addresses != wk.verify_addresses || shape != wk.verify_shape ||
             wk.verify_scratch_generation != sc_pool.generation) {
             wk.invalidate_verify_graphs();
@@ -6339,7 +6345,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             // The resident stripes for every verify window, MTP's and Dfly's: the same per-entry arithmetic
             // as the token loop, one launch a stage. An explicit DFLY_MOE_WINDOW/WIDE request keeps the loop
             // it asks for; STRATA_HY4_FLASH_RESIDENT_STRIPES=0 turns the stripes off for both.
-            mw.verify_exact = (opt.decode_equivalent || (opt.exact_columns && !moe_window && !moe_wide)) && nt <= 8;
+            mw.verify_exact = (opt.decode_equivalent || (opt.exact_columns && !moe_window && !moe_wide)) && nt <= kWindowTokens;
             mw.context_n_tok = opt.exact_columns ? 1 : 0;
             mw.exact_window = moe_window;
             mw.exact_wide = moe_wide;
@@ -6416,7 +6422,13 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 };
                 const uint8_t* host_planes[] = {plane(ti_ge), plane(ti_ue), plane(ti_de)};
                 if (opt.hooks) split_hooks = *opt.hooks;
-                if (!wk.hybrid) wk.hybrid = std::make_unique<sm86::Hybrid>(16);
+                if (!wk.hybrid) {
+                    const char* cw = std::getenv("STRATA_HY4_FLASH_CPU_WORKERS");
+                    const int workers = cw ? std::atoi(cw) : 16;
+                    if (workers <= 0) { err = "hybrid CPU worker count must be positive"; return false; }
+                    wk.hybrid = std::make_unique<sm86::Hybrid>(workers,n_blocks);
+                    std::fprintf(stderr,"HY4_FLASH_HYBRID workers=%d\n",workers);
+                }
                 wk.hybrid->bind(rg, slices.slot_of.data() + size_t(il) * n_expert, slices.pools[slices.pool_i].n,
                                 host_planes, t_ge, t_de, g.swiglu_clamp, split_hooks.cache);
                 mw.hybrid = wk.hybrid.get();
@@ -6654,14 +6666,12 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             tick(spec.expert_ordinal < 0 ? pt->dense_ffn : pt->moe, t_ff);
         }
         probe("the MoE half (latent_moe)");
-        const bool stage_next_blk = !pending_experts && own::fused_glue_enabled() && !can_capture && !opt.on_block &&
+        const bool stage_next_blk = own::fused_glue_enabled() && !can_capture && !opt.on_block &&
                                     !opt.teacher_state && (il + 1 < end_layer) &&
                                     g.layers[(std::size_t) (il + 1)].engram_table < 0 &&
                                     hc <= 16 && ((n_embd * hc) % 32) == 0;
-        if (pending_experts) {
-            std::swap(state, next); // cancel the common end-of-layer swap
-            hc_pre_staged = false;
-        } else if (stage_next_blk) {
+        if (pending_experts) { std::swap(state, next); hc_pre_staged = false; }
+        else if (stage_next_blk) {
             float* hc_norm = static_cast<float*>(scratch_hc.p);
             void* hc_q8 = static_cast<void*>(hc_norm + (std::size_t) n_embd * hc * nt);
             own::hc_post_flat_rms_quantize_act(ffn_out.as<float>(), state.as<float>(), post.as<float>(),
@@ -6787,8 +6797,6 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     opt.dfly == nullptr ? 0
                         : (opt.dfly->mode == DflyCapture::Mode::prefill_tail ? 1 : nt),
                     active_head_screen, head_screen_topk);
-        // No drain here: the logits download and the end-of-pass sync below already bound the head's
-        // completion, so a second per-pass drain at this point was pure pipeline bubble.
     }
     }
     } // !token_replay: recording includes the original head and original shared-stream joins
@@ -6829,10 +6837,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             return false;
         }
         if (verify_capturing || smart_decode)
-        std::fprintf(stderr, "%s captured T=%d engaged=%d carry=%d nodes=%zu scratch_generation=%llu capture_ms=%.3f instantiate_ms=%.3f\n",
-                     persistent_entry ? "HY4_FLASH_PERSISTENT_GRAPH"
-                     : (verify_capturing ? "HY4_FLASH_DFLY_GRAPH" : (window_graph_path ? "HY4_FLASH_WINDOW_GRAPH" : "HY4_FLASH_TOKEN_GRAPH")),
-                     nt, (int)idx_engaged, base_pos%4, nodes, (unsigned long long)sc_pool.generation,
+        std::fprintf(stderr, "%s captured T=%d carry=%d nodes=%zu scratch_generation=%llu capture_ms=%.3f instantiate_ms=%.3f\n",
+                     persistent_entry ? "HY4_FLASH_PERSISTENT_GRAPH" : verify_capturing ? "HY4_FLASH_DFLY_GRAPH" : window_graph_path ? "HY4_FLASH_WINDOW_GRAPH" : "HY4_FLASH_TOKEN_GRAPH",
+                     nt,base_pos%4,nodes,(unsigned long long)sc_pool.generation,
                      std::chrono::duration<double, std::milli>(capture_end-capture_start).count(),
                      std::chrono::duration<double, std::milli>(instantiate_end-instantiate_start).count());
     }
@@ -6872,6 +6879,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         err = "forward_prefill: the pass did not complete on the device";
         return false;
     }
+#ifdef STRATA_HY41_SM86_MOE
+    if (wk.hybrid && !wk.hybrid->finish(err)) { logits_out.clear(); return false; }
+#endif
     if(smart_decode && !slices.smart_cache->check(err)){logits_out.clear();return false;}
     if(legacy_window && !slices.drain_window()){err="window supply failed; output not committed";logits_out.clear();return false;}
     window_guard.complete=true;
@@ -6979,6 +6989,15 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             (uint64_t)wk.slices.n_fetch+wk.slices.prefill_weight_transfers.load(),
             (uint64_t)wk.slices.hits,(uint64_t)wk.slices.misses,
             wk.slices.window_exec.windows,wk.slices.window_exec.entries,wk.slices.window_exec.unique};
+#ifdef STRATA_HY41_SM86_MOE
+        if (wk.hybrid) {
+            const auto p = wk.hybrid->picks();
+            res->tier_hits += long(p.hits);
+            res->tier_misses += long(p.misses);
+            res->offload.hits += p.hits;
+            res->offload.misses += p.misses;
+        }
+#endif
         if (wk.slices.smart_cache) {
             const auto s=wk.slices.smart_cache->stats();
             res->tier_slots=s.capacity;

@@ -337,14 +337,14 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         const bool rows = req.device_logits ? dlg != nullptr : lg.size() >= (std::size_t) w * (std::size_t) vocab;
         if (!ok || !rt.win.valid || !rows)
             return fail("dfly: verify at " + std::to_string(a) + " (w " + std::to_string(w) + "): " + err);
+        if (gcfg.live && dense.offload.hits >= before.hits && dense.offload.misses >= before.misses)
+            gate.routing(dense.offload.hits - before.hits, dense.offload.misses - before.misses);
         auto& cost = st.width[w];
         switch (rt.win.execution) {
             case DflyCapture::Execution::eager: ++cost.eager; cost.eager_ms += verify_ms; break;
             case DflyCapture::Execution::capture: ++cost.captures; cost.capture_ms += verify_ms; break;
             case DflyCapture::Execution::replay: ++cost.replays; cost.replay_ms += verify_ms; break;
         }
-        if (gcfg.live && dense.offload.hits >= before.hits && dense.offload.misses >= before.misses)
-            gate.routing(dense.offload.hits - before.hits, dense.offload.misses - before.misses);
 
         // ---- row by row: sample-and-match. Each pick sees the picks before it in `history`, as the plain path's
         // would; a row past a pick that differs from its draft is never read.

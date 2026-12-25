@@ -12,7 +12,7 @@ Run these commands at the repository root with the CUDA toolkit on PATH.
 ```sh
 cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_HY4_FLASH=ON \
-    -DSTRATA_BUILD_TESTS=ON -DCMAKE_CUDA_ARCHITECTURES=86
+    -DSTRATA_BUILD_TESTS=ON -DSTRATA_HY41_SM86_MOE=ON -DCMAKE_CUDA_ARCHITECTURES=86
 cmake --build build --target strata hy4_flash_geometry_test
 python3 tools/hy4_flash/test_hy41.py
 ```
@@ -169,7 +169,10 @@ captures the actual top-16 selections. `trace.json` is published last.
   `pos`, `token_id`, `phase`, `block_id` (1 to 41) and `true_top16`.
 - `hidden.f16` is little-endian **token-major** `[N, 41, 3072]`. The CPU
   exporter uses **block-major** `[41, N, 3072]`. Transpose axes 0 and 1
-  when comparing them.
+  when comparing them. Add `--trace-reference "$CPU_TRACE"` to the trace
+  checker to compare the two layouts, first differing selection, exact
+  top-16 sets, rank order, and hidden-state errors by context range.
+  Keep route labels and hidden inputs from the same run.
 
 ## Two-turn DFly2.1 check
 

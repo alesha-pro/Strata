@@ -202,7 +202,7 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
     const int eff_logits_rows = (logits_rows < 0) ? n_tok : logits_rows;
     if (eff_logits_rows > n_tok) throw std::invalid_argument("output_head: too many logit rows");
 
-    const bool fuse_head_norm_q8 = own::fused_glue_enabled() && eff_logits_rows == n_tok &&
+    const bool fuse_head_norm_q8 = !teacher_fp32 && own::fused_glue_enabled() && eff_logits_rows == n_tok &&
                                    eff_logits_rows > 0 && output_type != 30 && (n_embd % 32) == 0;
     if (fuse_head_norm_q8) {
         hc_pre_fused_norm_q8(x, hc_fn, hc_scale, hc_base, output_norm, n_embd, hc, n_tok, /*n_out=*/hc,
@@ -235,8 +235,8 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
                           screen->weight_ptr == output && screen->weight_type == output_type &&
                           eff_logits_rows <= screen->max_tokens && screen_top_k >= 1 &&
                           own::head_screen_run(*screen, output_type == 30 ? reduced : nullptr,
-                                               output_type == 30 ? nullptr : q8, logits,
-                                               eff_logits_rows, screen_top_k, stream);
+                                               output_type == 30 ? nullptr : q8,
+                                               logits, eff_logits_rows, screen_top_k, stream);
     if (!screened) {
         // Keep the output head on the matvec path to bound workspace use.
         if (output_type == 30)
