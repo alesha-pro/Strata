@@ -80,7 +80,7 @@ Set `STRATA_HY4_FLASH_SMART_CACHE=1` and a positive `--expert-vram` in
 GiB. Set `STRATA_HY4_FLASH_WINDOW_GRAPH=1` for eligible whole-window
 graphs and `STRATA_HY4_FLASH_OFFLOAD_STATS=1` for per-request prompt and
 decode counters. Do not combine with resident-only weights, the CPU
-reference path, another expert-parallel executor, prefill borrowing or
+reference path, another expert-parallel executor or
 the staged device loop. A route observer can require eager execution.
 DFly capture has its own graph restrictions.
 
@@ -125,10 +125,17 @@ guarantee that the kernel supplies huge pages. No machine settings are
 changed. A nonregistered source uses a pinned bounce buffer on the DMA
 thread. Registered GGUF pages can be read directly by the copy engine.
 
-The prompt uses two ordinary top-16 staging groups per format. The first
-eligible decode pass sizes a separate arena after dense weights, KV and
-prompt scratch, leaving 512 MiB in reserve. This is an upper bound, not
-a guarantee for a larger future prompt. Whole routed layers are split
+The local sm86 direct path can lend the high end of the cache to a
+[grouped prompt](expert_major.md). The prefix stays in its original
+slots. A partially covered layer is treated as entirely cold. The
+host policy and pending replacement survive the loan. When the loan
+shrinks, the restore worker publishes each recovered layer after its DMA
+finishes. Decode joins the worker and rebuilds graphs before reusing
+the slot addresses. The `HY4_FLASH_SMART_LOAN` lines report transition
+time, scratch and free bytes. `HY4_FLASH_SMART_BUDGET` reports the actual
+arena size. A requested budget is an upper bound.
+
+The ordinary path retains two top-16 staging groups per format. Whole routed layers are split
 over devices proportional to the budgets. This is not TP. The peer reads
 the routed inputs and returns a weighted FP32 row via mapped memory.
 

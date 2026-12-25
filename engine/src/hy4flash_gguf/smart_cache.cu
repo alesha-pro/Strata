@@ -91,6 +91,7 @@ struct Layer {
     Counts observations{};
     int ordinal;
     bool peer;
+    size_t arena_end=0;
     Layer(const Weights& w, int idx, bool remote, int slots, uint8_t* base, const Counts& counts, int pct)
         : host(w), policy(slots,pct,counts), ordinal(idx), peer(remote) {
         gpu.gate=base;
@@ -259,10 +260,14 @@ struct SmartExpertCache::Impl {
     Stats stats;
     uint64_t hinted_layers=0, hinted_moves=0;
     bool initialized=false;
+    size_t capacity_bytes=0, prompt_bytes=0;
+    std::thread restore;
+    std::atomic<size_t> ready_bytes{0};
 
     Impl(CpuExperts& executor, const Config& config):cpu(executor),cfg(config) {}
     ~Impl() {
         stop.store(true);
+        if (restore.joinable()) restore.join();
         if (service.joinable()) service.join();
         primary.shutdown();
         peer.shutdown();
@@ -325,6 +330,11 @@ struct SmartExpertCache::Impl {
             cuda_ok(cudaHostAlloc(&e.stage,max_size+e.stage_stride,cudaHostAllocPortable));
     }
     void init(std::vector<Weights> src, void* arena, size_t bytes) {
+        if (cfg.prompt_bytes>bytes || (cfg.prompt_bytes && cfg.peer>=0))
+            throw std::invalid_argument("invalid primary smart cache loan");
+        capacity_bytes=bytes;
+        prompt_bytes=cfg.prompt_bytes;
+        ready_bytes=bytes-prompt_bytes;
         if (src.empty() || !arena || !bytes || cfg.moves<0 || cfg.moves>max_blocks ||
             cfg.min_picks<1 || cfg.min_picks>65535 || (cfg.peer>=0)!=(cfg.peer_bytes!=0) ||
             (cfg.peer>=0 && src.size()<2)) throw std::invalid_argument("invalid smart cache configuration");
@@ -390,12 +400,14 @@ struct SmartExpertCache::Impl {
             l->host.fmt.q8_1=uses_q8_1(w.fmt.gu_type,w.fmt.d_type);
             q8_layers+=l->host.fmt.q8_1;
             ptr+=n*w.fmt.bytes;
+            if (!remote) l->arena_end=size_t(ptr-primary.arena);
             const auto& policy=l->policy;
             pinned+=policy.pinned();
             resident+=policy.size();
             capacity+=policy.capacity();
-            stats.seed_bytes+=policy.size()*w.fmt.bytes;
             cuda_ok(cudaMemcpy(map+w.block*experts,policy.slots().data(),sizeof(Slots),cudaMemcpyHostToDevice));
+            if (l->arena_end>bytes-prompt_bytes) continue;
+            stats.seed_bytes+=policy.size()*w.fmt.bytes;
             own::DeviceGuard selected(engine.device);
             for (int id=0;id<experts;++id) if (policy.slots()[id]>=0)
                 upload(engine,*l,id,policy.slots()[id],true);
@@ -585,10 +597,79 @@ SmartExpertCache::SmartExpertCache(const std::vector<Weights>& w, void* arena, s
 }
 SmartExpertCache::~SmartExpertCache()=default;
 
+void SmartExpertCache::lend_prompt(size_t bytes) {
+    auto& a=*impl_;
+    if (a.restore.joinable()) a.restore.join();
+    std::string why;
+    if (!check(why)) throw std::runtime_error(why);
+    if (bytes>a.capacity_bytes || a.peer.device>=0)
+        throw std::invalid_argument("invalid smart prompt arena size or peer configuration");
+    if (bytes==a.prompt_bytes) return;
+    // The caller has synchronized the trunk. Acquire the CPU mirror before
+    // reading slots, then drain even the spare that is still unpublished.
+    if (own::load_acquire(&a.host->cpu_done)!=own::load_acquire(&a.host->request))
+        throw std::runtime_error("smart prompt overlaps a decode request");
+    const auto deadline=Clock::now()+std::chrono::seconds(30);
+    for (const auto& layer:a.layers) if (layer && layer->policy.busy()) {
+        while (!own::load_acquire(&a.host->patch[layer->host.block])) {
+            if (!check(why)) throw std::runtime_error(why);
+            if (Clock::now()>deadline) throw std::runtime_error("smart prompt DMA drain timed out");
+            std::this_thread::yield();
+        }
+    }
+    const size_t from=a.capacity_bytes-a.prompt_bytes, to=a.capacity_bytes-bytes;
+    a.prompt_bytes=bytes;
+    if (from>=to) { a.ready_bytes=to; return; }
+    // Restore only the layers intersecting the returned range. A smaller
+    // final prompt block can consume the intact prefix in parallel.
+    auto fill=[&a,from,to] {
+        try {
+            own::DeviceGuard guard(a.primary.device);
+            for (const auto& p:a.layers) {
+                if (!p || p->arena_end<=from || p->arena_end>to) continue;
+                const auto& l=*p;
+                const auto& slots=l.policy.slots();
+                for (int id=0;id<experts;++id)
+                    if (slots[id]>=0) upload(a.primary,l,id,slots[id],true);
+                const auto patch=own::load_acquire(&a.host->patch[l.host.block]);
+                if (patch) upload(a.primary,l,patch&511,(patch>>19)&511,true);
+                cuda_ok(cudaStreamSynchronize(a.primary.dma));
+                {
+                    std::lock_guard<std::mutex> guard(a.mutex);
+                    a.stats.seed_bytes+=(l.policy.size()+int(bool(patch)))*l.host.fmt.bytes;
+                }
+                a.ready_bytes=l.arena_end;
+            }
+            a.ready_bytes=to;
+        } catch (const std::exception& e) { a.fail(e.what()); }
+    };
+    if (bytes) a.restore=std::thread(fill);
+    else {
+        fill();
+        if (!check(why)) throw std::runtime_error(why);
+    }
+}
+
+int SmartExpertCache::prompt_slots(int b,ExpertGroup& group,int32_t* slots) const {
+    const auto& a=*impl_;
+    if (b<0 || b>=max_blocks || !a.layers[b] || !slots || a.peer.device>=0)
+        throw std::invalid_argument("invalid smart prompt block");
+    const auto& l=*a.layers[b];
+    if (l.arena_end>a.ready_bytes.load()) {
+        // No published mapping for this layer during the loan. All active
+        // experts will use the two streaming banks instead.
+        std::fill_n(slots,experts,-1);
+        return 0;
+    }
+    group=l.gpu;
+    std::copy_n(l.policy.slots().data(),experts,slots);
+    return std::min(experts,l.policy.capacity()+1);
+}
+
 void SmartExpertCache::run(int b, const float* x, const int32_t* ids, const float* weights,
                            float* parts, float* latent, int nt, void* stream) const {
     auto& a=*impl_;
-    if (b<0 || b>=max_blocks || !a.layers[b] || nt<1 || nt>kWindowTokens || !stream || !x ||
+    if (a.prompt_bytes || b<0 || b>=max_blocks || !a.layers[b] || nt<1 || nt>kWindowTokens || !stream || !x ||
         !ids || !weights || !parts || !latent) throw std::invalid_argument("bad smart dispatch");
     auto& l=*a.layers[b];
     const auto& fmt=l.host.fmt;

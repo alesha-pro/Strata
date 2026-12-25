@@ -118,6 +118,21 @@ int main(int argc, char** argv) try {
                     if (!cache.check(why)) throw std::runtime_error(why);
                     const auto st=cache.stats();
                     if (m==1 && !phase && !it) require(st.hits==8 && st.jobs==24,"first split");
+                    if (!peer && it==1 && phase==2) {
+                        // Exercise the graph again after overwriting both layers,
+                        // including any pending but still unpublished DMA spare.
+                        cache.lend_prompt(bytes);
+                        check(cudaMemsetAsync(arena,0xa5,bytes,s));
+                        check(cudaStreamSynchronize(s));
+                        cache.lend_prompt(bytes/2);
+                        ExpertGroup group;
+                        int32_t map[512];
+                        require(!cache.prompt_slots(2,group,map),"exposed a borrowed layer");
+                        require(std::all_of(map,map+512,[](int id){return id==-1;}),"stale prompt slot");
+                        cache.lend_prompt(0);
+                        require(cache.prompt_slots(2,group,map)==17,"failed to return a layer");
+                        require(cache.stats().moves==st.moves,"loan changed replacement state");
+                    }
                     for (int b=0;b<2;++b) {
                         double err=0, norm=0;
                         for (int j=0;j<m*K;++j) {

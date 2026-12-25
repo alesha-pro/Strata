@@ -32,6 +32,8 @@ struct Config {
     size_t peer_bytes=0;
     bool canonical=false;
     bool freeze=false, locked_ram=false, pinned_source=false;
+    // Optional high end of the primary arena reserved for a cold prompt.
+    size_t prompt_bytes=0;
     std::string profile, save_profile;
 };
 struct Stats {
@@ -55,6 +57,10 @@ public:
     // Primary GPU only. Read committed slots on the same trunk stream.
     // The int32 map is borrowed until the next call; no prompt admissions.
     const int32_t* prefill_view(int block, ExpertGroup& group, int& slots, void* stream) const;
+    // Change the loan only between synchronized forward passes. Returning
+    // space preserves both the committed map and any unpublished spare.
+    void lend_prompt(size_t bytes);
+    int prompt_slots(int block, ExpertGroup& group, int32_t* slots) const;
     // After synchronization of the caller's inference stream.
     bool check(std::string& error) const;
     Stats stats() const;

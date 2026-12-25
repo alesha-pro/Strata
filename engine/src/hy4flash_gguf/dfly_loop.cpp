@@ -203,12 +203,13 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     const char* suffix_option = std::getenv("STRATA_HY4_FLASH_SUFFIX");
     DflySuffix suffix((suffix_option ? std::atoi(suffix_option) != 0 : tree) && kseq.ks.empty() && kvseq.ks.empty());
     suffix.index(prompt, N + req.max_new);
-    const int chunk = prefill_chunk_max();
+    ForwardOptions prompt_options=fo;
+    const int chunk=prefill_prompt_chunk(g,prompt_options,N-reuse);
     int done = reuse;
     while (N - done > chunk) {
         if (req.should_stop && req.should_stop()) return DflyFinish::cancel;   // the cache holds [0, done)
         const std::vector<int32_t> part(prompt.begin() + done, prompt.begin() + done + chunk);
-        ForwardOptions co = fo;
+        ForwardOptions co = prompt_options;
         co.history = &history;
         co.want_logits = false;
         if (req.tail_last_row_only) co.logits_last_only = true;   // serve's plain chunks: the head runs one row
@@ -222,7 +223,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     const std::vector<int32_t> rest(prompt.begin() + done, prompt.end());
     const bool tail_one_row = req.tail_last_row_only || (int) rest.size() > kGemmT;
     {
-        ForwardOptions co = fo;
+        ForwardOptions co = prompt_options;
         co.history = &history;
         co.want_logits = true;
         co.logits_last_only = tail_one_row;
