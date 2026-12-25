@@ -927,13 +927,20 @@ int run_impl(int argc, char** argv) {
     }
     if (const char* output = flag_value(argc, argv, "--dump-logits")) {
         const char* value = flag_value(argc, argv, "--prefix-tokens");
+        // The short CPU oracle exports all rows in one pass. Keep the regular
+        // prefix + sequential scorer unchanged for long-context measurements.
+        const bool all = direct && has_flag(argc, argv, "--hy41-all-logits");
         size_t prefix = 0;
         if (value) {
             const char* end = value + std::strlen(value);
             const auto parsed = std::from_chars(value, end, prefix);
             if (parsed.ec != std::errc{} || parsed.ptr != end) prefix = 0;
         }
-        if (!prefix || prefix >= tokens.size()) {
+        if (all && (value || tokens.size() > size_t(prefill_chunk_max()) || tokens.size() > 512)) {
+            std::fprintf(stderr, "--hy41-all-logits needs one tile of at most 512 tokens without --prefix-tokens\n");
+            return 2;
+        }
+        if (!all && (!prefix || prefix >= tokens.size())) {
             std::fprintf(stderr, "--dump-logits requires --prefix-tokens in [1, token count - 1]\n");
             return 2;
         }
@@ -943,12 +950,13 @@ int run_impl(int argc, char** argv) {
             return 2;
         }
         fo.history = &tokens;
-        fo.want_logits = fo.logits_last_only = true;
-        for (size_t at = 0; at < tokens.size() - 1;) {
-            const size_t take = at == 0 ? prefix : 1;
+        fo.want_logits = true;
+        fo.logits_last_only = !all;
+        for (size_t at = 0; at < tokens.size() - (all ? 0 : 1);) {
+            const size_t take = all ? tokens.size() : at == 0 ? prefix : 1;
             const std::vector<int32_t> part(tokens.begin() + at, tokens.begin() + at + take);
             std::vector<float> logits;
-            if (!forward_prefill(path, g, pack, part, logits, err, fo) || logits.size() != size_t(vocab)) {
+            if (!forward_prefill(path, g, pack, part, logits, err, fo) || logits.size() != size_t(vocab) * (all ? take : 1)) {
                 std::fprintf(stderr, "--dump-logits failed at token %zu: %s\n", at, err.c_str());
                 return 2;
             }
