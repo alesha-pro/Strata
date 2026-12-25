@@ -831,7 +831,11 @@ template<int R> class Group final : public Team {
         select(0);
         cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
         if (!prompt && !cpu) check(cudaStreamIsCapturing(main, &capture), "EP capture status");
-        const bool whole_pass = capture == cudaStreamCaptureStatusActive;
+        // Graph warm-up and uncommon verifier widths must not instantiate
+        // a second executable per width, layer and rank. A resident team
+        // can use the same direct exchange before and during capture.
+        const bool coordinated = capture == cudaStreamCaptureStatusActive ||
+            (graph_return && !prompt && !cpu);
         if (profile::active && !cpu)
             profile::start(R == 2 ? "moe_ep2" : "moe_ep4", main, 6. * dim * dim * picks * m);
         if (prompt) {
@@ -860,7 +864,7 @@ template<int R> class Group final : public Team {
             publish<R><<<(m*dim/4+255)/256,256,0,main>>>(inputs,x,ids,weights,m);
             // All ranks must participate in the same DAG. Capturing local
             // graph launches would leave other devices outside the replay.
-            if (whole_pass) fork(main);
+            if (coordinated) fork(main);
             else check(cudaEventRecord(a[0].ready,main), "EP packed inputs");
         }
         if (cpu) {
@@ -890,10 +894,10 @@ template<int R> class Group final : public Team {
                 check(cudaMemcpyAsync(r.input, x, m*dim*4, cudaMemcpyDefault, s), "EP input");
             }
             const bool small = R == 4 && m < 4;
-            // Only a coordinated capture contains the cross-device join.
+            // The coordinated path contains the cross-device join.
             // Its producers may write straight into stable primary storage.
             // Independent rank graphs keep the replay-tagged mailbox.
-            const bool direct = graph_return && whole_pass;
+            const bool direct = graph_return && coordinated;
             float* sum = direct && g ? gathered + (g-1)*tile*dim : dma[g].x;
             auto reduce = [&] {
                 if (direct) return;
@@ -932,9 +936,9 @@ template<int R> class Group final : public Team {
                 own::moe_combine_multi(r.parts, r.weights, nullptr, sum, dim, picks, m, s);
                 if (!prompt) reduce();
             };
-            if (profile::active && !g && (prompt || whole_pass))
+            if (profile::active && !g && (prompt || coordinated))
                 profile::start("moe_gemm_gpu", s);
-            if (prompt || whole_pass) {
+            if (prompt || coordinated) {
                 product();
                 if (prompt && root && g) {
                     if (r.peer_copy) {
@@ -963,9 +967,10 @@ template<int R> class Group final : public Team {
                     cudaGraphDestroy(graph);
                     check(status, "EP instantiate");
                     r.graphs.push_back(exec);
+                    ++stats.rank_graphs;
                 }
             }
-            if (profile::active && !g && (prompt || whole_pass))
+            if (profile::active && !g && (prompt || coordinated))
                 profile::stop(s);
         }
         if (profile::active && prompt) {
@@ -1001,7 +1006,7 @@ template<int R> class Group final : public Team {
             return;
         }
         if (prompt) prefill<R>(dma, m*dim);
-        else if (!whole_pass) for (int g = R-1; g >= 0; --g) {
+        else if (!coordinated) for (int g = R-1; g >= 0; --g) {
             select(g);
             if (g) check(cudaStreamWaitEvent(a[g].stream, a[0].ready, 0), "EP packed wait");
             if (profile::active && !g) profile::start("moe_gemm_gpu", main);
@@ -1024,9 +1029,9 @@ template<int R> class Group final : public Team {
         // In decode the primary's sum already consumes every peer's packet,
         // so all input reads have completed. Other ranks finish on their own
         // streams before reusing scratch. DMA prefill needs the explicit join.
-        if (prompt || whole_pass) join(main);
+        if (prompt || coordinated) join(main);
         finish_exchange();
-        if (whole_pass && graph_return) {
+        if (coordinated && graph_return) {
             gathered_root<R><<<m*dim/threads,threads,0,main>>>(dma[0].x, gathered, latent,
                                                                tile*dim, m*dim, box[0].error);
             check(cudaPeekAtLastError(), "EP graph FP32 reduction");

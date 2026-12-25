@@ -35,6 +35,7 @@ struct Layer {
 
 struct Stats {
     double routed_ms = 0;
+    size_t rank_graphs = 0;
     int slots = 0;
     size_t bytes = 0, staged_bytes = 0, staged_experts = 0;
     size_t cpu_result_bytes = 0, promotions = 0, live_bytes = 0;

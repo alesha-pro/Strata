@@ -358,6 +358,17 @@ int main() try {
         }
         check(cudaGraphExecDestroy(exec), "EP exec destroy");
         std::puts("resident whole-pass replay T=8 passed");
+        const auto* root = std::getenv("STRATA_HY4_FLASH_EP_ROOT");
+        if (root && (std::atoi(root) == 2 || std::atoi(root) == 3) && !(ordered && std::atoi(ordered))) {
+            for (int rows : {7,5,1,4,6,3,2,8}) {
+                team->moe(1,dx,di,dr,dy,rows,s);
+                check(cudaMemcpyAsync(output.data(),dy,rows*dim*4,cudaMemcpyDeviceToHost,s),"EP tail");
+                check(cudaStreamSynchronize(s),"EP tail join");
+                if (team->finish().rank_graphs || std::memcmp(output.data(),eager.data(),rows*dim*4))
+                    throw std::runtime_error("EP resident tail changed output or retained a graph");
+            }
+            std::puts("resident T=1..8 no retained per-rank graphs");
+        }
     }
     constexpr int cols = 3072;
     for (int i = 0; i < cols; ++i)
