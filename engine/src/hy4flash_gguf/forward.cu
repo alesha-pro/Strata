@@ -3901,7 +3901,7 @@ static bool grouped_phase_transition(DenseResidency& res,const Geometry& g,const
     auto& wk=*res.work;
     auto& es=wk.slices;
     if (!phase && wk.borrow_phase!=1 && !wk.release_short_prompt) return true;
-    if (phase && wk.borrow_phase==1 && nt<=wk.borrow_tokens &&
+    if (phase && g_layer_major && wk.borrow_phase==1 && nt<=wk.borrow_tokens &&
         g_layer_major->super_bytes==wk.borrowed_layer_bytes) return true;
     const auto began=std::chrono::steady_clock::now();
     if (cudaStreamSynchronize(stream)!=cudaSuccess) {
@@ -3926,7 +3926,24 @@ static bool grouped_phase_transition(DenseResidency& res,const Geometry& g,const
     wk.borrowed_layer=nullptr;
     wk.borrowed_layer_bytes=0;
     size_t bytes=0;
-    if (phase) {
+    if (phase && !g_layer_major) {
+        // A restored checkpoint can leave a suffix below the MMA threshold.
+        // Keep its existing arithmetic, but give the ordinary projection,
+        // expert scratch and ring the same bounded loan as a long prompt.
+        auto plan=prefill_workspace_plan(res.file->gg,g,nt,opt.cache->max_tokens,opt.cache->len,
+                                         kGemmT,g.n_experts,false,kGemmT,opt.cache);
+        plan[Scratch::kPos]=std::max(plan[Scratch::kPos],size_t(opt.cache->max_tokens)*4);
+        size_t scratch=0;
+        for (auto n:plan) scratch+=(n+255)&~size_t(255);
+        const auto bank=es.prefill_bank_size(32);
+        bytes=scratch+bank*(es.prefill_pipeline_on() ? 2 : 1);
+        if (bytes>es.smart_capacity) { err="smart cache: short prompt exceeds the arena"; return false; }
+        es.smart_cache->lend_prompt(bytes);
+        auto* base=static_cast<char*>(es.smart_tier.p)+es.smart_capacity-bytes;
+        wk.sc.lend(base,scratch,plan);
+        es.prefill_banks=base+scratch;
+        es.prefill_bank_bytes=bank;
+    } else if (phase) {
         auto& gg=res.file->gg;
         auto& lm=*g_layer_major;
         auto plan=prefill_workspace_plan(gg,g,nt,opt.cache->max_tokens,opt.cache->len,
@@ -3991,7 +4008,7 @@ static bool grouped_phase_transition(DenseResidency& res,const Geometry& g,const
     wk.release_short_prompt=false;
     wk.borrow_phase=phase;
     wk.borrow_tokens=phase?nt:0;
-    wk.borrowed_super=phase;
+    wk.borrowed_super=phase && g_layer_major;
     wk.borrow_failed=false;
     const auto space=own::device_budget(own::engine_device(),0);
     std::fprintf(stderr,"HY4_FLASH_%s_LOAN phase=%s tile=%d arena=%zu scratch=%zu free=%zu dense=%zu "
@@ -4964,6 +4981,15 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     if (res && !collecting_experts() && (smart::enabled() || wk.team) &&
         (wk.borrow_phase==1 || wk.release_short_prompt) &&
         !grouped_phase_transition(*res,g,opt,false,1,stream,err)) return false;
+    if (res && !g_layer_major && smart::enabled() && wk.slices.smart_cache && !wk.team &&
+        tokens.size()>kGemmT && tokens.size()<256 && opt.hy41_direct && opt.cache &&
+        opt.logits_last_only && !opt.hidden_all_rows && !opt.exact_columns && !opt.speculative &&
+        !opt.decode_equivalent && !opt.host_reference && !opt.picture && !opt.poison_scratch &&
+        !opt.teacher_state && !opt.on_attn && !opt.on_block && !opt.on_routing && !auto_chunk_on()) {
+        const char* borrow=std::getenv("STRATA_HY4_FLASH_PREFILL_BORROW");
+        if ((!borrow || std::atoi(borrow)) &&
+            !grouped_phase_transition(*res,g,opt,true,int(tokens.size()),stream,err)) return false;
+    }
     // Prompt reuse does not itself invalidate window captures. Address generation,
     // KV identity, Engram buffer growth and indexer-mode changes do so below.
     Scratch& sc_pool = wk.sc;
@@ -7684,7 +7710,21 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 }();
                 if (ring_slots > 0 && nt > 1) {
                     std::string rerr;
-                    if (slices.prefill_ring_open(ring_slots, n_expert, rerr)) {
+                    // A short follow-up runs outside the grouped loan. The
+                    // decoder can already own most of the free memory here.
+                    // Retry a smaller bank before falling back to row fetch.
+                    int slots=ring_slots;
+                    if (slices.smart_cache && !g_layer_major && !opt.speculative) {
+                        if (slices.prefill_banks) slots=std::min(slots,32);
+                        slots=std::min(slots,nt*g.top_k);
+                    }
+                    bool opened=slices.prefill_ring_open(slots,n_expert,rerr);
+                    while (!opened && slots>16 && slices.smart_cache && !g_layer_major &&
+                           !opt.speculative && nt>kGemmT && !hy41_split_enabled()) {
+                        slots=std::max(16,slots/2);
+                        opened=slices.prefill_ring_open(slots,n_expert,rerr);
+                    }
+                    if (opened) {
                         mw.stage_experts = stage_experts_cb;
                         if (slices.prefill_pipeline_on()) {
                             mw.stage_plan = stage_plan_cb;
@@ -8212,7 +8252,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     if(!g_layer_major && opt.speculative && opt.decode_equivalent && nt>1 && base_pos>0)wk.spec_warm_nt=nt;
 
     const bool returned_loan = allow_borrow && opt.want_logits && wk.borrow_phase==1;
-    if (smart_option && !g_layer_major && nt>kGemmT && !opt.speculative && !opt.decode_equivalent)
+    if (smart_option && !g_layer_major && nt>1 && !opt.speculative && !opt.decode_equivalent)
         wk.release_short_prompt=true;
     if(returned_loan){
         if(g_layer_major)g_layer_major->weights.reset();

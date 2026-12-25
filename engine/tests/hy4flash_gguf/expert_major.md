@@ -21,6 +21,13 @@ rows run as a separate group to recover cache slots before generation.
 Its two banks each hold 16 experts. An all-row logits request retains
 the original tile boundaries for parity checks.
 
+A short follow-up with 9 to 255 new rows on an initialized local
+SmartCache keeps the ordinary prompt math. Its scratch and staging bank
+share the same arena. A two-row rollback needs at most 32 staging slots.
+The next forward call releases those resources before building a verify
+graph. Exercise this separately from the 256-row test below. A long
+prompt with a larger suffix does not cover the short fallback.
+
 The two-rank path defers the routed FFN until all tiles have supplied
 their FP32 inputs, IDs and weights. Each rank stages its cold planes once
 per superblock and reuses them across its local GEMM tiles. Set
@@ -42,7 +49,10 @@ superchunk and bank overrides are honored when they fit.
 ```sh
 cmake -S engine -B build -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_HY4_FLASH=ON \
   -DSTRATA_HY41_SM86_MOE=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target strata hy4_flash_expert_major_test hy4_flash_router_bounds -j4
+cmake --build build --target strata hy4_flash_expert_major_test hy4_flash_router_bounds hy4_flash_smart_cache_test -j4
+# On Linux, check that the linked runtime matches the toolkit used for compilation.
+ldd build/hy4_flash_smart_cache_test | grep libcudart
+build/hy4_flash_smart_cache_test
 compute-sanitizer --tool memcheck --error-exitcode 33 build/hy4_flash_router_bounds
 # Example of a forced configuration (replace these four exports with STRATA_HY4_FLASH_PREFILL_AUTO=1 for auto).
 export STRATA_HY4_FLASH_PREFILL_EXPERT_MAJOR=1
