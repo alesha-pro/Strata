@@ -1,4 +1,5 @@
 #include "profile.hpp"
+#include <chrono>
 // SPDX-License-Identifier: MIT
 // Single host scheduler, one compute stream per CUDA rank. The trunk remains
 // on visible device 0. Only projections and routed experts leave that device.
@@ -591,6 +592,8 @@ template<int R> class Group final : public Team {
         stats.cpu_picks += misses;
         stats.gpu_picks += rows*picks-misses;
         if (!misses) return false;
+        using Clock = std::chrono::steady_clock;
+        const auto start = profile::active ? Clock::now() : Clock::time_point{};
         // CPU window groups equal expert IDs. A ninth verify row is a second
         // batch; the CPU row pool has capacity for eight distinct positions.
         for (int t = 0; t < rows; t += kWindowTokens) {
@@ -599,6 +602,8 @@ template<int R> class Group final : public Team {
                                       sums_host + t*dim, err))
                 throw std::runtime_error("EP CPU lane: " + err);
         }
+        if (profile::active)
+            profile::host_compute(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count(), rows);
         return true;
     }
 
@@ -779,7 +784,9 @@ template<int R> class Group final : public Team {
         else if (!whole_pass) for (int g = R-1; g >= 0; --g) {
             select(g);
             if (g) check(cudaStreamWaitEvent(a[g].stream, a[0].ready, 0), "EP packed wait");
+            if (profile::active && !g) profile::start("moe_gemm_gpu", main);
             check(cudaGraphLaunch(b.local[g].graph[m], g ? a[g].stream : main), "EP replay");
+            if (profile::active && !g) profile::stop(main, "rank0_graph");
         }
         bool add = false, extra = false;
         if (cpu) {

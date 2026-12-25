@@ -1,0 +1,81 @@
+# Hy4 CUDA profiling and independent requests
+
+## CUDA stages
+
+Add `--hy41-profile-json run.json` to a Hy4 run. Alternatively
+`STRATA_HY41_PROFILE=1` writes `hy41-profile.json` in the current directory.
+Use a fresh destination. The file is replaced on each report and contains
+cumulative totals for this process. With neither option the engine records
+no timing events for this feature.
+
+Run `python3 tools/hy4_flash/profile_table.py run.json --rows 8` for a table.
+The width counts rows in a forward pass. Proposal width counts drafts.
+Use `STRATA_HY4_FLASH_DFLY_K_SEQ=0` for single-row target verification,
+or fixed K=7 with suffix disabled for eight-row verification. The final
+window can be shorter. To compare with ordinary execution disable
+`STRATA_HY4_FLASH_GRAPHS`, `STRATA_HY4_FLASH_DFLY_GRAPH` and
+`STRATA_HY4_FLASH_DFLY_PROPOSAL_GRAPH` by setting them to zero.
+Some peer kernels use their own local graphs even in this configuration.
+
+- CUDA events time stream intervals. Events in captured graphs are read
+  after execution. Initial graph launches and replays have separate rows.
+  A proposal interval around capture also includes submission delay.
+- Elapsed time includes stream dependencies. Windows may overlap. The
+  decode peer interval includes the wait for contributions from other
+  ranks. The nested expert interval measures the primary rank. CPU lane
+  time is host wall time for masked work. Avoid summing these intervals.
+- Rates use estimated logical operations or payload sizes only where
+  available. The denominators are 142 dense FP16 TFLOP/s, 936 GB/s of
+  device bandwidth and 31.508 GB/s per PCIe 4 x16 direction. Rates do not
+  measure hardware counters. Graph replay uses workload estimates from
+  capture, including the original attention length. The output is intended
+  for RTX 3090. Use ordinary unprofiled runs for production throughput.
+
+## Pinned sessions
+
+For serial text requests set `STRATA_HY41_SESSION_SLOTS=2` through `4`
+before starting `--serve`. The count includes the live session. Host
+allocations are made before READY. Check `HY41_SESSIONS` for their size.
+Mapped DSA pages change owners when a request is restored. Each parked
+slot needs its own host DSA backing. The device images use pinned RAM and
+include the sliding ring and aligned index pools. A non-tiered DSA cache
+also transfers its latent and rotary rows. One pinned image is reserved
+for exchanges. The standard cache remains available at zero or one slot.
+
+Use ordinary `GEN` with `cache_prompt=1 ckpt=1`. Exact token comparison
+determines the longest safe prefix. Reuse is rounded down to a complete
+index group and leaves the last prompt row for logits. This reconstructs
+the final intra-token streams and any incomplete pool. Old ring positions
+cannot be rewound after overwrite. `HY41_SESSION swap_ms` measures the
+exchange only. `continue_rng=1` requests the previous host sampler state
+on a full matching saved prefix. Normally each request starts its own RNG.
+Pinned sessions support target-only and DFly generation. Native MTP is
+excluded.
+
+## Concurrent text decode
+
+Run `python3 tools/hy4_flash/slot_http.py --slots 8 -- <engine command including --serve>`.
+It prints the loopback URL. Send POST requests to `/tokens` with JSON
+`{"ids":[1,2,3],"max_tokens":16}`. The response contains one JSON
+object per line with an `event` field. T carries a token ID and DONE ends
+the stream. This local token API uses greedy decoding. It does not add a
+tokenizer or OpenAI chat serialization.
+
+The bridge sets `STRATA_HY41_BATCH_SLOTS` to enable multiplexing at 2 to
+16 slots. At one slot it uses standard GEN for snapshot testing. Direct
+engine clients use `SLOT <number> GEN <count> temperature=0 <comma-separated ids>`
+and receive events prefixed with the same SLOT number. Use unique IDs.
+The batch mode admits fresh prompts between decode steps, supports
+independent stop conditions and uses the host sampler. Prompt ingestion is
+serial. Live rows share projections, experts and the output head. The
+current decode kernels process up to eight rows per pass. A singleton
+resumes DFly when available. More slots require additional KV and index
+allocations. Use a context size that fits all active requests. Snapshot
+reuse, MTP, external drafters and GPU sampling are separate modes.
+
+For validation import `session_probe.switch(port, ids, depth)` with at least
+depth + 128 corpus IDs. It compares the 128 generated IDs after A, B, A
+with a live A continuation using the same 128 additional prompt tokens.
+`session_probe.batch(port, ids)` compares concurrent streams with their
+own singleton results. Its decode interval runs from first observed token
+until all replies complete, including any straggling prompt work.

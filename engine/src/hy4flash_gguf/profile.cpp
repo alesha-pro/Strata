@@ -91,7 +91,7 @@ void start(const char* stage, void* stream, double flops, uint64_t bytes) {
                                    r.capturing ? cudaEventRecordExternal : cudaEventRecordDefault));
     r.stack.push_back(s);
 }
-void stop(void* stream) {
+void stop(void* stream, const char* mode) {
     auto& r = *active;
     if (r.stack.empty()) throw std::logic_error("unmatched Hy4 timer");
     auto* s = r.stack.back();
@@ -99,7 +99,7 @@ void stop(void* stream) {
     check(cudaEventRecordWithFlags(s->b, static_cast<cudaStream_t>(stream),
                                    r.capturing ? cudaEventRecordExternal : cudaEventRecordDefault));
     if (r.capturing) r.captured.push_back(s);
-    else r.pending.emplace_back(s, "eager");
+    else r.pending.emplace_back(s, mode);
 }
 void launch(cudaGraphExec_t graph, bool captured) {
     auto& r = *active;

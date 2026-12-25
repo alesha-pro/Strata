@@ -1107,12 +1107,15 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         }
     };
     profile::Pass profile_pass(k);
+    const char* proposal_mode = "eager";
     if (profile::active) profile::start("dfly_propose", s);
     if (!graph) {
         enqueue();
     } else {
         auto& entry = graphs[k][ctx.engaged ? 1 : 0];
+        proposal_mode = "replay";
         if (!entry.exec || entry.selections != selections) {
+            proposal_mode = "capture_launch";
             if (entry.exec) {
                 check(cudaGraphExecDestroy(entry.exec), "dispose previous shape");
                 entry = {};
@@ -1135,7 +1138,7 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         }
         check(cudaGraphLaunch(entry.exec, s), "launch DFly graph");
     }
-    if (profile::active) profile::stop(s);
+    if (profile::active) profile::stop(s, proposal_mode);
 #ifdef STRATA_HY41_SM86_MOE
     if (head.shadow)
         check(cudaMemcpyAsync(exact_ids.data(), head.reference, k * sizeof(int), cudaMemcpyDeviceToHost, s), "audit copy");
