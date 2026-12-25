@@ -29,6 +29,12 @@ can use those slots. Check `SMART_LOAN phase=prefill` on the last tile.
 `scratch=0` means the prompt did not displace any more cache slots.
 The allocator retains space for the output head until its first use.
 
+For the mixed tile regression, run a 32768-row last-logit prompt with
+2048-row attention tiles, a 65536-row cap and context 263680. Check the
+grouped row counts of 32512 and 256. The first group ends with a 1792-row
+tile. Its MLA split count can require a larger workspace than a full tile.
+Repeat with a 262144-row prompt to cover a change of shape between groups.
+
 A short follow-up with 9 to 255 new rows on an initialized local
 SmartCache keeps the ordinary prompt math. Its scratch and staging bank
 use free space first, then borrow from the cache if needed. A two-row

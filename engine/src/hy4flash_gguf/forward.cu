@@ -3519,6 +3519,7 @@ struct DenseResidency::Work {
     std::size_t peer_dsa_bytes = 0;
     int borrow_phase = -1;  // -1: never configured, 0: decode, 1: prefill
     int borrow_tokens = 0;
+    int borrowed_group_rows = 0;
     bool borrow_failed = false;
     bool release_short_prompt = false;
     Buf session_dsa;
@@ -3912,7 +3913,9 @@ static bool grouped_phase_transition(DenseResidency& res,const Geometry& g,const
     auto& wk=*res.work;
     auto& es=wk.slices;
     if (!phase && wk.borrow_phase!=1 && !wk.release_short_prompt) return true;
-    if (phase && g_layer_major && wk.borrow_phase==1 && nt<=wk.borrow_tokens &&
+    if (phase && g_layer_major && wk.borrow_phase==1 &&
+        g_layer_major->super.tile==wk.borrow_tokens &&
+        g_layer_major->super.tokens==wk.borrowed_group_rows &&
         g_layer_major->super_bytes==wk.borrowed_layer_bytes) return true;
     const auto began=std::chrono::steady_clock::now();
     if (cudaStreamSynchronize(stream)!=cudaSuccess) {
@@ -3967,8 +3970,16 @@ static bool grouped_phase_transition(DenseResidency& res,const Geometry& g,const
     } else if (phase) {
         auto& gg=res.file->gg;
         auto& lm=*g_layer_major;
-        auto plan=prefill_workspace_plan(gg,g,nt,opt.cache->max_tokens,opt.cache->len,
+        auto plan=prefill_workspace_plan(gg,g,lm.super.tile,opt.cache->max_tokens,opt.cache->len,
                                          kGemmT,g.n_experts,true,kGemmT,opt.cache,true);
+        // Split counts depend on the tile shape. For example, a 1792-row
+        // remainder can need more MLA scratch than the preceding 2048 rows.
+        // Both shapes use this loan, including its aliases in deferred parts.
+        if (const int tail=lm.super.tokens%lm.super.tile) {
+            const auto last=prefill_workspace_plan(gg,g,tail,opt.cache->max_tokens,opt.cache->len,
+                                                   kGemmT,g.n_experts,true,kGemmT,opt.cache,true);
+            for (int i=0;i<Scratch::kCount;++i) plan[i]=std::max(plan[i],last[i]);
+        }
         plan[Scratch::kPos]=std::max(plan[Scratch::kPos],size_t(opt.cache->max_tokens)*4);
         const AttentionLoan reuse(lm.super,g,*opt.cache,plan);
         // The indexer finishes before MLA reads the selected IDs. Its
@@ -4048,6 +4059,7 @@ static bool grouped_phase_transition(DenseResidency& res,const Geometry& g,const
     wk.release_short_prompt=false;
     wk.borrow_phase=phase;
     wk.borrow_tokens=phase?nt:0;
+    wk.borrowed_group_rows=phase && g_layer_major ? g_layer_major->super.tokens : 0;
     wk.borrowed_super=phase && g_layer_major;
     wk.borrow_failed=false;
     const auto space=own::device_budget(own::engine_device(),0);
