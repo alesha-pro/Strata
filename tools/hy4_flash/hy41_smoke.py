@@ -27,6 +27,15 @@ def receive(p, marker):
     raise RuntimeError(f"engine exited before {marker}, status {p.wait()}")
 
 
+def check_answer(answer, expected, done):
+    text = answer.strip().strip(" .*").casefold()
+    choices = {"paris"} if expected == "Paris" else {"seine", "the seine", "river seine", "seine river",
+                                                     "the river seine", "the seine river"}
+    fields = done.split()
+    return (text in choices and len(fields) == 9 and fields[5] == "stop"
+            and (expected == "Paris" or int(fields[-1]) > 0))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model", type=Path, required=True)
@@ -77,7 +86,7 @@ def main():
                 answer = tok.decode(out[:-1] if out and out[-1] == eos else out)
                 print(json.dumps({"turn": i, "prompt_ids": ids, "output_ids": out, "answer": answer, "done": done}),
                       flush=True)
-                if expected not in answer or "nonfinite" in done or (i == 2 and int(done.split()[-1]) <= 0):
+                if not check_answer(answer, expected, done):
                     raise RuntimeError(f"failed turn {i} content or prefix reuse")
             messages.append({"role": "assistant", "content": answer})
     finally:

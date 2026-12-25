@@ -58,7 +58,7 @@ def plan(f):
     layout = b"".join(chunks(f, sections["experts.layout"])).decode().splitlines()
     if meta["arch"] != "hy4flash" or meta["geometry"]["block_count"] != 42 or meta.get("mtp"):
         raise ValueError("expected a Hy4.1 target with 42 blocks and no appended MTP")
-    if not layout[0].startswith("# experts v6:") or len(layout) != 42:
+    if len(layout) != 42 or not layout[0].startswith("# experts v6:"):
         raise ValueError("expected experts.layout v6, 41 routed blocks")
 
     writer = GGUFWriter()
@@ -109,6 +109,8 @@ def transpose_experts(out, blobs, plane, count=512):
     # Basalt packs [expert, role]. GGUF uses one [expert, row, col] per role.
     start = out.tell()
     for i, blob in enumerate(blobs):
+        if len(blob) != 3 * plane:
+            raise ValueError("incomplete expert triple")
         layer, expert = divmod(i, count)
         for role in range(3):
             out.seek(start + ((layer * 3 + role) * count + expert) * plane)
@@ -126,17 +128,21 @@ def main():
         print(f"Hy4.1 Q6_K, 1380 tensors, {size} output bytes")
         if not args.output:
             return
-        tmp = args.output.with_suffix(".partial")
+        tmp = args.output.with_name(args.output.name + ".partial")
         if args.output.exists():
             raise FileExistsError(args.output)
-        with tmp.open("xb") as out:
-            out.write(header)
-            out.writelines(chunks(f, sections["gguf"]))
-            transpose_experts(out, chunks(f, sections["experts"], 3 * plane), plane)
-            out.writelines(chunks(f, sections["engram"]))
-            if out.tell() != size:
-                raise ValueError("wrong output length")
-        tmp.rename(args.output)
+        out = tmp.open("xb")
+        try:
+            with out:
+                out.write(header)
+                out.writelines(chunks(f, sections["gguf"]))
+                transpose_experts(out, chunks(f, sections["experts"], 3 * plane), plane)
+                out.writelines(chunks(f, sections["engram"]))
+                if out.tell() != size:
+                    raise ValueError("wrong output length")
+            os.link(tmp, args.output)
+        finally:
+            tmp.unlink()
 
 
 if __name__ == "__main__":
