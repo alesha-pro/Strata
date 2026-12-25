@@ -747,7 +747,7 @@ bool EngramRowProvider::open(const std::vector<EngramTableFile>& tables_in, int 
         if (options.mode == EngramProviderMode::Nvme) {
             m.nvme.reset(new EngramNvme);
             const unsigned depth = options.max_inflight ? std::min(128u, options.max_inflight) : unsigned(n_threads);
-            if (!m.nvme->open(descs.front(), options.cache_rows, depth, error)) break;
+            if (!m.nvme->open(descs.front(), options.cache_rows, depth, options.max_inflight == 0, error)) break;
             n_threads = 1; // one FIFO planner owns the LFU, depth threads issue parallel preads
         }
         m.stop = false;

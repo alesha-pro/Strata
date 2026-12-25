@@ -609,6 +609,56 @@ void test_tree_and_pages(const std::string& dir) {
     std::remove(desc.scales_path.c_str());
 }
 
+// More than 4096 disjoint pages exercises batched native AIO, including
+// the final partial submission. Each row straddles a page boundary.
+void test_large_scatter(const std::string& dir) {
+    constexpr size_t count = 4099, width = 96;
+    const std::string path = dir + "/large-scatter";
+    std::vector<int64_t> ids;
+    std::vector<uint8_t> expected(count * width), out(expected.size());
+    for (auto& byte : expected) byte = next_byte();
+    FILE* f = std::fopen(path.c_str(), "wb");
+    CHECK(f);
+    if (!f) return;
+    bool ok = true;
+    for (size_t i = 0; i < count; ++i) {
+        const int64_t row = 40 + i * 128;
+        ids.push_back(row);
+        if (std::fseek(f, 224 + row * width, SEEK_SET) ||
+            std::fwrite(expected.data()+i*width, 1, width, f) != width) ok = false;
+    }
+    CHECK(std::fclose(f) == 0 && ok);
+    EngramTableFile desc;
+    desc.path = path;
+    desc.row_bytes = width;
+    desc.n_rows = uint64_t(ids.back()) + 1;
+    desc.offset = 224;
+    auto duplicates = ids;
+    ids.insert(ids.end(), duplicates.rbegin(), duplicates.rend());
+    for (unsigned cap : {0u, 4u}) {
+        EngramProviderOptions opts;
+        opts.mode = EngramProviderMode::Nvme;
+        opts.threads = 4;
+        opts.cache_rows = 1024;
+        opts.max_inflight = cap;
+        EngramRowProvider p;
+        std::string err;
+        CHECK(p.open({desc}, width, opts, err));
+        if (!p.is_open()) break;
+        out.resize(ids.size()*width);
+        std::fill(out.begin(), out.end(), 0);
+        CHECK(p.gather_raw(ids.data(), ids.size(), width, 43, out.data(), err));
+        CHECK(p.direct_stats()->reads == count);
+        CHECK(p.direct_stats()->bytes == 2 * count * 4096);
+        CHECK(std::equal(expected.begin(), expected.end(), out.begin()));
+        bool reverse_ok = true;
+        for (size_t i = 0; i < count; ++i)
+            reverse_ok &= std::memcmp(expected.data()+i*width, out.data()+(ids.size()-1-i)*width, width) == 0;
+        CHECK(reverse_ok);
+    }
+    std::remove(path.c_str());
+}
+
 void test_half() {
     // Exact binary16 encodings of signed zero, min E4M3 subnormal, +/-1,
     // max finite, and half-scale cases. The odd tail checks scalar conversion.
@@ -680,6 +730,7 @@ int main() {
     test_single_table(g_dir, EngramProviderMode::AsyncRam, "async_ram", EngramRowFormat::F8_E4M3, 96, true);
 #if defined(__linux__)
     test_tree_and_pages(g_dir);
+    test_large_scatter(g_dir);
     test_single_table(g_dir, EngramProviderMode::Nvme, "nvme_f8", EngramRowFormat::F8_E4M3, 96, true);
     test_single_table(g_dir, EngramProviderMode::Nvme, "nvme_q8", EngramRowFormat::Q8_0, 96, false);
 #endif

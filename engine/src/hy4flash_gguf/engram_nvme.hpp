@@ -4,6 +4,14 @@
 // keys and payloads in a separate phase. Only frequency counters can race.
 // Reads from split pages always write disjoint output byte ranges.
 #include <functional>
+#if defined(__linux__) && __has_include(<linux/aio_abi.h>)
+#include <linux/aio_abi.h>
+#include <sys/syscall.h>
+#if defined(SYS_io_setup) && defined(SYS_io_submit) && defined(SYS_io_getevents) && defined(SYS_io_destroy)
+#define STRATA_ENGRAM_NATIVE_AIO 1
+#endif
+#endif
+
 namespace strata::hy4_flash {
 
 class EngramNvme {
@@ -29,7 +37,7 @@ class EngramNvme {
     std::vector<Read> reads;
     std::vector<uint8_t> found;
     std::function<void(size_t,size_t)> task;
-    size_t limit = 0;
+    size_t limit = 0, grain = 512;
     const int64_t* ids = nullptr;
     uint8_t* dst = nullptr;
     ngram::ReaderStats stats_{};
@@ -77,16 +85,79 @@ class EngramNvme {
         ssize_t got;
         do { got = ::pread(fd, buf, hi - lo, off_t(lo)); } while (got < 0 && errno == EINTR);
         if (got < 0) { failure.store(errno); return; }
+        scatter(r, buf, got);
+    }
+    void scatter(const Read& r, const uint8_t* buf, uint64_t got) {
+        const uint64_t lo = page_at(r.begin) * page;
         for (size_t k = r.begin; k < r.end; ++k) {
             const uint32_t i = uint32_t(parts[k]);
             const uint64_t at = address(i), p = page_at(k) * page;
             const uint64_t from = std::max(at, p), to = std::min(at + stride, p + page);
             // The final physical page of an unpadded GGUF can be short.
-            if (to - lo > uint64_t(got)) { failure.store(EIO); return; }
+            if (to - lo > got) { failure.store(EIO); return; }
             std::memcpy(dst + size_t(i) * stride + (from - at), buf + (from - lo), to - from);
         }
     }
+    bool batch_enabled = false;
+#ifdef STRATA_ENGRAM_NATIVE_AIO
+    // Linux native AIO needs no library. Small requests still use pread, as
+    // does any unsubmitted suffix if the kernel cannot accept a full batch.
+    struct Queue {
+        static constexpr int depth = 8;
+        struct alignas(page) Buffer { uint8_t bytes[page * burst]; };
+        std::unique_ptr<Buffer[]> buffers;
+        aio_context_t ctx = 0;
+        ~Queue() { if (ctx) ::syscall(SYS_io_destroy, ctx); }
+        bool init() {
+            if (!buffers) {
+                buffers.reset(new (std::nothrow) Buffer[depth]);
+                if (buffers && ::syscall(SYS_io_setup, depth, &ctx) < 0) ctx = 0;
+            }
+            return ctx != 0;
+        }
+    };
+    void batch(Queue& q, size_t first, size_t end) {
+        iocb cb[Queue::depth]{};
+        iocb* list[Queue::depth];
+        io_event events[Queue::depth];
+        const size_t n = end - first;
+        for (size_t i = 0; i < n; ++i) {
+            const auto& r = reads[first + i];
+            cb[i].aio_data = i;
+            cb[i].aio_fildes = fd;
+            cb[i].aio_lio_opcode = IOCB_CMD_PREAD;
+            cb[i].aio_buf = uintptr_t(q.buffers[i].bytes);
+            cb[i].aio_offset = page_at(r.begin) * page;
+            cb[i].aio_nbytes = (page_at(r.end - 1) + 1) * page - cb[i].aio_offset;
+            list[i] = cb + i;
+        }
+        // No further submissions until all accepted buffers have been reaped.
+        const long sent = std::max(0L, ::syscall(SYS_io_submit, q.ctx, n, list));
+        for (long left = sent; left;) {
+            const long count = ::syscall(SYS_io_getevents, q.ctx, left, left, events, nullptr);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) {
+                failure.store(count < 0 ? errno : EIO);
+                ::syscall(SYS_io_destroy, q.ctx);
+                q.ctx = 0;
+                return;
+            }
+            for (long j = 0; j < count; ++j) {
+                const size_t i = events[j].data;
+                if (events[j].res < 0) failure.store(int(-events[j].res));
+                else scatter(reads[first+i], q.buffers[i].bytes, events[j].res);
+            }
+            left -= count;
+        }
+        for (size_t i = sent; i < n; ++i) execute(reads[first+i], q.buffers[i].bytes);
+    }
+
+#endif
+
     void worker() {
+#ifdef STRATA_ENGRAM_NATIVE_AIO
+        Queue q;
+#endif
         alignas(page) uint8_t buffer[page * burst];
         uint64_t seen = 0;
         std::unique_lock<std::mutex> lock(mutex);
@@ -97,11 +168,19 @@ class EngramNvme {
             lock.unlock();
             while (!failure.load(std::memory_order_relaxed)) {
                 if (task) {
-                    const size_t at = cursor.fetch_add(512, std::memory_order_relaxed);
+                    const size_t at = cursor.fetch_add(grain, std::memory_order_relaxed);
                     if (at >= limit) break;
-                    task(at, std::min(at+512, limit));
+                    task(at, std::min(at+grain, limit));
                     continue;
                 }
+#ifdef STRATA_ENGRAM_NATIVE_AIO
+                if (batch_enabled && reads.size() >= 4096 && q.init()) {
+                    const size_t i = cursor.fetch_add(Queue::depth, std::memory_order_relaxed);
+                    if (i >= reads.size()) break;
+                    batch(q, i, std::min(i + Queue::depth, reads.size()));
+                    continue;
+                }
+#endif
                 const size_t i = cursor.fetch_add(1, std::memory_order_relaxed);
                 if (i >= reads.size()) break;
                 execute(reads[i], buffer);
@@ -121,7 +200,8 @@ public:
         if (fd >= 0) ::close(fd);
     }
 
-    bool open(const EngramTableFile& d, uint64_t cache_rows, unsigned depth, std::string& err) {
+    bool open(const EngramTableFile& d, uint64_t cache_rows, unsigned depth, bool allow_batch, std::string& err) {
+        batch_enabled = allow_batch;
 #if defined(__linux__) && defined(O_DIRECT)
         fd = ::open(d.path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
         if (fd < 0) {
@@ -152,12 +232,13 @@ public:
         return true;
     }
 
-    void parallel(size_t n, const std::function<void(size_t,size_t)>& fn) {
-        if (n < 4096) { fn(0, n); return; }
+    void parallel(size_t n, const std::function<void(size_t,size_t)>& fn, size_t step = 512) {
+        if (n < 8 * step) { fn(0, n); return; }
         std::unique_lock<std::mutex> lock(mutex);
         cursor = 0;
         failure = 0;
         limit = n;
+        grain = step;
         task = fn;
         running = unsigned(threads.size());
         ++generation;
@@ -206,6 +287,7 @@ public:
         stats_.reads += reads.size();
         stats_.bytes += pages * page;
         failure = 0;
+
         if (reads.size() == 1) {
             alignas(page) uint8_t buffer[page * burst];
             execute(reads.front(), buffer);
@@ -221,6 +303,24 @@ public:
             err = "Engram NVMe read failed: " + std::string(std::strerror(failure.load()));
             return false;
         }
+        if (parts.size() > 8192) {
+            // Partition by set. Each set has exactly one writer in this phase.
+            // Keep the original order within a set, even for duplicate rows.
+            constexpr unsigned partitions = 128;
+            std::vector<uint32_t> shard[partitions];
+            for (auto part : parts) {
+                const auto i = uint32_t(part);
+                if (address(i) / page != part >> 32) continue;
+                const auto set = bucket(uint32_t(uint64_t(ids[i]) - base)) / ways;
+                shard[set % partitions].push_back(i);
+            }
+            parallel(partitions, [&](size_t a, size_t b) {
+                for (size_t slot = a; slot < b; ++slot)
+                    for (auto i : shard[slot])
+                        insert(uint32_t(uint64_t(ids[i]) - base), dst + size_t(i)*stride);
+            }, 1);
+            return true;
+        }
         for (auto part : parts) {
             const auto i = uint32_t(part);
             if (address(i) / page == part >> 32)
@@ -231,3 +331,4 @@ public:
     ngram::ReaderStats& stats() { return stats_; }
 };
 } // namespace strata::hy4_flash
+#undef STRATA_ENGRAM_NATIVE_AIO
