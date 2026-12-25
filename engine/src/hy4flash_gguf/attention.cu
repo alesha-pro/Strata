@@ -1,4 +1,5 @@
 // Gated MLA for hy4-flash.
+#include "profile.hpp"
 #include "strata/hy4flash_gguf/attention.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/hy4flash_gguf/window.hpp"
@@ -2865,6 +2866,8 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     const bool use_fused_router = own::fused_router_enabled() && w.router_fused_scratch != nullptr &&
                                   cur_im.mc == nullptr && n_tok >= 1 && n_tok <= 8 &&
                                   own::router_sigmoid_supported(n_expert, k);
+    if (profile::active) profile::start("router", stream, 2. * n_embd * n_tok * n_expert,
+                                         4ull * n_embd * n_expert);
     if (use_fused_router) {
         const bool map_here = resident && w.resident_slot_of != nullptr && slots != nullptr;
         own::router_gemv_top16_fused(w.gate_inp, cur, w.exp_probs_b,
@@ -2880,6 +2883,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
                    w.gate_inp, cur, logits, n_embd, n_expert, n_tok);
         own::router_sigmoid(logits, w.exp_probs_b, ids, rw, n_expert, k, n_tok, routed_scale, stream);
     }
+    if (profile::active) profile::stop(stream);
     if (w.hooks && w.hooks->cache)
         w.hooks->cache->routed({w.block, w.position, n_tok, n_embd, n_expert, k, cur, ids, rw, stream});
     // Async uses only preallocated resources, with a later fork after the routing doorbell.
@@ -2942,6 +2946,8 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
             w.async_group->mailbox, routed_in, w.async_group->cpu_input, expert_dim);
         }
 
+    if (profile::active && !smart_window && !w.team)
+        profile::start("moe_gemm_gpu", stream, 6. * expert_dim * expert_ff * k * n_tok);
     // Group the chunk's routed rows by expert before running MMQ.
     bool batched = false;
     if (w.team) {
@@ -3486,6 +3492,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     }  // !staged_batched: the per-token path
     }  // !batched
 
+    if (profile::active && !smart_window && !w.team) profile::stop(stream);
     // ---- back to full width, applied ONCE to the sum
     const MatIn lat = mat_stage(cur_in.mc, latent, q8, expert_dim, n_tok, stream, kSiteRoutedUp);
     capture_probe(stream, "the expert path (loop or stripes) + combine");

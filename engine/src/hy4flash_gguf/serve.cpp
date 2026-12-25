@@ -1,5 +1,6 @@
 // src/hy4flash_gguf/serve.cpp - see include/strata/hy4flash_gguf/serve.hpp.
 #include "peer_prompt.hpp"
+#include "profile.hpp"
 #include "strata/hy4flash_gguf/serve.hpp"
 #include "strata/hy4flash_gguf/conversation_cache.hpp"
 #include "strata/hy4flash_gguf/smart_cache.hpp"
@@ -670,6 +671,7 @@ int serve_loop(const ServeState& s) {
         if (failed) { if(quit)return 0; continue; }
 
         const double total_ms = ms_since(t_prompt);
+        if (profile::active) profile::flush();
         // The common server reads accepted/offered/reused from the same DONE
         // fields for every model. Speculative tokens are emitted only after verification.
         std::printf("DONE %d %d %.1f %.1f %s %ld %ld %zu\n", produced, (int) ids.size(), prompt_ms,

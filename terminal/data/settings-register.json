@@ -17082,6 +17082,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY41_PROFILE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/profile.cpp",
+     "line": 53,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "hy4flash_gguf",
+   "note": "Record Hy4 CUDA stage timings. The command-line file path overrides the default hy41-profile.json.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY41_TRACE_DIR",
    "backends": [
     "cuda-hip"

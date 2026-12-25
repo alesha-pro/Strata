@@ -1,3 +1,4 @@
+#include "profile.hpp"
 // The trunk graph owns slot visibility. A CPU worker services the current
 // misses and one independent DMA worker per GPU fills spare slots for later
 // requests. None of them calls a CUDA API from a graph host callback.
@@ -481,6 +482,7 @@ struct SmartExpertCache::Impl {
                 if (!cpu.compute_masked(l.host.fmt,l.host.plane,f.ids,f.weights,host->masks,
                                         nt,f.input,host->partial,why,&jobs)) throw std::runtime_error(why);
                 ns=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-t).count();
+                profile::host_compute(ns, nt);
             }
             {
                 std::lock_guard<std::mutex> guard(mutex);
@@ -526,9 +528,15 @@ void SmartExpertCache::run(int b, const float* x, const int32_t* ids, const floa
     auto* work=a.primary.work;
     auto* mail=a.primary.mail;
     publish<<<1,256,0,s>>>(mail,b,l.peer,a.map+b*experts,work->index,ids,weights,x,nt);
+    if (profile::active && !l.peer) profile::start("moe_gemm_gpu", s);
     if (!l.peer)
         hot(l.gpu,fmt.gu_type,fmt.d_type,fmt.swiglu_clamp,work,x,ids,work->index,parts,nt,s);
+    if (profile::active) {
+        if (!l.peer) profile::stop(s);
+        profile::start("moe_wait", s);
+    }
     wait_results<<<1,32,0,s>>>(mail,l.peer);
+    if (profile::active) profile::stop(s);
     merge<false><<<nt*width/256,256,0,s>>>(mail,l.peer,work->index,parts,weights,latent);
     cuda_ok(cudaPeekAtLastError());
 }

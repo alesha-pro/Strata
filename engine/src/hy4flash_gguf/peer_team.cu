@@ -1,3 +1,4 @@
+#include "profile.hpp"
 // SPDX-License-Identifier: MIT
 // Single host scheduler, one compute stream per CUDA rank. The trunk remains
 // on visible device 0. Only projections and routed experts leave that device.
@@ -586,6 +587,8 @@ template<int R> class Group final : public Team {
         const bool whole_pass = capture == cudaStreamCaptureStatusActive;
         if (prompt) fork(main);
         else {
+            if (profile::active)
+                profile::start("p2p_exchange", main, 0, 4ull * m * (dim * 2 + picks * 2) * (R-1));
             publish<R><<<(m*dim/4+255)/256,256,0,main>>>(inputs,x,ids,weights,m);
             // All ranks must participate in the same DAG. Capturing local
             // graph launches would leave other devices outside the replay.
@@ -639,6 +642,8 @@ template<int R> class Group final : public Team {
                 own::moe_combine_multi(r.parts, r.weights, nullptr, dma[g].x, dim, picks, m, s);
                 if (!prompt) reduce();
             };
+            if (profile::active && !g && (prompt || whole_pass))
+                profile::start("moe_gemm_gpu", s);
             if (prompt || whole_pass) product();
             else {
                 // Only stable per-rank inputs, slots and workspaces are captured.
@@ -660,6 +665,12 @@ template<int R> class Group final : public Team {
                     r.graphs.push_back(exec);
                 }
             }
+            if (profile::active && !g && (prompt || whole_pass))
+                profile::stop(s);
+        }
+        if (profile::active && prompt) {
+            select(0);
+            profile::start("p2p_exchange", a[0].stream, 0, 4ull * m * dim * (R-1));
         }
 #ifdef STRATA_HY41_SM86_MOE
         if (prompt && use_sm86(b.layer) && m >= sm86::mma_min_tokens()) grouped_rows += m;
@@ -695,6 +706,7 @@ template<int R> class Group final : public Team {
         // so all input reads have completed. Other ranks finish on their own
         // streams before reusing scratch. DMA prefill needs the explicit join.
         if (prompt || whole_pass) join(main);
+        if (profile::active) profile::stop(prompt ? a[0].stream : main);
         check(cudaMemcpyAsync(latent, dma[0].x, m*dim*4, cudaMemcpyDeviceToDevice, main), "EP result");
         if (add) add_cpu<<<(m*dim+255)/256,256,0,main>>>(latent, cpu_dev, m*dim);
 #ifdef STRATA_HY41_SM86_MOE

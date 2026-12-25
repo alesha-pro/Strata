@@ -33,7 +33,7 @@ if(STRATA_CPU_X86)
   endif()
 endif()
 target_link_libraries(strata_hy4_flash_cpu PUBLIC strata_kernels_cpu)
-add_library(strata_hy4_flash STATIC src/hy4flash_gguf/cpu_experts.cpp src/hy4flash_gguf/engine.cpp src/hy4flash_gguf/geometry.cpp src/hy4flash_gguf/ihc.cu
+add_library(strata_hy4_flash STATIC src/hy4flash_gguf/cpu_experts.cpp src/hy4flash_gguf/engine.cpp src/hy4flash_gguf/profile.cpp src/hy4flash_gguf/geometry.cpp src/hy4flash_gguf/ihc.cu
                                   src/hy4flash_gguf/engram.cpp src/hy4flash_gguf/attention.cu
                                   src/hy4flash_gguf/engram_layer.cu src/hy4flash_gguf/mat.cu src/hy4flash_gguf/head.cu
                                   src/hy4flash_gguf/engram_io.cpp

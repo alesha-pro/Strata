@@ -1,3 +1,4 @@
+#include "profile.hpp"
 #include "strata/hy4flash_gguf/dfly.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
@@ -1014,6 +1015,8 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
             }
         }
     };
+    profile::Pass profile_pass(k);
+    if (profile::active) profile::start("dfly_propose", s);
     if (!graph) {
         enqueue();
     } else {
@@ -1041,6 +1044,7 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         }
         check(cudaGraphLaunch(entry.exec, s), "launch DFly graph");
     }
+    if (profile::active) profile::stop(s);
 #ifdef STRATA_HY41_SM86_MOE
     if (head.shadow)
         check(cudaMemcpyAsync(exact_ids.data(), head.reference, k * sizeof(int), cudaMemcpyDeviceToHost, s), "audit copy");

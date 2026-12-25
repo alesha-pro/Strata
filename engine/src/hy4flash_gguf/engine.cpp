@@ -1,4 +1,5 @@
 // hy4-flash model loading, inference and verification benchmarks.
+#include "profile.hpp"
 #include "strata/hy4flash_gguf/engine.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
@@ -657,6 +658,13 @@ int run_impl(int argc, char** argv) {
         }
     }
 
+    const char* profile_path = flag_value(argc, argv, "--hy41-profile-json");
+    if (has_flag(argc, argv, "--hy41-profile-json") &&
+        (!profile_path || !*profile_path || profile_path[0] == '-')) {
+        std::fprintf(stderr, "--hy41-profile-json needs a path\n");
+        return 2;
+    }
+    profile::Session measurements(profile_path);
     ForwardOptions fo{};
     fo.resident_experts = has_flag(argc, argv, "--resident-experts");
     if (has_flag(argc, argv, "--expert-host") || std::getenv("STRATA_HY4_FLASH_EXPERT_HOST_GIB")) {

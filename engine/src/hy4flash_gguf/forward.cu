@@ -1,4 +1,5 @@
 #include "peer_prompt.hpp"
+#include "profile.hpp"
 #include "pgemm/prompt_gemm.hpp"
 #include "expert_major.hpp"
 #include "prefill_profile.hpp"
@@ -4388,7 +4389,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 if (tokens.size() > 65536) { err="expert-major: split prompts at 65536 tokens";return false; }
                 lm.super = block;
                 const char* timing = std::getenv("STRATA_HY4_FLASH_PREFILL_PROFILE");
-                if (timing && std::atoi(timing)) lm.super.profile = &profile;
+                if (profile::active || (timing && std::atoi(timing))) lm.super.profile = &profile;
                 lm.super_bytes = lm.super.layout();
                 lm.state_device = true;
             }
@@ -4471,6 +4472,12 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                          "cold=%zu weight_h2d=%zu arena=%zu dsa_h2d=%zu\n", lm.super.tokens,chunk,expert_major_width(),
                          lm.active,lm.cold,lm.h2d,lm.super_bytes,lm.dsa_h2d);
             if (lm.super.profile) {
+                if (profile::active) {
+                    profile::add("moe_pack_dma", lm.super.tokens, profile.h2d.ms() * 1000., lm.h2d, 0, profile.h2d.marks.size()/2);
+                    profile::add("moe_gemm_gpu", lm.super.tokens, profile.experts.ms() * 1000., 0,
+                                 6. * lm.super.tokens * g.top_k * g.expert_dim * g.expert_ff * (nb - 1),
+                                 profile.experts.marks.size()/2);
+                }
                 const double copy_ms = profile.h2d.ms();
                 std::fprintf(stderr, "HY4_FLASH_PREFILL_PROFILE tokens=%d h2d_ms=%.3f h2d_GBs=%.3f "
                              "host_gather_ms=%.3f expert_gemm_ms=%.3f attention_index_ms=%.3f "
@@ -4599,6 +4606,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         return false;
     }
     const int nt = (int) tokens.size();
+    profile::Pass profile_pass(nt);
     if (nt <= 0) {
         err = "forward_prefill: no tokens";
         return false;
@@ -5942,6 +5950,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             err = "forward_prefill: token graph begin capture failed";
             return false;
         }
+        if (profile::active) profile::recording();
         token_capture_guard.active = true;
     }
     // The requested epoch is read BEFORE launch, never inferred from a temporarily idle worker.
@@ -6064,10 +6073,12 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             ew.lookup_norm = e_ln.as<float>();
             ew.pre_gamma = e_pg.as<float>();
             ew.hc_scale = e_hs.as<float>();
+            if (profile::active) profile::start("engram", stream, 0, 4ull * nt * head_dim * columns);
             engram_layer(state.as<float>(), d_rows.as<float>(), d_valid.as<float>(), ew, n_embd, hc, head_dim,
                          columns, nt, next.as<float>(), e_sc.p, stream, mc);
             // The stream orders the kernels across the host pointer swap.
             std::swap(state, next);
+            if (profile::active) profile::stop(stream);
             if (pt != nullptr) {
                 cudaStreamSynchronize(stream);
                 tick(pt->engram_gpu, t_eg);
@@ -6192,6 +6203,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             return false;
         }
         if (!replay) {
+        if (profile::active) {
+            if (capturing) profile::recording();
+            profile::start("ihc_pre", stream, 0, 4ull * n_embd * hc * nt);
+        }
         S cur_q8 = sc_pool.get(Scratch::kCurQ8, own::act_size(n_embd, nt));
         if (own::fused_glue_enabled()) {
             if (!consume_transition(hcfn, hcs, hcb, anorm, cur_q8.p)) {
@@ -6213,6 +6228,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // The pair this half's projections read `reduced` through: the Q8_1 above, plus the FP16 image on a
         // prompt chunk.
         const MatIn cur_in = mat_staged(mc, reduced.as<float>(), cur_q8.p, n_embd, nt, stream);
+        if (profile::active) profile::stop(stream);
         probe("hc_pre + norm + stage");
 
         S p_sc = sc_pool.get(Scratch::kProjSc,
@@ -6315,6 +6331,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         // wq_a, wkv_a_mqa and the attention gate all read the same `reduced`, which nothing between them
         // writes, so the one Q8 made with the norm above serves all three.
+        if (profile::active) {
+            const double weights = 1. * n_embd * (q_lora + kv_lora + n_rot) +
+                                   1. * n_head * (q_lora * qk_head + nope * kv_lora);
+            profile::start("qkv_a_proj", stream, 2. * nt * weights);
+        }
         MlaProjected pj{};
         if (profile) profile->project.mark(stream);
         mla_project(reduced.as<float>(), qa.p, qa.type, qan.as<float>(), qb.p, qb.type, kvm.p, kvm.type,
@@ -6334,6 +6355,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                        stream);
         }
         if (profile) profile->project.mark(stream);
+        if (profile::active) profile::stop(stream);
         probe("mla_absorb");
         // With a cache: append this chunk's rows, then attend over everything cached. Without: the chunk
         // attends itself.
@@ -6376,12 +6398,14 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 iw.k_norm = ix_kn.as<float>();
                 iw.compressor_norm = ix_cn.as<float>();
                 iw.ape = ix_ape.as<float>();
+                if (profile::active) profile::start("dsa_indexer", stream);
                 indexer_select(*wk.idx, ilayer, iw, plan, cur_in.q8, reduced.as<float>(), pj.q_resid_q8,
                                pj.q_resid, mc, n_embd, q_lora, g.idx_heads, n_rot, nt, base_pos,
                                d_pos.as<int32_t>(), rope_base, rms_eps, ix_sel.as<int32_t>(), ix_sc.p,
                                stream, opt.picture ? opt.picture->rope : ImageRope{},
                                opt.dfly != nullptr && opt.dfly->mode == DflyCapture::Mode::verify_window
                                    ? (float*) opt.dfly->vg[(std::size_t) ilayer] : nullptr);
+                if (profile::active) profile::stop(stream);
                 if (opt.dfly != nullptr && plan.engaged) {
                     // The selection buffer is shared by every sparse block and the next one overwrites it,
                     // so a block the drafter reads is copied out NOW, same stream, before that.
@@ -6426,6 +6450,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         const int32_t* attn_sel = sel;
         const int32_t* attn_kv_pos = kv_pos;
         if (opt.cache != nullptr) {
+            if (profile::active && !sliding) profile::start("dsa_gather", stream);
             KvAttnView kv_view{};
             if (!kv_cache_prepare_attn(*opt.cache, il, nt, pq_merged ? (base_pos + nt) : n_kv,
                                        attn_d_n_kv,
@@ -6516,6 +6541,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     kv_view.kv_pos_linear = true;
                 }
             }
+            if (profile::active && !sliding) profile::stop(stream);
             keys = kv_view.kv_cmpr;
             keys_pe = kv_view.k_pe;
             attn_sel = kv_view.sel;
@@ -6528,6 +6554,13 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 attn_d_n_kv = nullptr;
                 attn_kv_pos = nullptr;
             }
+        }
+        if (profile::active) {
+            const int span = sliding ? window : (n_sel > 0 ? n_sel : base_pos + nt);
+            double pairs = 0;
+            for (int i = 0; i < nt; ++i) pairs += std::min(base_pos + i + 1, span);
+            profile::start(sliding ? "swa_attn" : "mla_attn", stream,
+                           2. * n_head * (pairs * (2 * kv_lora + n_rot) + 1. * nt * kv_lora * v_head));
         }
         if (pq_merged) {
             // Every query's own count comes from pq_meta; n_kv is the largest of them.
@@ -6557,6 +6590,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                           attn_ring_mask, attn_kv_pos_linear, attn_sel_is_slots);
         }
         if (profile) profile->core.mark(stream);
+        if (profile::active) profile::stop(stream);
         probe("mla_attention");
         // Optionally compare per-query intermediate attention values against a reference.
         static const bool pq_check = [] {
@@ -6610,10 +6644,15 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             opt.on_attn(il, kqv.as<float>(), opt.user);
         }
         if (profile) profile->out.mark(stream);
+        if (profile::active) profile::start("wv_b_wo", stream, 4. * n_embd * n_head * v_head * nt);
         mla_output(kqv.as<float>(), reduced.as<float>(), agate.p, agate.type, wo.p, wo.type, pan.as<float>(), n_embd,
                    v_head * n_head, nt, rms_eps, attn_out.as<float>(), o_sc.p, stream, cur_in, gate_join, wk.team.get(), il);
         if (profile) profile->out.mark(stream);
         probe("mla_output");
+        if (profile::active) {
+            profile::stop(stream);
+            profile::start("ihc_post", stream, 0, 8ull * n_embd * nt * hc);
+        }
         // The residual is the state the block RECEIVED - after Engram, where there is one.
         if (transition && !partial_attn_graph) {
             pending_y = attn_out.as<float>();
@@ -6630,6 +6669,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     stream);
             hc_pre_staged = false;
         }
+        if (profile::active) profile::stop(stream);
         probe("hc_post (end of the attention half)");
         }  // !replay
         // Partial residency: only the pure-GPU attention half is captured. Host expert planning and
@@ -6657,6 +6697,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     std::fprintf(stderr, "CAUSAL_PARTIAL_GRAPH layer=%d nodes=%zu captured\n", il, nodes);
                 }
             }
+            if (profile::active) profile::launch(graph, capturing);
             if (cudaGraphLaunch(graph, stream) != cudaSuccess) {
                 err = "forward_prefill: partial attention graph launch failed at block " + std::to_string(il);
                 return false;
@@ -6686,6 +6727,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         W hcfb = take(gg, rs, budget, blk(il) + "hc_ffn_base.weight");
         W fnorm = take(gg, rs, budget, blk(il) + "ffn_norm.weight");
         W pfn = take(gg, rs, budget, blk(il) + "post_ffw_norm.weight");
+        if (profile::active) profile::start("ihc_pre", stream, 0, 4ull * n_embd * hc * nt);
         S f_cur_q8 = sc_pool.get(Scratch::kCurQ8, own::act_size(n_embd, nt));
         if (own::fused_glue_enabled()) {
             if (!consume_transition(hcffn, hcfs, hcfb, fnorm, f_cur_q8.p)) {
@@ -6706,6 +6748,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // The pair this half's projections read `reduced` through - the router, the shared expert and the
         // experts' down-projection all take it.
         const MatIn f_cur_in = mat_staged(mc, reduced.as<float>(), f_cur_q8.p, n_embd, nt, stream);
+        if (profile::active) profile::stop(stream);
         if (slices.expert_net && !slices.complete && (async_decode || window_decode)) {
             const uint32_t var = slices.expert_net->header().variant;
             if (il == 0 && (var == static_cast<uint32_t>(strata::moe::PredictorVariant::SpecDecUnion) ||
@@ -7143,6 +7186,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                     !opt.teacher_state && (il + 1 < end_layer) &&
                                     g.layers[(std::size_t) (il + 1)].engram_table < 0 &&
                                     hc <= 16 && ((n_embd * hc) % 32) == 0;
+        if (profile::active && !pending_experts) profile::start("ihc_post", stream, 0, 8ull * n_embd * hc * nt);
         if (pending_experts) { std::swap(state, next); hc_pre_staged = false; }
         else if (stage_next_blk && transition) {
             pending_y = ffn_out.as<float>();
@@ -7159,6 +7203,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     stream);
             hc_pre_staged = false;
         }
+        if (profile::active && !pending_experts) profile::stop(stream);
         probe("the MoE hc_post - the whole block");
         }  // !replay
         if (capturing && !partial_attn_graph) {
@@ -7181,6 +7226,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         // Capture RECORDS rather than runs, so the launch is what executes this block - on the pass that
         // captured it as much as on every pass after.
+        if (profile::active && can_capture && !partial_attn_graph) profile::launch(graph, capturing);
         if (can_capture && !partial_attn_graph && cudaGraphLaunch(graph, stream) != cudaSuccess) {
             err = "forward_prefill: graph launch failed at block " + std::to_string(il);
             return false;
@@ -7300,6 +7346,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         // The LAST row only, when that is all the caller reads: `state` is [n_embd, hc, n_tok] with token
         // t at `t * n_embd * hc`, so the final token's slice is a pointer offset and nothing else changes.
+        if (profile::active) profile::start("lm_head", stream,
+            active_head_screen ? 0. : 2. * logit_rows * n_embd * vocab,
+            active_head_screen || !logit_rows ? 0 : tensor_payload_bytes(*gg.info("output.weight")));
         output_head(state.as<float>() + (std::size_t) (nt - head_rows) * n_embd * hc, hfn.p, hfn.type,
                     hcs.as<float>(), hcb.as<float>(), on.as<float>(), ow.p, ow.type, n_embd, hc, vocab,
                     head_rows, rms_eps, hc_eps, logit_rows ? d_logits.as<float>() : nullptr, sc.p,
@@ -7308,6 +7357,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     opt.dfly == nullptr ? 0
                         : (opt.dfly->mode == DflyCapture::Mode::prefill_tail ? 1 : nt),
                     active_head_screen, head_screen_topk);
+        if (profile::active) profile::stop(stream);
     }
     }
     } // !token_replay: recording includes the original head and original shared-stream joins
@@ -7383,6 +7433,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                      std::chrono::duration<double, std::milli>(instantiate_end-instantiate_start).count());
     }
     if (token_capturing || token_replay) {
+        if (profile::active) profile::launch(whole_entry ? whole_entry->exec : pass_graph, token_capturing);
         if (cudaGraphLaunch(whole_entry ? whole_entry->exec : pass_graph, stream) != cudaSuccess) {
             err = "forward_prefill: token graph launch failed";
             return false;
