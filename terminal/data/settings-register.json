@@ -10674,6 +10674,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GDN_AB_1W",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 1575,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "47e1228c2a",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "47e1228c2a",
+   "last_date": "2026-12-06",
+   "status": "rollback",
+   "owner": "kernels/cuda",
+   "note": "Set 0 to disable the one-warp GDN verification path.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GDN_BV8",
    "backends": [
     "cuda-hip"
@@ -11611,6 +11644,39 @@
    "status": "default",
    "owner": "kernels/cuda",
    "note": "[reviewed] On by default for gfx1151, gfx12 (=1), and sm_120 wide builds (kVerifyMaxT >= 16, split_min_t = 16 in verify_kernels.cu); opt-in elsewhere; env var overrides.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GDN_STATE_ROUND",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 339,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "aa2c466206",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "aa2c466206",
+   "last_date": "2026-12-06",
+   "status": "research",
+   "owner": "kernels/cuda",
+   "note": "Probe FP16 or BF16 rounding of GDN state during verification.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -16707,6 +16773,121 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY41_ENGRAM_SCALES",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/engine.cpp",
+     "line": 658,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/HY41_PORT.md:37",
+    "docs/HY41_PORT.md:61",
+    "docs/HY41_PORT.md:129"
+   ],
+   "first_commit": "eb459613c6",
+   "first_date": "2026-12-25",
+   "since": null,
+   "last_commit": "eb459613c6",
+   "last_date": "2026-12-25",
+   "status": "opt-in",
+   "owner": "hy4flash_gguf",
+   "note": "BF16 row scale file for direct Maya FP8 Engram. The command line takes precedence.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY41_ENGRAM_SHARD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 3989,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/include/strata/hy4flash_gguf/model_file.hpp",
+     "line": 17,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/HY41_PORT.md:28",
+    "docs/HY41_PORT.md:60",
+    "docs/HY41_PORT.md:129"
+   ],
+   "first_commit": "7e25b2379c",
+   "first_date": "2026-12-25",
+   "since": null,
+   "last_commit": "7e25b2379c",
+   "last_date": "2026-12-25",
+   "status": "opt-in",
+   "owner": "hy4flash_gguf",
+   "note": "Override the path to the second GGUF shard for direct Hy4.1 loading.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY41_TRACE_DIR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/engine.cpp",
+     "line": 795,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/HY41_PORT.md:144"
+   ],
+   "first_commit": "7ee6943602",
+   "first_date": "2026-12-25",
+   "since": null,
+   "last_commit": "7ee6943602",
+   "last_date": "2026-12-25",
+   "status": "research",
+   "owner": "hy4flash_gguf",
+   "note": "Write teacher-forced top-16 selections and normalized FP16 router inputs to an empty directory.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY4_FLASH_ASYNC_COMPACT_MISS",
    "backends": [
     "cuda-hip"
@@ -18191,6 +18372,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY4_FLASH_DFLY_PROPOSAL_GRAPH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/dfly.cu",
+     "line": 743,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2112d1bd2d",
+   "first_date": "2026-12-25",
+   "since": null,
+   "last_commit": "2112d1bd2d",
+   "last_date": "2026-12-25",
+   "status": "opt-in",
+   "owner": "hy4flash_gguf",
+   "note": "Capture DFly2.1 proposals in CUDA graphs.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY4_FLASH_ENGRAM_IO",
    "backends": [
     "cuda-hip"
@@ -18228,6 +18442,39 @@
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_ENGRAM_PROVIDER",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/engram_provider.cpp",
+     "line": 489,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "50609d1fb1",
+   "first_date": "2026-12-25",
+   "since": null,
+   "last_commit": "50609d1fb1",
+   "last_date": "2026-12-25",
+   "status": "opt-in",
+   "owner": "hy4flash_gguf",
+   "note": "Select ram or direct for the Engram row provider.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -19392,6 +19639,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY4_FLASH_PREFILL_EXPERT_MAJOR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 200,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/HY41_PORT.md:143"
+   ],
+   "first_commit": "f62db77819",
+   "first_date": "2026-12-25",
+   "since": null,
+   "last_commit": "f62db77819",
+   "last_date": "2026-12-25",
+   "status": "opt-in",
+   "owner": "hy4flash_gguf",
+   "note": "Batch prompt expert work across fixed attention tiles.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY4_FLASH_PREFILL_GROUP_ROWS",
    "backends": [
     "cuda-hip"
@@ -20177,6 +20459,39 @@
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_SUFFIX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/dfly_loop.cpp",
+     "line": 196,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2112d1bd2d",
+   "first_date": "2026-12-25",
+   "since": null,
+   "last_commit": "2112d1bd2d",
+   "last_date": "2026-12-25",
+   "status": "opt-in",
+   "owner": "hy4flash_gguf",
+   "note": "Allow the DFly loop to propose matching suffixes from the prompt.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -42601,6 +42916,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MMVQ_IL_861",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 4446,
+     "backend": "cuda-hip",
+     "fn": "il_env_on"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2d939b300a",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "2d939b300a",
+   "last_date": "2026-12-06",
+   "status": "rollback",
+   "owner": "kernels/cuda",
+   "note": "Set 0 to fall back to the base sm_86 interleaved row count.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MMVQ_IL_89",
    "backends": [
     "cuda-hip"
@@ -59716,6 +60064,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q8_HOIST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 1631,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2d939b300a",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "2d939b300a",
+   "last_date": "2026-12-06",
+   "status": "rollback",
+   "owner": "kernels/cuda",
+   "note": "Set 0 to disable Q8 weight hoisting in native matrix-vector products.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q8_INPLACE",
    "backends": [
     "cuda-hip"
@@ -72717,6 +73098,39 @@
    "status": "opt-in",
    "owner": "core",
    "note": "[auto] documented for users (docs/DETAILS.md:1541), 1 more",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_W2_3090",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/w2_3090.cuh",
+     "line": 10,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "20",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c622c5a189",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "c622c5a189",
+   "last_date": "2026-12-06",
+   "status": "rollback",
+   "owner": "kernels/cuda",
+   "note": "The RTX 3090 kernel mask defaults to 20. Set 0 to disable it.",
    "retire_after": "",
    "retired_in": ""
   },
