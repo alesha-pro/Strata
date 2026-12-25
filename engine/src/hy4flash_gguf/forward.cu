@@ -7046,7 +7046,12 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             // backing for every query and every group of heads. The recent
             // ring is a complete linear prefix until its first wrap. After
             // that, materialize a single layer, shared by all its queries.
-            if (wk.team && opt.cache->is_dsa_tiered(il) && !kv_view.gathered &&
+            // The combined expert-major layout reserves a compact KV image
+            // even for EP. Do not allocate a second image for the same tile.
+            const bool grouped_kv = collecting_experts() && !kv_view.gathered &&
+                g_layer_major->super.tile <= opt.cache->dsa_recent_slots &&
+                opt.cache->is_dsa_tiered(il);
+            if (wk.team && !grouped_kv && opt.cache->is_dsa_tiered(il) && !kv_view.gathered &&
                 nt > kWindowTokens && !opt.exact_columns && !token_capturing) {
                 static const bool stage = [] {
                     const char* v = std::getenv("STRATA_HY4_FLASH_EP_DSA_STAGE");
@@ -7146,7 +7151,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             // During attention, the routed FP32 output arena is dead until the
             // last tile of this layer. Stage one layer there so sparse MMA
             // never rereads selected keys over PCIe for each query and head.
-            if (collecting_experts() && !wk.team && opt.cache->is_dsa_tiered(il)) {
+            if (grouped_kv) {
                 auto& lm = *g_layer_major;
                 const auto& c = *opt.cache;
                 const auto lat = kv_cache_lat_row_bytes(kv_lora, keys_format);
