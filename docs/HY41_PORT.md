@@ -190,3 +190,30 @@ python3 tools/hy4_flash/hy41_smoke.py --model "$TRUNK" --engram-shard "$TABLE" \
 The engine includes the first sampled token in prompt time. The script
 counts the remaining output IDs over the reported decode time. This is a
 short diagnostic with one code prompt, separate from a throughput suite.
+
+### Verifier graphs and live cache
+
+To compare eager and graph execution, run the same DFly command twice with
+`STRATA_HY4_FLASH_DFLY_GRAPH=0` and then `=1`. Keep the GPU, weights,
+prompt IDs, worker count and cache profile fixed. Use `--draft-max 7` for
+one anchor plus up to seven proposals. `HY4_FLASH_DFLY_WIDTH` separates
+the first eager pass, the first launch including capture, and later
+replays for each width. A partially resident peer team replays attention
+per layer and services expert misses outside those graphs. Look for
+`HY4_FLASH_EP_ATTN_GRAPH` on that path.
+
+For one GPU, enable `STRATA_HY4_FLASH_SMART_CACHE=1` and
+`STRATA_HY4_FLASH_WINDOW_GRAPH=1`, or choose `STRATA_HY41_HYBRID=1`
+with the native sm86 build. The Smart cache reports the actual arena in
+`HY4_FLASH_SMART_BUDGET`. With `STRATA_HY4_EXPERTNET_PATH` set, the
+predictor breaks ties among equally frequent routed misses. Only the
+Smart worker submits those transfers. `HY4_FLASH_SMART_HINTS` counts
+layers with a prediction and moves matching one, including matches that
+would also have happened without the predictor.
+
+The line protocol accepts `dfly_max=1` through the startup maximum
+and `dfly_window=fixed` or `dfly_window=confidence` on each `GEN`.
+For live cost estimates use the confidence window and set
+`STRATA_HY4_FLASH_DFLY_GATE=live=1,p_min=0.25`. Successive requests
+can reuse hot experts even with `cache_prompt=0`. Restart the process
+for independent cold measurements.

@@ -3320,7 +3320,11 @@ struct DenseResidency::Work {
     }
     // One entry per (width, engaged). All entries use the persistent scratch and are invalidated
     // together when any captured allocation changes. A real eager pass warms each new width first.
-    struct VerifyGraph { cudaGraphExec_t exec = nullptr; bool warm = false, replay_reported = false; };
+    struct VerifyGraph {
+        cudaGraphExec_t exec = nullptr;
+        std::vector<cudaGraphExec_t> attention;
+        bool warm = false, replay_reported = false;
+    };
     std::array<VerifyGraph, (DflyDrafter::kMaxK + 1) * 2> verify_graphs{};
     uint64_t verify_scratch_generation = 0;
     std::vector<const void*> verify_addresses;
@@ -3328,6 +3332,7 @@ struct DenseResidency::Work {
     void invalidate_verify_graphs() {
         for (auto& g : verify_graphs) {
             if (g.exec) cudaGraphExecDestroy(g.exec);
+            for (auto layer : g.attention) if (layer) cudaGraphExecDestroy(layer);
             g = {};
         }
     }
@@ -4325,10 +4330,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         err = "Hy4.1 CPU reference requires eager full-host mode without async or layer-major prefill";
         return false;
     }
-    // Peer capture is safe only with a complete tier. A partial tier
-    // synchronizes its CPU miss join on each block. Require an explicit
-    // DFly graph request to opt in to cross-device stream capture.
-    const bool peer_verify = wk.team && res && res->peer_full &&
+    // A partially resident peer tier needs a host join at every MoE layer.
+    // Stop those graphs at attention and execute the live split every pass.
+    const bool peer_verify = wk.team && res &&
                              std::getenv("STRATA_HY4_FLASH_DFLY_GRAPH") != nullptr;
     const bool verify_prepare = (!wk.team || peer_verify) && !observe_routes && dfly_graph_option && graphs_enabled() && opt.exact_columns &&
         opt.dfly != nullptr && opt.dfly->mode == DflyCapture::Mode::verify_window && nt >= 1 && nt <= DflyDrafter::kMaxK + 1 && nt <= opt.dfly->capacity_rows &&
@@ -5601,7 +5605,12 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         verify_entry = &wk.verify_graphs[(nt - 1) * 2 + (idx_engaged ? 1 : 0)];
     }
-    DenseResidency::Work::VerifyGraph* whole_entry = persistent_entry ? persistent_entry : verify_entry;
+    const bool segmented = verify_entry && peer_verify && !res->peer_full;
+    if (segmented) verify_entry->attention.resize(n_blocks,nullptr);
+    const bool segment = segmented && verify_entry->warm;
+    const bool segment_replay = segment && std::all_of(verify_entry->attention.begin(), verify_entry->attention.end(),
+                                                       [](cudaGraphExec_t layer) { return layer != nullptr; });
+    DenseResidency::Work::VerifyGraph* whole_entry = persistent_entry ? persistent_entry : segmented ? nullptr : verify_entry;
     const bool verify_replay = whole_entry && whole_entry->exec;
     const bool verify_capturing = whole_entry && whole_entry->warm && !verify_replay;
     const bool token_replay = (token_path && pass_graph != nullptr) || verify_replay;
@@ -5823,11 +5832,12 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             const char* v = std::getenv("STRATA_HY4_FLASH_CAPTURE_PROBE");
             return v != nullptr && std::atoi(v) != 0;
         }();
-        const bool partial_attn_graph = can_capture &&
-            ((!wk.slices.complete && !async_decode) || (spec_capture && capture_attn_only));
-        cudaGraphExec_t graph = can_capture ? wk.attn_graph[(std::size_t) il] : nullptr;
+        const bool partial_attn_graph = segment || (can_capture &&
+            ((!wk.slices.complete && !async_decode) || (spec_capture && capture_attn_only)));
+        cudaGraphExec_t graph = segment ? verify_entry->attention[il] :
+                                can_capture ? wk.attn_graph[(std::size_t) il] : nullptr;
         const bool replay = graph != nullptr;
-        const bool capturing = can_capture && !replay;
+        const bool capturing = (can_capture || segment) && !replay;
         auto probe = [&](const char* where) {
             if (!capture_probe || !capturing) return;
             cudaStreamCaptureStatus st{};
@@ -6195,19 +6205,30 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 cudaGraph_t g{};
                 if (cudaStreamEndCapture(stream, &g) != cudaSuccess ||
                     cudaGraphInstantiate(&graph, g, nullptr, nullptr, 0) != cudaSuccess) {
+                    if (g) cudaGraphDestroy(g);
                     err = "forward_prefill: partial attention graph capture failed at block " + std::to_string(il);
                     return false;
                 }
                 std::size_t nodes = 0;
                 cudaGraphGetNodes(g, nullptr, &nodes);
                 if(async_decode){std::size_t nodes=0;cudaGraphGetNodes(g,nullptr,&nodes);std::fprintf(stderr,"ASYNC_GRAPH layer=%d nodes=%zu\n",il,nodes); }
-            cudaGraphDestroy(g);
-                wk.attn_graph[(std::size_t) il] = graph;
-                std::fprintf(stderr, "CAUSAL_PARTIAL_GRAPH layer=%d nodes=%zu captured\n", il, nodes);
+                cudaGraphDestroy(g);
+                if (segment) {
+                    verify_entry->attention[il] = graph;
+                    if (il == n_blocks-1)
+                        std::fprintf(stderr,"HY4_FLASH_EP_ATTN_GRAPH captured T=%d layers=%d\n",nt,n_blocks);
+                } else {
+                    wk.attn_graph[(std::size_t) il] = graph;
+                    std::fprintf(stderr, "CAUSAL_PARTIAL_GRAPH layer=%d nodes=%zu captured\n", il, nodes);
+                }
             }
             if (cudaGraphLaunch(graph, stream) != cudaSuccess) {
                 err = "forward_prefill: partial attention graph launch failed at block " + std::to_string(il);
                 return false;
+            }
+            if (segment_replay && il == n_blocks-1 && !verify_entry->replay_reported) {
+                std::fprintf(stderr,"HY4_FLASH_EP_ATTN_GRAPH replay w=%d layers=%d position=%d\n",nt,n_blocks,base_pos);
+                verify_entry->replay_reported = true;
             }
         }
         // Swap residual buffers on the host after queuing the current layer.
@@ -6678,7 +6699,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             tick(spec.expert_ordinal < 0 ? pt->dense_ffn : pt->moe, t_ff);
         }
         probe("the MoE half (latent_moe)");
-        const bool stage_next_blk = own::fused_glue_enabled() && !can_capture && !opt.on_block &&
+        const bool stage_next_blk = own::fused_glue_enabled() && !can_capture && !segment && !opt.on_block &&
                                     !opt.teacher_state && (il + 1 < end_layer) &&
                                     g.layers[(std::size_t) (il + 1)].engram_table < 0 &&
                                     hc <= 16 && ((n_embd * hc) % 32) == 0;
@@ -6922,8 +6943,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             // Every copy above is on `stream` and the sync above succeeded, so the capture is complete.
             DflyCapture& d = *opt.dfly;
             const bool tail = d.mode == DflyCapture::Mode::prefill_tail;
-            d.execution = verify_replay ? DflyCapture::Execution::replay :
-                          verify_capturing ? DflyCapture::Execution::capture : DflyCapture::Execution::eager;
+            d.execution = (verify_replay || segment_replay) ? DflyCapture::Execution::replay :
+                          (verify_capturing || segment) ? DflyCapture::Execution::capture : DflyCapture::Execution::eager;
             d.has_window = !tail;
             d.pos_begin = tail ? base_pos + nt - 1 : base_pos;
             d.n_rows = tail ? 1 : nt;
