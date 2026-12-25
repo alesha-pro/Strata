@@ -8,6 +8,7 @@
 #include "strata/hy4flash_gguf/geometry.hpp"
 #include "strata/hy4flash_gguf/indexer.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
+#include "strata/hy4flash_gguf/mat.hpp"
 
 #include <cuda_runtime.h>
 
@@ -96,6 +97,13 @@ namespace strata::hy4_flash {
 bool dfly_fixture_complete(const DenseResidency&) { return true; }
 IndexerCache* dfly_fixture_indexer(DenseResidency&) { return current_idx; }
 
+static int marker_block(const KvCache& cache) {
+    if (!cache.swa_ring_cap) return 0;
+    for (int b = 0; b < cache.n_blocks; ++b)
+        if (cache.is_swa_ring(b)) return b;
+    throw std::runtime_error("missing sliding attention block");
+}
+
 bool dfly_fixture_forward(const std::string&, const Geometry& g, const std::string&,
                           const std::vector<int32_t>& input, std::vector<float>& logits,
                           std::string& err, const ForwardOptions& opt) {
@@ -107,12 +115,24 @@ bool dfly_fixture_forward(const std::string&, const Geometry& g, const std::stri
     require(base == idx.valid_pos && idx.carry == base % 4 && idx.n_pool == base / 4, "position mismatch");
     std::vector<int> ids(history.begin(), history.begin() + base);
     ids.insert(ids.end(), input.begin(), input.end());
-    const auto stride = kv_cache_lat_row_bytes(cache.kv_lora, kKvQ8);
     std::vector<int> markers(end);
-    gpu(cudaMemcpy2D(markers.data(), 4, cache.kv_cmpr[0], stride, 4, base, cudaMemcpyDeviceToHost));
-    require(std::equal(markers.begin(), markers.begin() + base, ids.begin()), "stale committed KV");
-    gpu(cudaMemcpy2D(static_cast<char*>(cache.kv_cmpr[0]) + base * stride, stride, input.data(), 4,
-                     4, input.size(), cudaMemcpyHostToDevice));
+    const int b = marker_block(cache);
+    const int ring = cache.swa_ring_cap, cap_rows = cache.cap_of(b);
+    const int live = ring ? std::max(0, base - cache.swa_window) : 0;
+    for (auto region : {std::make_pair(cache.kv_cmpr[b], kv_cache_lat_row_bytes(cache.kv_lora, kKvQ8)),
+                        std::make_pair(cache.k_pe[b], kv_cache_pe_row_bytes(cache.n_rot, kKvQ8))}) {
+        for (int at = live; at < end;) {
+            const int slot = at % cap_rows;
+            auto* data = static_cast<char*>(region.first) + slot * region.second;
+            const int rows = std::min((at < base ? base : end) - at, cap_rows - slot);
+            if (at < base)
+                gpu(cudaMemcpy2D(markers.data() + at, 4, data, region.second, 4, rows, cudaMemcpyDeviceToHost));
+            else
+                gpu(cudaMemcpy2D(data, region.second, ids.data() + at, 4, 4, rows, cudaMemcpyHostToDevice));
+            at += rows;
+        }
+        require(std::equal(markers.begin() + live, markers.begin() + base, ids.begin() + live), "stale KV or RoPE");
+    }
     const int start = base - base % 4;
     cap.has_window = opt.exact_columns;
     cap.n_rows = cap.has_window ? (int) input.size() : 1;
@@ -122,12 +142,20 @@ bool dfly_fixture_forward(const std::string&, const Geometry& g, const std::stri
     cap.valid = true;
     ++cap.generation;
     gpu(cudaMemset(cap.hidden, 0, cap.n_rows * g.hidden_dim * sizeof(float)));
+    cap.engaged = base >= 2048;
+    if (cap.engaged) {
+        cap.n_sel = 2048;
+        std::vector<int32_t> sel(2048 * cap.n_rows);
+        for (int i = 0; i < (int) sel.size(); ++i) sel[i] = i % 2048;
+        for (auto* p : cap.sel) gpu(cudaMemcpy(p, sel.data(), sel.size() * 4, cudaMemcpyHostToDevice));
+    }
+    const auto pool_row = indexer_pool_row_bytes(dim, idx.format);
     for (int l = 0; l < idx.n_layers; ++l) {
-        gpu(cudaMemcpy2D(markers.data(), 4, idx.pooled[l], dim * 4, 4, idx.n_pool, cudaMemcpyDeviceToHost));
+        gpu(cudaMemcpy2D(markers.data(), 4, idx.pooled[l], pool_row, 4, idx.n_pool, cudaMemcpyDeviceToHost));
         for (int i = 0; i < idx.n_pool; ++i) require(markers[i] == ids[4 * i], "stale pooled key");
         gpu(cudaMemcpy2D(markers.data(), 4, idx.vg[l], 2 * dim * 4, 4, idx.carry, cudaMemcpyDeviceToHost));
         for (int i = 0; i < idx.carry; ++i) require(markers[i] == ids[start + i], "stale carry");
-        gpu(cudaMemcpy2D(idx.pooled[l], dim * 4, ids.data(), 16, 4, end / 4, cudaMemcpyHostToDevice));
+        gpu(cudaMemcpy2D(idx.pooled[l], pool_row, ids.data(), 16, 4, end / 4, cudaMemcpyHostToDevice));
         gpu(cudaMemcpy2D(idx.vg[l], 2 * dim * 4, ids.data() + end - end % 4, 4, 4, end % 4, cudaMemcpyHostToDevice));
         if (cap.has_window)
             gpu(cudaMemcpy2D(cap.vg[l], 2 * dim * 4, ids.data() + start, 4, 4, end - start, cudaMemcpyHostToDevice));
@@ -158,7 +186,10 @@ static void two_turn(const Geometry& g, const char* dp, DenseResidency& dense, K
     require(dfly_runtime_init(rt, g, err), err);
     IndexerCache idx;
     current_idx = &idx;
-    require(indexer_cache_init(idx, std::vector<int32_t>(rt.win.n_idx_layers, 1), g.idx_key_dim, 4, 4096, err), err);
+    const int prefix = cache.swa_ring_cap ? cache.swa_ring_cap - 20 : 0;
+    const int b = marker_block(cache);
+    require(indexer_cache_init(idx, std::vector<int32_t>(rt.win.n_idx_layers, 1), g.idx_key_dim, 4, 8192, err), err);
+    const auto pool_row = indexer_pool_row_bytes(idx.key_dim, idx.format);
     setenv("STRATA_HY4_FLASH_SUFFIX", "1", 1);
     setenv("STRATA_HY4_FLASH_DFLY_PROPOSAL_GRAPH", "1", 1);
     struct Observer : IExpertPredictor, EngramProvider {
@@ -178,16 +209,24 @@ static void two_turn(const Geometry& g, const char* dp, DenseResidency& dense, K
     hooks.engram = &engram;
     fo.hooks = &hooks;
     for (int reject = 0; reject <= 7; ++reject) {
-        ConversationCache sessions(64, 1);
-        cache.len = idx.valid_pos = idx.carry = idx.n_pool = 0;
-        std::vector<int32_t> conversation;
+        ConversationCache sessions(256, 1);
+        cache.len = idx.valid_pos = prefix;
+        idx.n_pool = prefix / 4;
+        idx.carry = 0;
+        std::vector<int32_t> conversation(prefix, 0);
+        auto clear = [&](int byte) {
+            gpu(cudaMemset(cache.kv_cmpr[b], byte, cache.cap_of(b) * kv_cache_lat_row_bytes(cache.kv_lora, kKvQ8)));
+            gpu(cudaMemset(cache.k_pe[b], byte, cache.cap_of(b) * kv_cache_pe_row_bytes(cache.n_rot, kKvQ8)));
+            for (auto p : idx.pooled) gpu(cudaMemset(p, byte, (prefix / 4 + 7) * pool_row));
+        };
+        clear(0);
         for (int turn : {0, 1}) {
             const int anchor = 100 + 300 * turn;
             for (int i = -4; i <= 7; ++i) conversation.push_back(anchor + i + (i == reject + 1 ? 21 : 0));
             for (int i = -4; i < 0; ++i) conversation.push_back(anchor + i);
             if (turn) {
                 const auto reused = sessions.resume(ss, nullptr, {}, conversation, true);
-                require(reused == 28 && cache.len == reused, "session restore length");
+                require(reused == prefix + 28 && cache.len == reused, "session restore length");
             }
             DflyRequest req;
             req.prompt = &conversation;
@@ -210,15 +249,43 @@ static void two_turn(const Geometry& g, const char* dp, DenseResidency& dense, K
             conversation.insert(conversation.end(), out.begin(), out.end());
             if (!turn) {
                 require(sessions.resume(ss, nullptr, conversation, {1, 2, 3, 4}, true) == 0, "park turn one");
-                gpu(cudaMemset(cache.kv_cmpr[0], 0xff, 28 * kv_cache_lat_row_bytes(cache.kv_lora, kKvQ8)));
-                for (auto p : idx.pooled) gpu(cudaMemset(p, 0xff, 7 * idx.key_dim * 4));
+                clear(0xff);
                 cache.len = 0;
             }
         }
     }
     require(predictor.calls > 16 && predictor.calls == engram.calls, "missing lookahead on neural fallback");
+    if (prefix) {
+        // Rejected rows at [4105,4112) overwrite the head of the ring.
+        // 528 is still safe, 524 is not, even after a previous partial rewind.
+        ConversationCache live_only(0, 0);
+        std::vector<int32_t> ids(4105, 1);
+        cache.len = 4105;
+        int layer = 0;
+        while (layer < cache.n_blocks && !cache.is_dsa_tiered(layer)) ++layer;
+        require(layer < cache.n_blocks, "missing tiered DSA block");
+        *static_cast<unsigned char*>(cache.host_kv_cmpr[layer]) = 0x73;
+        gpu(cudaMemset(cache.kv_cmpr[layer], 0xc1, 1));
+        const int retained = live_only.resume(ss, nullptr, ids, std::vector<int32_t>(529, 1), true);
+        require(retained == 528, "lost safe ring prefix");
+        unsigned char marker = 0;
+        gpu(cudaMemcpy(&marker, cache.kv_cmpr[layer], 1, cudaMemcpyDeviceToHost));
+        require(marker == 0x73, "stale DSA hot ring on live rewind");
+        cache.len = retained;
+        require(!live_only.resume(ss, nullptr, ids, std::vector<int32_t>(525, 1), true),
+                "unsafe repeated SWA rewind");
+        ConversationCache parked(256, 1);
+        cache.len = idx.valid_pos = 4105;
+        require(!parked.resume(ss, nullptr, ids, {2, 3}, true), "expected parking");
+        cache.len = 0;
+        require(!parked.resume(ss, nullptr, {}, std::vector<int32_t>(525, 1), true),
+                "unsafe parked SWA rewind");
+        require(parked.resume(ss, nullptr, {}, std::vector<int32_t>(529, 1), true) == 528,
+                "lost safe parked prefix");
+    }
     current_idx = nullptr;
-    std::puts("PASS synthetic greedy turns 1/2, parked session, reject 0..6 and full match, 224 IDs");
+    std::printf("PASS synthetic greedy turns 1/2, parked session, reject 0..6 and full match, 224 IDs, ring=%d\n",
+                cache.swa_ring_cap);
 }
 
 void check_mtp_confidence();
@@ -242,7 +309,15 @@ int main() try {
     KvCache cache;
     const bool long_test = std::getenv("STRATA_DFLY_LONG") != nullptr;
     const int capacity = long_test ? 262144 : 4096;
-    require(kv_cache_init(cache, 42, g.kv_lora_rank, g.rope_dim, capacity, kKvQ8, err), err);
+    if (long_test && kv_cache_dsa_tiered_default()) {
+        std::vector<bool> sliding(42);
+        for (int b = 0; b < 42; ++b) sliding[b] = g.layers[b].attention == Attention::Sliding;
+        require(kv_cache_init_hybrid(cache, sliding, g.sliding_window, g.kv_lora_rank, g.rope_dim,
+                                     capacity, 512, kKvQ8, err, 1, 1, 64), err);
+        require(cache.swa_ring_cap == 4096 && cache.dsa_recent_slots == 4096, "hybrid fixture geometry");
+    } else {
+        require(kv_cache_init(cache, 42, g.kv_lora_rank, g.rope_dim, capacity, kKvQ8, err), err);
+    }
     DflyDrafter d;
     require(d.load(dp, g, err), err);
     require(d.max_drafts() == 7 && d.bind(dense, cache, err), err);
@@ -254,6 +329,7 @@ int main() try {
     std::vector<float> h(2 * g.hidden_dim);
     for (int i = 0; i < (int) h.size(); ++i) h[i] = std::sin(0.17f * i);
     gpu(cudaMemcpy(cap.hidden, h.data(), h.size() * sizeof(float), cudaMemcpyHostToDevice));
+    mat_set_decode_equivalent(true);
     int checked = 0;
     for (int k = 1; k <= 7; ++k) for (int sparse : {0, 1}) for (int turn : {0, 1, 2, 3, 4}) {
         if (turn > 2 && !(long_test && sparse)) continue;
@@ -279,8 +355,24 @@ int main() try {
             setenv("STRATA_HY4_FLASH_DFLY_PROPOSAL_GRAPH", graph ? "1" : "0", 1);
             const auto stride = kv_cache_lat_row_bytes(g.kv_lora_rank, kKvQ8);
             for (int b : d.target_layers()) {
-                gpu(cudaMemset(cache.kv_cmpr[b], 0, capacity * stride));
-                gpu(cudaMemset(cache.k_pe[b], 0, capacity * g.rope_dim * 2));
+                gpu(cudaMemset(cache.kv_cmpr[b], 0, cache.cap_of(b) * stride));
+                gpu(cudaMemset(cache.k_pe[b], 0, cache.cap_of(b) * g.rope_dim * 2));
+                if (cache.is_dsa_tiered(b)) {
+                    for (auto region : {std::make_pair(cache.host_kv_cmpr[b], stride),
+                                        std::make_pair(cache.host_k_pe[b], (size_t) g.rope_dim * 2)}) {
+                        auto* start = static_cast<char*>(region.first);
+                        std::memset(start, 0, 4096 * region.second);
+                        std::memset(start, 0x1c, 2 * region.second);
+                        if (pos > 4096)
+                            std::memset(start + (pos - 2048) * region.second, 0, (2048 + k + 1) * region.second);
+                    }
+                    // A preceding dense draft also wrote this prefix replica.
+                    gpu(cudaMemset(cache.dsa_prefix_cmpr[b], 0, cache.dsa_prefix_slots * stride));
+                    gpu(cudaMemset(cache.dsa_prefix_pe[b], 0, cache.dsa_prefix_slots * g.rope_dim * 2));
+                    gpu(cudaMemset(cache.dsa_prefix_cmpr[b], 0x1c, 2 * stride));
+                    gpu(cudaMemset(cache.dsa_prefix_pe[b], 0x1c, 2 * g.rope_dim * 2));
+                    if (pos > 4096) continue;
+                }
                 // Move the first nonzero keys out of the selection on replay.
                 // A stale graph input would read a different set of latents.
                 gpu(cudaMemset(cache.kv_cmpr[b], 0x1c, 2 * stride));
@@ -290,18 +382,20 @@ int main() try {
                     DflyResult::ok, err);
             require(cache.len == pos && d.consume_pending(pos, k + 1, ctx.generation, err), err);
             for (int b : d.target_layers()) {
-                for (auto region : {std::make_pair(cache.kv_cmpr[b], stride),
-                                    std::make_pair(cache.k_pe[b], (size_t) g.rope_dim * 2)}) {
+                const bool tiered = cache.is_dsa_tiered(b);
+                for (auto region : {std::make_pair(tiered ? cache.host_kv_cmpr[b] : cache.kv_cmpr[b], stride),
+                                    std::make_pair(tiered ? cache.host_k_pe[b] : cache.k_pe[b], (size_t) g.rope_dim * 2)}) {
                     auto& bytes = tails[graph];
                     // At 256K sample the two prefix sentinels and both sides
                     // of the write, avoiding a GiB host transfer per replay.
                     const int lo = pos > 4096 ? pos - 8 : 2;
                     const auto first = bytes.size(), len = (pos - lo + k + 1) * region.second;
                     bytes.resize(first + 2 * region.second + len);
-                    gpu(cudaMemcpy(bytes.data() + first, region.first, 2 * region.second, cudaMemcpyDeviceToHost));
+                    const auto copy = tiered ? cudaMemcpyHostToHost : cudaMemcpyDeviceToHost;
+                    gpu(cudaMemcpy(bytes.data() + first, region.first, 2 * region.second, copy));
                     gpu(cudaMemcpy(bytes.data() + first + 2 * region.second,
                                    static_cast<const char*>(region.first) + lo * region.second, len,
-                                   cudaMemcpyDeviceToHost));
+                                   copy));
                     const auto begin = bytes.begin() + first;
                     const auto write = begin + (pos - lo + 2) * region.second;
                     const auto nonzero = [](unsigned char v) { return v != 0; };
@@ -341,6 +435,7 @@ int main() try {
     }
     std::printf("PASS %d eager/graph comparisons with synthetic context, K=1..7\n", checked);
     d.unbind();
+    mat_set_decode_equivalent(false);
     two_turn(g, dp, dense, cache);
     return 0;
 } catch (const std::exception& ex) {

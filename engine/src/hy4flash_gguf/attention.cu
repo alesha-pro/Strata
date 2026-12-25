@@ -1360,7 +1360,11 @@ void mma_launch(int prec, int max_kv, const float* q_absorbed, const float* q_pe
     a.pe = k_pe; a.pe_stride = n_rot;
     a.n_kv = n_kv;
     if (d_n_kv != nullptr) { a.n_kv_dev = d_n_kv; a.n_kv_dev_stride = per_query ? 1 : 0; }
-    a.n_kv_cap_by_qpos = mat_decode_equivalent() && n_tok <= 8;
+    // A gathered list stores slot t*n_sel+i, not an absolute position.
+    // The indexer has already removed future keys. Capping physical slots
+    // by q_pos+1 would discard later queries in a short verify window.
+    const bool gathered = sel_slots != nullptr && kv_pos == nullptr;
+    a.n_kv_cap_by_qpos = !gathered && mat_decode_equivalent() && n_tok <= 8;
     a.kv_pos = kv_pos; a.q_pos = q_pos; a.window = causal_window;
     a.ring_mask = ring_mask;
     a.kv_pos_linear = kv_pos_linear;
@@ -1653,7 +1657,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
             mma_launch<KvT>(mla_mma_prec(q_tok), kv_stride, q_absorbed, q_pe, kv_cmpr, k_pe, kv_lora, n_rot,
                             n_head, n_tok, n_kv, n_split, active_d_n_kv, q_pos, active_kv_pos,
                             sel_is_slots ? 0 : causal_window, kq_scale, part, pmd, stream, sel_mask,
-                            mask_words, active_sel, n_sel, pq != nullptr && !sel_is_slots,
+                            mask_words, active_sel, n_sel, pq != nullptr,
                             sel_is_slots ? 0 : ring_mask, sel_is_slots ? false : kv_pos_linear);
         } else
 #endif

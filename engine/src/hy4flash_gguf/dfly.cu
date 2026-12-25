@@ -592,6 +592,7 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
 
     // ---- scratch, one allocation
     const int n = m.n_embd, W = kRows;
+    const int attn_stride = std::max(m.max_tokens, cache.dsa_gather_max_rows);
     std::vector<std::pair<void**, std::size_t>> plan;
     const auto f4 = [](long long c) { return (std::size_t) c * 4; };
     plan = {
@@ -614,8 +615,8 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         {&m.proj_sc, mla_project_scratch_bytes(n, m.q_lora, m.kv_lora, m.qk, m.n_rot, m.n_head, W)},
         {&m.abs_sc, mla_absorb_scratch_bytes(m.nope, W, m.n_head)},
         {(void**) &m.absorbed, f4((long long) W * m.kv_lora * m.n_head)},
-        {&m.att_sc, std::max(mla_attention_scratch_bytes(m.kv_lora, m.v_head, m.n_head, 1, m.max_tokens, m.max_sel),
-                             mla_attention_scratch_bytes(m.kv_lora, m.v_head, m.n_head, W, m.max_tokens, m.max_sel,
+        {&m.att_sc, std::max(mla_attention_scratch_bytes(m.kv_lora, m.v_head, m.n_head, 1, attn_stride, m.max_sel),
+                             mla_attention_scratch_bytes(m.kv_lora, m.v_head, m.n_head, W, attn_stride, m.max_sel,
                                                          /*per_query=*/true))},
         {(void**) &m.kqv, f4((long long) W * m.v_head * m.n_head)},
         {&m.out_sc, mla_output_scratch_bytes(n, m.v_head * m.n_head, W)},
@@ -760,10 +761,7 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
     // Copy the changing capture row before launching the graph. Neither the
     // selected row nor its owner is stable across a rollback or a new turn.
     const char* option = std::getenv("STRATA_HY4_FLASH_DFLY_PROPOSAL_GRAPH");
-    bool tiered_tap = false;
-    for (int i = 0; i < 5; ++i)
-        if (cache->is_dsa_tiered(layers[(std::size_t) i])) tiered_tap = true;
-    const bool graph = v21 && option && std::atoi(option) != 0 && !tiered_tap;
+    const bool graph = v21 && option && std::atoi(option) != 0;
     if (graph && !pq_ok) throw std::runtime_error("DFly proposal graph needs per-query attention");
     const int selections = ctx.engaged ? ctx.n_sel : 0;
     if (graph) {
@@ -829,7 +827,7 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                               n_head, w, kv_view.n_kv, d_pos, kv_view.gathered ? nullptr : d_kv_pos,
                               /*causal_window=*/0, kq_scale, kqv, att_sc, s,
                               kv_view.gathered ? kv_view.kv_stride : max_tokens, nullptr, kv_view.sel, width,
-                              max_sel, kv_view.gathered ? nullptr : &pq, 0, false, kv_view.gathered);
+                              max_sel, &pq, 0, false, kv_view.gathered);
             } else
             for (int j = 0; j < w; ++j) {
                 float* abs_j = absorbed + (std::size_t) j * kv_lora * n_head;

@@ -94,6 +94,17 @@ Set `STRATA_HY4_FLASH_SUFFIX=1` with either neural drafter to try copying six or
 
 For a local check, build `hy4_flash_dfly21_proposal` with engine tests enabled on Linux. Set `STRATA_DFLY_GGUF` and `STRATA_HY4_FLASH_GGUF` to the draft and first target shard. Optional `STRATA_DFLY_LONG=1` exercises sparse positions up to the 256K limit. The fixture uses synthetic target states and deterministic verification logits. Its timings cover only the proposal.
 
+Compare the token IDs and hexadecimal confidence scores for both KV layouts. Each run also checks eager and graph execution. The tiered run crosses the 4096-row ring boundary, rejects each possible draft position, and checks live and parked prefixes after a rewind.
+
+```bash
+for tier in 0 1; do
+  STRATA_DFLY_LONG=1 STRATA_HY4_FLASH_DSA_TIERED=$tier \
+    build/hy4_flash_dfly21_proposal > "proposal-$tier.log" || exit 1
+  grep '^draft k=' "proposal-$tier.log" > "draft-$tier.txt" || exit 1
+done
+diff -u draft-0.txt draft-1.txt
+```
+
 For full-target validation, put tokenized dialogs in a JSON list. Each object needs three arrays of token IDs. Use `prompt` for the initial message, `interrupt` for an unrelated request that replaces the active conversation, and `followup` for the next message including turn delimiters and tool results. Include repeated edits and changes to those edits so both turns exercise rejection. This example uses AngelSlim Q3_K and the synchronous host expert reference. Set `TARGET` and `ENGRAM` to the two shards. For Maya, omit `--nextn` and add `--hy41-scales "$SCALES"` to the engine command for the BF16 scale file.
 
 ```bash

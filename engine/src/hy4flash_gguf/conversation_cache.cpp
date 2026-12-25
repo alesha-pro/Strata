@@ -1,5 +1,6 @@
 #include "strata/hy4flash_gguf/conversation_cache.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
+#include "strata/hy4flash_gguf/dfly.hpp"
 #include "strata/hy4flash_gguf/indexer.hpp"
 #include "own/device.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -119,6 +120,7 @@ void ConversationCache::event(const char* name, int tokens) const {
 
 void ConversationCache::clear() {
     entries_.clear();
+    first_reusable_ = 0;
     used_ = 0;
 }
 
@@ -129,20 +131,32 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
     const int available = std::min(int(live.size()), s.cache->len);
     const int common = shared_prefix(live, prompt, available);
     const int last = int(prompt.size()) - 1; // replay last prompt token for logits
-    // For SWA circular ring caches, a live prefix shorter than available - (ring_cap - swa_window)
-    // has already had its sliding window overwritten in the ring buffer.
-    const int swa_safe_rollback =
-        (s.cache->swa_ring_cap > 0 && s.cache->swa_window > 0)
-            ? std::max(0, s.cache->swa_ring_cap - s.cache->swa_window)
-            : 0;
+    // The verifier may have written rejected rows past the committed end.
+    // Keep the high-water mark across aligned snapshots and repeated rewinds.
+    const int written = std::min(s.cache->max_tokens, s.cache->len + DflyDrafter::kMaxK);
+    if (!available) first_reusable_ = 0;
+    else if (s.cache->swa_ring_cap)
+        first_reusable_ = std::max(first_reusable_, written - s.cache->swa_ring_cap + s.cache->swa_window);
     int best = aligned(std::min(common, last));
-    if (swa_safe_rollback > 0 && available - best > swa_safe_rollback) best = 0;
-    if (!slots_ || !budget_) return best;
+    if (best < first_reusable_) best = 0;
+    auto resume_live = [&] {
+        if (!best) first_reusable_ = 0;
+        // After a deep rewind the oldest recent slots can refer to later
+        // absolute positions. The pinned backing still has the committed rows.
+        if (best > 0 && best < s.cache->len && s.cache->dsa_recent_slots &&
+            written > s.cache->dsa_recent_slots) {
+            checked(strata::hy4_flash::own::device_sync());
+            for (int b = 0; b < s.cache->n_blocks; ++b)
+                if (s.cache->is_dsa_tiered(b)) refresh_tiered_vram(*s.cache, b, best);
+        }
+        return best;
+    };
+    if (!slots_ || !budget_) return resume_live();
 
     auto donor = entries_.end();
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
         const int n = aligned(shared_prefix(it->ids, prompt, last));
-        if (swa_safe_rollback > 0 && (int) it->ids.size() - n > swa_safe_rollback) continue;
+        if (n < it->first_reusable) continue;
         if (n > best) {
             best = n;
             donor = it;
@@ -150,7 +164,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
     }
     int capture = aligned(available);
     if (keep_turn && donor == entries_.end() && common >= capture) capture = 0;
-    if (!capture && donor == entries_.end()) return best;
+    if (!capture && donor == entries_.end()) return resume_live();
 
     IndexerCache* target_idx = forward_indexer(*s.fo->dense);
     if (target_idx) capture = std::min(capture, aligned(target_idx->valid_pos));
@@ -190,6 +204,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
         try {
             Image image;
             image.bytes = need;
+            image.first_reusable = first_reusable_;
             image.ids.assign(live.begin(), live.begin() + capture);
             image.rows.reset(new unsigned char[payload_bytes]);
             auto* dst = image.rows.get();
@@ -209,8 +224,10 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
         event("skipped", capture);
     }
 
-    if (!incoming.empty()) {
+    if (incoming.empty()) return resume_live();
+    {
         const Image& image = incoming.front();
+        first_reusable_ = image.first_reusable;
         const size_t stored_groups = image.ids.size() / group;
         const size_t restore_groups = (size_t) (best / group);
         const auto* src = image.rows.get();

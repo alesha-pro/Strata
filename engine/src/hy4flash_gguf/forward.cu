@@ -5336,13 +5336,15 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                              nt >= 2 && nt <= kGemmT);
         // Sized by the RESERVED context, not by how long the sequence is now: a buffer that grows every
         // token is a buffer that moves, and a captured graph holds the pointer it saw.
+        // Gathered DSA slots can exceed a short reserved context.
+        const int attn_stride = opt.cache ? std::max(kv_stride, opt.cache->dsa_gather_max_rows) : kv_stride;
         S at_sc = sc_pool.get(Scratch::kAttnSc,
-                              std::max(mla_attention_scratch_bytes(kv_lora, v_head, n_head, nt, kv_stride,
+                              std::max(mla_attention_scratch_bytes(kv_lora, v_head, n_head, nt, attn_stride,
                                                                    max_sel, false, window),
                                        pq_merged ? mla_attention_scratch_bytes(kv_lora, v_head, n_head, nt,
-                                                                               kv_stride, max_sel, true, window)
+                                                                               attn_stride, max_sel, true, window)
                                        : per_query ? mla_attention_scratch_bytes(kv_lora, v_head, n_head, 1,
-                                                                                 kv_stride, max_sel, false, window)
+                                                                                 attn_stride, max_sel, false, window)
                                                    : (std::size_t) 0));
         S kqv = sc_pool.get(Scratch::kKqv, (std::size_t) v_head * n_head * nt * 4);
         S o_sc = sc_pool.get(Scratch::kOutSc, mla_output_scratch_bytes(n_embd, v_head * n_head, nt));
@@ -5522,7 +5524,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if (opt.cache != nullptr) {
             KvAttnView kv_view{};
             if (!kv_cache_prepare_attn(*opt.cache, il, nt, pq_merged ? (base_pos + nt) : n_kv,
-                                       (pq_merged || per_query) ? nullptr : attn_d_n_kv,
+                                       attn_d_n_kv,
                                        sel, n_sel, kv_view, err, stream))
                 return false;
             keys = kv_view.kv_cmpr;

@@ -23,9 +23,11 @@ private:
         std::vector<int32_t> ids;
         std::unique_ptr<unsigned char[]> rows;
         size_t bytes = 0;
+        int first_reusable = 0;
     };
     void event(const char* name, int tokens) const;
     std::list<Image> entries_;
+    int first_reusable_ = 0;
     size_t budget_, slots_, used_ = 0, evictions_ = 0;
 };
 
