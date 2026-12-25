@@ -28,6 +28,9 @@ struct AttentionTile {
     bool linear, slots;
     const MlaPerQuery* pq;
     float* result;
+    // Contiguous linear Q8 rows already present on every peer, in this
+    // layer of this superchunk. No reuse across calls or graph replays.
+    int resident_rows = 0;
 };
 
 } // namespace peer

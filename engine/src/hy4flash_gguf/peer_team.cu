@@ -1328,7 +1328,10 @@ public:
         const int h = x.heads / R, m = x.rows, ne = h * m;
         const auto kb = x.kt == 30 ? 192*512*2ull : own::mmvq_weight_bytes(x.kt,192,512);
         const auto vb = x.vt == 30 ? 512*256*2ull : own::mmvq_weight_bytes(x.vt,512,256);
-        if (m > tile || !kb || !vb || h*576 > picks*dim)
+        if (m > tile || !kb || !vb || h*576 > picks*dim ||
+            (x.resident_rows && (x.ring || m <= window || x.slots || x.resident_rows < 0 ||
+                                 x.resident_rows != x.n_kv-m)) ||
+            (!x.ring && m > window && (x.n_kv < m || x.n_kv > x.stride)))
             throw std::invalid_argument("EP head geometry");
         const size_t absorbed = size_t(ne)*512*4;
         const size_t scratch = std::max(mla_absorb_scratch_bytes(192,m,h),
@@ -1348,9 +1351,11 @@ public:
             }
             if (!g) continue;
             const size_t rows = x.ring ? x.ring+1 : m > window ? x.stride : 0;
-            if (rows*672 > r.head_kv.second) {
-                r.head_kv.second = rows*672;
-                r.head_kv.first = r.template alloc<char>(rows*672);
+            const size_t bytes = rows * (x.ring ? 672 : 672 + sizeof(int32_t));
+            if (bytes > r.head_kv.second) {
+                if (x.resident_rows) throw std::invalid_argument("EP missing peer KV prefix");
+                r.head_kv.first = r.template alloc<char>(bytes);
+                r.head_kv.second = bytes;
             }
             packets.ring[g] = r.head_kv.first;
             auto& w = r.head_weights[x.block];
@@ -1384,18 +1389,31 @@ public:
             mla_absorb(packets.q[g], k, x.kt, 256,192,512,h,m,qa,sc,s,x.pq);
             const void* lat = x.lat;
             const void* pe = x.pe;
+            const int32_t* positions = x.kv_pos;
             if (g && (x.ring || m > window)) {
                 char* to = packets.ring[g];
                 char* rot = to + size_t(x.ring ? x.ring+1 : x.stride)*544;
                 if (!x.ring) {
-                    check(cudaMemcpyPeerAsync(to,g,x.lat,0,size_t(x.n_kv)*544,s),"EP latent KV");
-                    check(cudaMemcpyPeerAsync(rot,g,x.pe,0,size_t(x.n_kv)*128,s),"EP rope KV");
+                    const size_t first = x.resident_rows, count = x.n_kv - first;
+                    auto append = [&](char* dst, const void* src, size_t width, const char* label) {
+                        check(cudaMemcpyPeerAsync(dst + first*width,g,
+                            static_cast<const char*>(src) + first*width,0,count*width,s),label);
+                    };
+                    append(to,x.lat,544,"EP latent KV");
+                    append(rot,x.pe,128,"EP rope KV");
+                    // sel_slots and the attention kernel repeatedly look up
+                    // positions. Keep their random reads off the peer link.
+                    if (positions) {
+                        char* local = rot + size_t(x.stride)*128;
+                        append(local,positions,sizeof(int32_t),"EP key positions");
+                        positions = reinterpret_cast<int32_t*>(local);
+                    }
                 }
                 lat = to;
                 pe = rot;
             }
             mla_attention(qa, packets.rope[g], lat, pe, kKvQ8, x.sinks ? x.sinks+g*h : nullptr, v, x.vt,
-                          512,64,256,h,m,x.n_kv,x.pos,x.kv_pos,x.window,1.0f/16.0f,y,sc,s,
+                          512,64,256,h,m,x.n_kv,x.pos,positions,x.window,1.0f/16.0f,y,sc,s,
                           x.stride,x.pq ? nullptr : x.length,x.sel,x.n_sel,x.max_sel,
                           x.pq,x.ring,x.linear,x.slots);
             gather_heads<<<(ne*64+255)/256,256,0,s>>>(reinterpret_cast<float4*>(x.result),

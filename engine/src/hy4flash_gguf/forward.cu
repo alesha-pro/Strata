@@ -283,6 +283,7 @@ struct Buf {
 
 struct LayerMajorCall {
     int peer_dsa_end = 0;
+    int peer_head_end = 0;
     int layer=0,loaded=-1;float* state=nullptr;
     Buf weights,identity;std::size_t weight_capacity=0;int identity_count=0;
     bool stream_experts = false;
@@ -4847,6 +4848,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         for(int il=0;il<nb;++il){
             lm.layer=il;
             lm.peer_dsa_end=0;
+            lm.peer_head_end=0;
             for(std::size_t at=0;at<tokens.size();at+=(std::size_t)chunk){
                 const std::size_t n=std::min((std::size_t)chunk,tokens.size()-at);
                 std::vector<int32_t> part(tokens.begin()+at,tokens.begin()+at+n);
@@ -7291,11 +7293,17 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                            2. * n_head * (pairs * (2 * kv_lora + n_rot) + 1. * nt * kv_lora * v_head));
         }
         if (shard_heads) {
+            // The same layer owns the peer KV scratch until the next layer
+            // starts. No offset from a previous request survives this scope.
+            const bool append = g_layer_major && nt > kWindowTokens && !window &&
+                !attn_ring_mask && !attn_sel_is_slots && !pq_merged && attn_n_kv == base_pos + nt;
+            const int resident = append && g_layer_major->peer_head_end == base_pos ? base_pos : 0;
             wk.team->attend({il, n_head, nt, pq_merged ? base_pos + nt : attn_n_kv, attn_kv_stride,
                              window, attn_ring_mask, pj.q, pj.q_pe, sinks.as<float>(), kb.p, vb.p,
                              keys, keys_pe, kb.type, vb.type, d_pos.as<int32_t>(), attn_kv_pos,
                              attn_d_n_kv, attn_sel, n_sel, max_sel, attn_kv_pos_linear,
-                             attn_sel_is_slots, pq_merged ? &pq_meta : nullptr, kqv.as<float>()}, stream);
+                             attn_sel_is_slots, pq_merged ? &pq_meta : nullptr, kqv.as<float>(), resident}, stream);
+            if (g_layer_major) g_layer_major->peer_head_end = append ? attn_n_kv : 0;
         } else if (pq_merged) {
             // Every query's own count comes from pq_meta; n_kv is the largest of them.
             mla_attention(absorbed.as<float>(), pj.q_pe, keys, keys_pe, keys_format, sinks.as<float>(), vb.p,

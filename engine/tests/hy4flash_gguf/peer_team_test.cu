@@ -127,7 +127,21 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
     std::vector<int32_t> positions(stride);
     std::iota(positions.begin(),positions.end(),0);
     auto* kp = gpu(stride, positions.data());
-    for (int m : {128,8}) {
+    // Prime a 128-row prefix with a deliberately invalid tail. Append a
+    // second tile and then replace the prefix as a fresh request would.
+    for (int pass = window ? 2 : 0; pass < 4; ++pass) {
+        const int m = pass == 3 ? 8 : 128;
+        const int live = pass == 0 ? m : stride;
+        if (pass == 0) {
+            check(cudaMemsetAsync(dl + m*544,0xff,m*544,stream), "poison tail");
+            check(cudaMemsetAsync(dp + m*64,0xff,m*128,stream), "poison tail rope");
+        } else if (pass == 1) {
+            check(cudaMemcpyAsync(dl + m*544,lat.data()+m*544,m*544,cudaMemcpyHostToDevice,stream), "append tail");
+            check(cudaMemcpyAsync(dp + m*64,pe.data()+m*64,m*128,cudaMemcpyHostToDevice,stream), "append tail rope");
+        } else if (!window && pass == 2) {
+            check(cudaMemsetAsync(dl,0,m*544,stream), "replace prefix");
+            check(cudaMemsetAsync(dp,0,m*128,stream), "replace prefix rope");
+        }
         int ne = heads*m;
         std::vector<float> q(ne*256), rope(ne*64), ref(ne*256), got(ne*256);
         for (auto& f : q) f = scalar();
@@ -139,7 +153,7 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
         auto* sc = gpu<char>(std::max(mla_absorb_scratch_bytes(192,m,heads),
             mla_attention_scratch_bytes(512,256,heads,m,stride,0,m==8,window)));
         std::vector<int32_t> pos(m), len(m), groups(ne);
-        for (int i=0; i<m; ++i) { pos[i]=stride-m+i; len[i]=pos[i]+1; }
+        for (int i=0; i<m; ++i) { pos[i]=live-m+i; len[i]=pos[i]+1; }
         for (int i=0; i<ne; ++i) groups[i] = i/m;
         auto* at = gpu(m, pos.data());
         auto* ends = gpu(m, len.data());
@@ -148,12 +162,12 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
         const auto* pq = m == 8 ? &meta : nullptr;
         const int ring = window ? stride-1 : 0;
         mla_absorb(dq,k,8,256,192,512,heads,m,qa,sc,stream,pq);
-        mla_attention(qa,dr,dl,dp,kKvQ8,ds,v,8,512,64,256,heads,m,stride,at,kp,
+        mla_attention(qa,dr,dl,dp,kKvQ8,ds,v,8,512,64,256,heads,m,live,at,kp,
                       window,1.f/16,out,sc,stream,stride,nullptr,nullptr,0,0,pq,ring,true,false);
         check(cudaMemcpyAsync(ref.data(),out,ref.size()*4,cudaMemcpyDeviceToHost,stream), "heads reference");
         check(cudaMemsetAsync(out,0xff,got.size()*4,stream), "heads poison");
-        team.attend({heads,heads,m,stride,stride,window,ring,dq,dr,ds,k,v,dl,dp,8,8,
-                     at,kp,nullptr,nullptr,0,0,true,false,pq,out},stream);
+        team.attend({heads,heads,m,live,stride,window,ring,dq,dr,ds,k,v,dl,dp,8,8,
+                     at,kp,nullptr,nullptr,0,0,true,false,pq,out,pass==1 ? m : 0},stream);
         check(cudaMemcpyAsync(got.data(),out,got.size()*4,cudaMemcpyDeviceToHost,stream), "heads result");
         check(cudaStreamSynchronize(stream), "heads join");
         float delta = 0;
@@ -161,7 +175,7 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
             if (!std::isfinite(ref[i]) || !std::isfinite(got[i])) throw std::runtime_error("nonfinite head");
             delta = std::max(delta,std::abs(ref[i]-got[i]));
         }
-        std::printf("heads=%d T=%d window=%d max_abs=%g\n",heads,m,window,delta);
+        std::printf("heads=%d T=%d window=%d live=%d pass=%d max_abs=%g\n",heads,m,window,live,pass,delta);
         if (delta != 0) throw std::runtime_error("peer head mismatch with fixed split count");
         for (void* p : std::vector<void*>{dq,dr,qa,out,sc,at,ends,map}) check(cudaFree(p), "free");
     }
