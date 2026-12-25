@@ -36,6 +36,7 @@ add_library(strata_hy4_flash STATIC src/hy4flash_gguf/cpu_experts.cpp src/hy4fla
                                   src/hy4flash_gguf/engram.cpp src/hy4flash_gguf/attention.cu
                                   src/hy4flash_gguf/engram_layer.cu src/hy4flash_gguf/mat.cu src/hy4flash_gguf/head.cu
                                   src/hy4flash_gguf/engram_io.cpp
+                                  src/hy4flash_gguf/engram_provider.cpp src/hy4flash_gguf/engram_unpack.cpp
                                   src/hy4flash_gguf/forward.cu src/hy4flash_gguf/kv_cache.cu
                                   src/hy4flash_gguf/prefill_moe.cu src/hy4flash_gguf/indexer.cu
                                   src/hy4flash_gguf/sampler.cpp src/hy4flash_gguf/conversation_cache.cpp src/hy4flash_gguf/serve.cpp src/hy4flash_gguf/mtp.cu
@@ -150,6 +151,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(hy4_flash_engram_hash_test tests/hy4flash_gguf/engram_hash_test.cpp src/hy4flash_gguf/engram.cpp)
   target_include_directories(hy4_flash_engram_hash_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   add_test(NAME hy4_flash_engram_hash_test COMMAND hy4_flash_engram_hash_test)
+  add_executable(hy4_flash_engram_provider_test tests/hy4flash_gguf/engram_provider_test.cpp)
+  target_link_libraries(hy4_flash_engram_provider_test PRIVATE strata_hy4_flash)
+  add_test(NAME hy4_flash_engram_provider_test COMMAND hy4_flash_engram_provider_test)
 
   add_executable(hy4_flash_rope_test tests/hy4flash_gguf/rope_test.cu src/hy4flash_gguf/attention.cu src/hy4flash_gguf/mat.cu src/hy4flash_gguf/prefill_moe.cu)
   target_include_directories(hy4_flash_rope_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -239,6 +243,10 @@ if(STRATA_BUILD_TESTS)
     set_tests_properties(hy4_flash_rms_norm_test PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(hy4_flash_decode_bench EXCLUDE_FROM_ALL ../tools/hy4_flash/decode_bench.cu)
     target_link_libraries(hy4_flash_decode_bench PRIVATE strata_hy4_flash_own strata_kernels CUDA::cudart)
+    add_executable(hy4_flash_engram_provider_bench EXCLUDE_FROM_ALL ../tools/hy4_flash/engram_provider_bench.cu)
+    target_link_libraries(hy4_flash_engram_provider_bench PRIVATE strata_hy4_flash strata_hy4_flash_own CUDA::cudart
+                          CUDA::cublas)
+    target_compile_options(hy4_flash_engram_provider_bench PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
     foreach(_abl 0 1 2)
       add_executable(hy4_flash_decode_ablate${_abl} EXCLUDE_FROM_ALL ../tools/hy4_flash/decode_ablate.cu)
       target_compile_definitions(hy4_flash_decode_ablate${_abl} PRIVATE DEC_ABLATE=${_abl})
