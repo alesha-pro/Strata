@@ -1,5 +1,6 @@
 // src/hy4flash_gguf/dfly_policy.cpp - the confidence-gated Dfly window. See include/strata/hy4flash_gguf/dfly_policy.hpp.
 #include "strata/hy4flash_gguf/dfly_policy.hpp"
+#include "strata/hy4flash_gguf/dfly_auto.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -22,6 +23,33 @@ bool parse_number(const std::string& s, double& out) {
 }
 
 }  // namespace
+
+// Decide before launching the draft graph. A confidence cut after proposal
+// alone would still pay for seven rows even when AR is the fastest choice.
+// The runtime keeps per-width wall times across turns. The request owns
+// acceptance because one difficult answer says little about the next one.
+int dfly_live_budget(const DflyTreeCosts& costs, const std::array<double, 9>& tau,
+                     int cap, double hits, int suffix) {
+    const auto rate = [&](int w) {
+        const auto& step = costs.verify[w];
+        const auto& prop = costs.propose[w];
+        // Use the placement prior only until a timing exists for each
+        // component. In particular a width-one pass has no proposal.
+        const double ms = step.n && (w == 1 || prop.n)
+            ? step.ms + (w == 1 ? 0. : prop.ms) : costs.cost(w, hits);
+        // Allow a recent continuation to compete on a cold tier too.
+        const double copy = 1. + .7 * std::min(w - 1, suffix);
+        return std::max(tau[w], copy) / ms;
+    };
+    int best = 1;
+    double top = rate(1);
+    for (int w : {2, 4, 8}) {
+        if (w > cap + 1) break;
+        const double r = rate(w);
+        if (r > top) { best = w; top = r; }
+    }
+    return best - 1;
+}
 
 const char* dfly_window_name(DflyWindow w) {
     switch (w) {

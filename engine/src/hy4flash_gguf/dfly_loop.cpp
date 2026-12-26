@@ -15,6 +15,8 @@
 
 namespace strata::hy4_flash {
 
+int dfly_live_budget(const DflyTreeCosts&, const std::array<double, 9>&, int cap, double hits, int suffix);
+
 namespace {
 
 double ms_since(std::chrono::steady_clock::time_point t0) {
@@ -238,6 +240,10 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         return DflyFinish::error;
     }
     const bool automatic = req.window == DflyWindow::automatic;
+    const char* ewma = std::getenv("STRATA_HY41_DFLY_EWMA");
+    const bool live = automatic && (!ewma || std::atoi(ewma));
+    const char* trace = std::getenv("STRATA_HY41_DFLY_PHASES");
+    const bool phases = trace && std::atoi(trace);
     const bool tree = req.window == DflyWindow::tree || automatic;
     if (tree && (!req.device_logits || !req.sampler.greedy() || req.sampler.repeat_penalty != 1.f ||
                  fo.host_reference || (req.stop_tokens && req.stop_tokens->size() > 32))) {
@@ -289,7 +295,10 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     const auto pick = [&](const float* row, const std::vector<int32_t>& h) -> int64_t {
         return req.pick ? req.pick(row, h) : host_sampler.pick(row, vocab, h);
     };
-    std::vector<int32_t> history = prompt;
+    std::vector<int32_t> history;
+    history.reserve(std::size_t(N) + req.max_new);
+    history.insert(history.end(), prompt.begin(), prompt.end());
+    produced.reserve(req.max_new);
     std::vector<float> lg;
     const float* dlg = nullptr;   // the pass's logits on the device, with `device_logits`
     // Row j of the last pass's logits, where `pick` and `emit` want it.
@@ -349,7 +358,11 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     // The synchronous host reference has no expert tier or async window.
     const bool offload_verify = !fo.host_reference && !dense_experts_complete(dense);
     const int slots = (g.trunk_blocks - g.dense_blocks) * g.n_experts;
-    DflyAuto policy(rt.tree_costs, offload_verify && slots ? double(dense.tier_filled) / slots : 1.);
+    double hits = offload_verify && slots ? std::clamp(double(dense.tier_filled) / slots, 0., 1.) : 1.;
+    DflyAuto policy(rt.tree_costs, hits);
+    // Warm priors in tokens per step. Only measurements of this width
+    // update its EWMA, including early rejection and bonus tokens.
+    std::array<double, 9> tau{0., 1., 1.65, 0., 2.5, 0., 0., 0., 3.35};
     if (gcfg.live && offload_verify && slots > 0)
         gate.residency(double(dense.tier_filled) / slots);
     // Both peer and hybrid executors join CPU misses for every verify width.
@@ -390,6 +403,24 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     int32_t draft[DflyDrafter::kMaxK];
     float conf[DflyDrafter::kMaxK];
     long round_index = 0;
+    std::vector<int32_t> inputs, out;
+    inputs.reserve(DflyDrafter::kMaxK + 1);
+    out.reserve(DflyDrafter::kMaxK + 1);
+    DflyTree topology;
+    ForwardOptions co = fo;
+    co.history = &history;
+    co.want_logits = true;
+    co.logits_last_only = false;
+    co.device_logits_out = req.device_logits ? &dlg : nullptr;
+    co.dfly = &rt.win;
+    if (tree) {
+        co.tree = &topology;
+        co.tree_device = rt.drafter.device_tree();
+    }
+    co.speculative = offload_verify;
+    co.decode_equivalent = offload_verify || fo.host_reference;
+    co.exact_columns = true;
+    rt.win.mode = DflyCapture::Mode::verify_window;
     for (;;) {
         if (req.should_stop && req.should_stop()) { st.decode_ms = ms_since(t_dec); return DflyFinish::cancel; }
         if (cache.len != a || (int) history.size() != a + 1 || ctx.source_pos != a - 1)
@@ -408,9 +439,11 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         const int copied = tree ? 0 : suffix_len;
         if (!copied) cap = std::min(cap, req.k_max);
         int k = copied ? copied : cap;
-        if (automatic) k = policy.budget(cap, suffix_len >= 2);
+        if (live) k = dfly_live_budget(rt.tree_costs, tau, cap, hits, suffix_len >= 2 ? suffix_len : 0);
+        else if (automatic) k = policy.budget(cap, suffix_len >= 2);
         if (!kseq.ks.empty()) k = std::min(cap, kseq.at(round_index));
         bool fell_back = false;
+        const double prep_ms = phases ? ms_since(t_round) : 0.;
         double propose_ms = 0.0;
         if (!copied && k > 0) {
             const auto tp = std::chrono::steady_clock::now();
@@ -435,8 +468,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             kv = policy.choose(k, draft, rt.drafter.alternatives(), conf, copy, suffix_len, predicted);
         ++round_index;
         const int w = kv + 1;
-        DflyTree topology;
-        std::vector<int32_t> inputs{xa};
+        inputs.clear();
         if (tree) {
             bool spliced = false;
             topology = hybrid ? hybrid_tree(xa, a, kv, draft, rt.drafter.alternatives(), conf, splice, spliced)
@@ -449,6 +481,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             for (int i = 1; i < w; ++i)
                 if (topology.depth(i) != i) { ++st.forks; break; }
         } else {
+            inputs.push_back(xa);
             for (int j = 0; j < kv; ++j) inputs.push_back(draft[j]);
         }
         // The verify consumes the proposal: the same anchor and context, a prefix of the rows it wrote.
@@ -457,22 +490,6 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
 
         if (kv && fo.hooks) fo.hooks->prefetch({history, inputs});
         // ---- the verify: one exact pass, every row's logits, the window captured
-        ForwardOptions co = fo;
-        co.history = &history;   // the committed sequence; the window's own tokens come from `inputs`
-        co.want_logits = true;
-        co.logits_last_only = false;
-        co.device_logits_out = req.device_logits ? &dlg : nullptr;
-        co.dfly = &rt.win;
-        if (tree) {
-            co.tree = &topology;
-            co.tree_device = rt.drafter.device_tree();
-        }
-        // With offloaded experts use the target's ordinary speculative verification window.
-        // The capture still records all candidate rows for Dfly's next proposal and rewind.
-        co.speculative = offload_verify;
-        co.decode_equivalent = offload_verify || fo.host_reference;
-        co.exact_columns = true;
-        rt.win.mode = DflyCapture::Mode::verify_window;
         dlg = nullptr;
         const auto before = dense.offload;
         const auto tv = std::chrono::steady_clock::now();
@@ -493,7 +510,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
 
         // ---- row by row: sample-and-match. Each pick sees the picks before it in `history`, as the plain path's
         // would; a row past a pick that differs from its draft is never read.
-        std::vector<int32_t> out;
+        out.clear();
         int m = 0, r = 0;
         DflyFinish fin = DflyFinish::error;
         bool finished = false;
@@ -540,11 +557,15 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         cost.total_ms += round_ms;
         cost.outputs += m;
         if (tree && !fell_back && kseq.ks.empty() && kvseq.ks.empty()) {
-            if (dense.offload.hits >= before.hits && dense.offload.misses >= before.misses)
-                policy.routing(dense.offload.hits - before.hits, dense.offload.misses - before.misses);
+            if (dense.offload.hits >= before.hits && dense.offload.misses >= before.misses) {
+                const double h = dense.offload.hits - before.hits, miss = dense.offload.misses - before.misses;
+                policy.routing(h, miss);
+                if (offload_verify && h + miss > 0) hits += .4 * (h / (h + miss) - hits);
+            }
             const bool startup = rt.win.execution == DflyCapture::Execution::capture ||
                                  (round_index == 1 && rt.win.execution != DflyCapture::Execution::replay);
             policy.observe(k, w, predicted, m, propose_ms, round_ms - propose_ms, startup);
+            if (live && w > 1 && !finished) tau[w] += .25 * (m - tau[w]);
         }
         // Only a round that ran what the window chose teaches it; a fallback paid for a proposal it did not use,
         // and a forced (test hook) round was not the window's choice.
@@ -597,12 +618,21 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             xa = out.back();
             if (!finished && !dfly_context_from_capture(rt.win, m - 1, layers, ctx, err)) return fail("dfly: " + err);
         }
+        const double before_emit = phases ? ms_since(t_round) : 0.;
         for (int j = 0; j < m; ++j) {
             produced.push_back(out[(std::size_t) j]);
             if (req.emit && !req.emit(out[(std::size_t) j], row_of(tree ? output_row[j] : j))) {
                 st.decode_ms = ms_since(t_dec);
                 return DflyFinish::cancel;
             }
+        }
+        if (phases) {
+            const double pre = std::chrono::duration<double, std::milli>(tv - t_round).count();
+            std::fprintf(stderr, "DFLY_PHASE_US pos=%d w=%d prep=%.2f proposal=%.2f tree=%.2f verify=%.2f "
+                         "commit=%.2f stats=%.2f emit=%.2f hits=%.3f tau=%.3f\n",
+                         new_len - m, w, 1000 * prep_ms, 1000 * propose_ms, 1000 * (pre - prep_ms - propose_ms),
+                         1000 * verify_ms, 1000 * (round_ms - pre - verify_ms), 1000 * (before_emit - round_ms),
+                         1000 * (ms_since(t_round) - before_emit), hits, tau[w]);
         }
         if (finished) {
             st.decode_ms = ms_since(t_dec);
