@@ -9,6 +9,7 @@
 
 #include "own/swiglu_math.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -104,13 +105,64 @@ static void fill_row(std::uint8_t* row, int type, std::int64_t k, Rng& r) {
         };
         if (type == rows::kTypeQ8_0) put(0);
         else if (type == rows::kTypeQ4_K) { put(0); put(2); }
-        else put(208);
+        else if (type == rows::kTypeQ6_K) put(208);
+        else put(type == 11 ? 108 : 0);
     }
+}
+
+// Route one shared expert at a different rank for each token. Check the
+// entire scatter, including untouched ranks, against independent M=1 calls.
+static bool shared_expert(CpuExperts& pool, int type, bool packed) {
+    constexpr int dim = 1536, n = 8, top = 16;
+    c::NativeFmt f{};
+    std::string err;
+    if (!pool.make_format(type,type,dim,dim,10.f,f,err)) return false;
+    f.q8_1 = packed;
+    std::vector<uint8_t> w(f.bytes), act(n*f.act_bytes);
+    Rng rng{uint32_t(71+type)};
+    for (int i = 0; i < 3*dim; ++i) fill_row(w.data()+i*f.gu_row,type,dim,rng);
+    const uint8_t* planes[] = {w.data(),w.data()+f.up_off,w.data()+f.down_off};
+    const uint8_t* g[top] = {planes[0]}, *u[top] = {planes[1]}, *d[top] = {planes[2]};
+    int32_t ids[n*top] = {};
+    uint32_t masks[n];
+    float weights[n*top] = {};
+    std::vector<float> x(n*dim), ref(n*top*dim,-123.f), got = ref;
+    for (int t = 0; t < n; ++t) {
+        const int rank = (t*7+3)%top;
+        masks[t] = 1u<<rank;
+        weights[t*top+rank] = .25f;
+        for (int j = 0; j < dim; ++j) x[t*dim+j] = std::cos(.031f*j+t);
+        c::native_quant_act(f,x.data()+t*dim,act.data()+t*f.act_bytes);
+        if (!pool.compute(f,g,u,d,&rank,1,x.data()+t*dim,ref.data()+t*top*dim,err)) return false;
+    }
+    auto run = [&](int m) {
+        int unique = 0;
+        return pool.compute_masked(f,planes,ids,weights,masks,m,packed ? nullptr : x.data(),
+                                   nullptr,err,&unique,got.data(),packed ? act.data() : nullptr) && unique == 1;
+    };
+    for (int m = 2; m <= n; ++m) {
+        std::fill(got.begin(),got.end(),-123.f);
+        if (!run(m) || std::memcmp(ref.data(),got.data(),m*top*dim*sizeof(float))) return false;
+    }
+    // Corrupt the final down row, then prove the error clears on the next batch.
+    auto& high = w[f.down_off+(dim-1)*f.d_row+(type == 11 ? 109 : 1)];
+    const auto saved = high;
+    high = 0x7e;
+    if (run(n) || err != "non-finite CPU window output") return false;
+    high = saved;
+    return run(n) && !std::memcmp(ref.data(),got.data(),got.size()*sizeof(float));
 }
 
 int main() {
     check(swiglu_rows_match(), "Q8_0 SwiGLU rows match the formula (clamp 0 and 10, both sides of each bound)");
     CpuExperts pool(4);
+    for (int type : {16,22,11,12}) {
+        for (bool packed : {false,true}) {
+            char msg[96];
+            std::snprintf(msg,sizeof msg,"type %d packed %d M=2..8 bitwise scatter and nonfinite recovery",type,int(packed));
+            check(shared_expert(pool,type,packed),msg);
+        }
+    }
     std::string err;
     std::printf("CPU_ROW_TIER=%s\n", rows::best().name);
     const int dim = 1536, ff = 1536;
