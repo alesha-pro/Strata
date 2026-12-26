@@ -59,6 +59,7 @@ protected:
     } index_range;
     size_t projection_elems = 3072u*16384;
     uint64_t prefix_epoch = 1;
+    int completed_prompt = -1;
     bool ragged_window(int rows) const { return rows == ragged_rows_; }
 public:
     // Set during construction, before the first peer GEMM. DenseGemm
@@ -66,7 +67,10 @@ public:
     void limit_projection(size_t elems) {
         if (elems && elems < projection_elems) projection_elems = elems;
     }
-    void invalidate_prefix() { ++prefix_epoch; }
+    void invalidate_prefix() { ++prefix_epoch; completed_prompt = -1; }
+    // Only a successful final DFly prompt pass may hand its immutable
+    // prefix to the very next verifier. Other sessions invalidate it.
+    void complete_prompt(int end) { ++prefix_epoch; completed_prompt = end; }
     // Only the contiguous prefill caller knows the block and absolute base.
     // Bind them for this indexer call, including the no-selection case.
     class IndexPass {

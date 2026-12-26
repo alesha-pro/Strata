@@ -121,7 +121,7 @@ struct Rank : Arena {
         size_t capacity{};
         uint64_t epoch{};
         int end{};
-        bool loaded{}, latent_loaded{};
+        bool loaded{}, latent_loaded{}, linear{};
     };
     std::map<int,Replica> replica;
     struct IndexPool {
@@ -1843,6 +1843,7 @@ public:
                     if (!x.ring && keys) copy(indices+4ull*first,keys+first,4ull*n);
                 };
                 int from = v.epoch == prefix_epoch && v.end == base ? base : 0;
+                v.linear = x.linear && (x.ring || (keys && (!from || v.linear)));
                 if (x.ring) {
                     from = std::max(from,base-x.window+1);
                     const int slot = from & x.ring;
@@ -1905,13 +1906,36 @@ public:
 
     void verifier_prefix(bool active, int base, void* stream) override {
         mirror_active = active && (attention_mode() & 16);
+        const int completed = completed_prompt;
+        completed_prompt = -1;
         if (!mirror_active) {
             previous_base = -1;
             return;
         }
         constexpr size_t count = mirror_layers*kMirrorCtas;
         if (!mirror_cursors) mirror_cursors = a[0].template alloc<int>(count);
-        if (previous_base < 0 || base < previous_base || !base)
+        if (previous_base < 0 && base > 0 && completed == base) {
+            // A normal sequence pass has already joined the same KV writes
+            // to every peer stream. Seed only layers for which every peer
+            // has this exact prefix, with matching linear slot metadata.
+            // A skipped layer, a rewind or a session swap still starts at 0.
+            MirrorSeeds seeds{};
+            static_assert(sizeof(seeds.end)/sizeof(int) == mirror_layers);
+            int seeded = 0;
+            for (const auto& [block,plan] : sequences) {
+                if (!plan.ready || block < 0 || block >= mirror_layers) continue;
+                bool valid = true;
+                for (int g=1; g<R; ++g) {
+                    const auto& v = a[g].replica.at(block);
+                    valid &= v.cache && v.linear && v.capacity == plan.capacity &&
+                             v.end == base && v.epoch+1 == prefix_epoch;
+                }
+                if (valid) { seeds.end[block] = base; ++seeded; }
+            }
+            seed_mirrors<<<mirror_layers,kMirrorCtas,0,static_cast<cudaStream_t>(stream)>>>(mirror_cursors,seeds);
+            check(cudaPeekAtLastError(),"EP seed verifier prefix");
+            std::fprintf(stderr,"HY4_FLASH_EP_SEED base=%d layers=%d ranks=%d\n",base,seeded,R);
+        } else if (previous_base < 0 || base < previous_base || !base)
             check(cudaMemsetAsync(mirror_cursors,0,count*sizeof(int),static_cast<cudaStream_t>(stream)),
                   "EP refresh verifier prefix");
         previous_base = base;

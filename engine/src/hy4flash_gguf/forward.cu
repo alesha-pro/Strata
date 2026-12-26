@@ -8767,8 +8767,14 @@ bool forward_prefill(const std::string& gguf_path, const Geometry& g, const std:
             // A subsequent request may restore another prefix of exactly
             // the same length. Keep mirrors only across prompt chunks.
             if (!g_layer_major && opt.dense && opt.dense->work && opt.dense->work->team &&
-                (opt.want_logits || opt.ragged || opt.exact_columns))
-                opt.dense->work->team->invalidate_prefix();
+                (opt.want_logits || opt.ragged || opt.exact_columns)) {
+                auto& team = *opt.dense->work->team;
+                if (opt.want_logits && opt.cache && !opt.exact_columns && !opt.ragged && !opt.picture &&
+                    opt.dfly && opt.dfly->mode == DflyCapture::Mode::prefill_tail &&
+                    (peer::attention_mode() & 16) && peer::sequence_parallel())
+                    team.complete_prompt(opt.cache->len);
+                else team.invalidate_prefix();
+            }
             if(opt.want_logits && opt.dense && opt.dense->work)opt.dense->work->auto_prompt_chunk=0;
             return true;
         }

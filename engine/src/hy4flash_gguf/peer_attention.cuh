@@ -67,6 +67,11 @@ static __global__ void scatter_window(HeadPackets<R> packet, const uint4* lat, c
 // from there so that rejected proposals are always replaced. A rewind
 // beyond that window, or a reset prefix, refreshes every visible row.
 constexpr int kMirrorCtas = 32;
+struct MirrorSeeds { int end[128]; };
+static __global__ void seed_mirrors(int* cursors, MirrorSeeds seeds) {
+    cursors[blockIdx.x*kMirrorCtas+threadIdx.x] = seeds.end[blockIdx.x];
+}
+
 template<int R>
 static __global__ void append_visible(HeadPackets<R> packet, const uint4* lat, const uint4* pe,
                                        const int32_t* pos, int rows, int stride, int ring, int window,
