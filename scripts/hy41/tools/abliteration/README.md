@@ -24,3 +24,9 @@ Rank 1 averages the two prompt directions then weights that result and the
 closing direction equally. Rank 2 separates prompt and closing directions.
 Rank 3 keeps all three. All exclude the span of the three harmless means.
 Use validation to choose rank, scale and range before testing held-out data.
+
+For KL, run the same 4096 input IDs on both builds with --tokens-file,
+--hy41-all-logits and --dump-logits. Record the input SHA-256. Keep all
+options identical except for the vector. Run
+`python3 tools/abliteration/kl.py stock.f32 candidate.f32` to compute
+mean and maximum KL(stock || candidate) in nats and the top-1 match count.

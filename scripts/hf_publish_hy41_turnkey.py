@@ -81,6 +81,10 @@ def stage(root, assets, copies):
     if digest(download("LICENSE")) != digest(root / "LICENSE"):
         raise ValueError("license mismatch")
     convert_files(download("tokenizer.json"), download("chat_template.jinja"), root / "tokenizer")
+    tokenizer = root / "tokenizer/tokenizer.json"
+    config = json.loads(tokenizer.read_text())
+    config.update(source=f"{BASE}@{REVS[BASE]} converted for Strata", pre="hy_v4")
+    tokenizer.write_text(json.dumps(config, indent=2) + "\n")
     (root / "sources.json").write_text(json.dumps(copies, indent=2, sort_keys=True) + "\n")
     hashes = {k: v["sha256"] for k, v in copies.items()}
     hashes.update({k: digest(p) for k, p in local_files(root).items()})

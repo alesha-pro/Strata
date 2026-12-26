@@ -936,7 +936,7 @@ int run_impl(int argc, char** argv) {
         ~Projection() { if (data) cudaFree(data); }
     } projection;
     DenseResidency dense;
-    auto setting = [&](const char* flag, const char* env) {
+    auto setting = [&](const char* flag, const char* env) -> const char* {
         if (!has_flag(argc, argv, flag)) return std::getenv(env);
         auto* v = flag_value(argc, argv, flag);
         if (!v || !*v || std::strncmp(v, "--", 2) == 0)
