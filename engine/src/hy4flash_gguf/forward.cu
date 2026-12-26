@@ -5254,6 +5254,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // The queries' absolute positions. For a prefill that is 0..nt-1; for decode it continues from the
     // cache, so RoPE and the causal mask see the real position instead of 0 again.
     const int base_pos = opt.cache != nullptr ? opt.cache->len : opt.first_pos;
+    // Opt in by naming ram, async-ram or nvme. An auto selection can
+    // resolve to the same provider but must not opt a peer team into banks.
+    const auto requested_engram = engram_provider_mode();
+    const bool use_engram_banks = requested_engram == EngramProviderMode::Ram ||
+        requested_engram == EngramProviderMode::AsyncRam || requested_engram == EngramProviderMode::Nvme;
     // Start a warm verify pass before token/position uploads and graph setup.
     // The device-loop service has its own per-layer buffers and mailbox.
     const auto bank_eligible = [&](const EngramRowProvider* p) {
@@ -5261,9 +5266,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             const char* v = std::getenv("STRATA_HY4_FLASH_DEVICE_LOOP");
             return v && std::atoi(v);
         }();
-        return p && !device_loop && !(opt.hooks && opt.hooks->engram) && !opt.ragged && !opt.picture &&
-            (p->mode() == EngramProviderMode::Ram || p->mode() == EngramProviderMode::AsyncRam ||
-             p->mode() == EngramProviderMode::Nvme) && !g.token_map.empty() && g.engram_ngram_size == 3 &&
+        return use_engram_banks && p && p->mode() == requested_engram && !device_loop &&
+            !(opt.hooks && opt.hooks->engram) && !opt.ragged && !opt.picture &&
+            !g.token_map.empty() && g.engram_ngram_size == 3 &&
             g.engram_tables.size() == 4 && g.engram_total_rows == 660006416;
     };
     const bool early_engram = !g_layer_major && nt <= 8 && bank_eligible(wk.engram_provider.get());
@@ -5836,11 +5841,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                         po.scales_host = opt.engram_scales;
                         po.scales_rows = (uint64_t) g.engram_total_rows;
                     }
-                    // Fault only requested rows unless full population was
-                    // explicitly requested. This applies to auto and EP too.
+                    // Banked RAM and peer teams fault only requested rows.
+                    // Retain the existing auto policy and explicit overrides.
                     const char* prefetch = std::getenv("STRATA_HY4_FLASH_ENGRAM_PREFETCH");
                     po.prefetch = (pm == EngramProviderMode::Ram || pm == EngramProviderMode::AsyncRam) &&
-                                  prefetch && std::atoi(prefetch) != 0;
+                                  (prefetch ? std::atoi(prefetch) != 0 : !use_engram_banks && !wk.team);
                     std::unique_ptr<EngramRowProvider> p(new EngramRowProvider);
                     const auto open_start = std::chrono::steady_clock::now();
                     if (!p->open({tf}, head_dim, po, e)) {
