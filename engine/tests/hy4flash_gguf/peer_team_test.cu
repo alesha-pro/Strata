@@ -535,7 +535,7 @@ int main() try {
         }
         std::puts("resident ragged T=9,10,15,16 exact");
         const auto* root = std::getenv("STRATA_HY4_FLASH_EP_ROOT");
-        if (root && (std::atoi(root) >= 2 && std::atoi(root) <= 4) && !(ordered && std::atoi(ordered))) {
+        if (root && (std::atoi(root) >= 2 && std::atoi(root) <= 5) && !(ordered && std::atoi(ordered))) {
             for (int rows : {7,5,1,4,6,3,2,8}) {
                 team->moe(1,dx,di,dr,dy,rows,s);
                 check(cudaMemcpyAsync(output.data(),dy,rows*dim*4,cudaMemcpyDeviceToHost,s),"EP tail");

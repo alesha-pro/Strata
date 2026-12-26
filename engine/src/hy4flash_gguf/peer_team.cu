@@ -341,6 +341,7 @@ template<int R> class Group final : public Team {
     Stripes<R> stripes{};
     Steps<R> steps{};
     bool stepping = false;
+    bool ordered_window = false;
     bool graph_return = false;
     bool compact_fold = false;
 #ifdef STRATA_HY41_SM86_MOE
@@ -950,6 +951,7 @@ template<int R> class Group final : public Team {
 #ifdef STRATA_HY41_SM86_MOE
         const bool packed = prompt && packed_dma && use_sm86(b.layer) && m >= sm86::mma_min_tokens();
         const bool post = !prompt && b.placement && m <= 8 && sm86::fused_window();
+        const bool by_pick = ordered_window && !prompt && !cpu && m <= 8 && use_sm86(b.layer);
 #else
         const bool packed = false;
 #endif
@@ -993,6 +995,7 @@ template<int R> class Group final : public Team {
                 size_t row_bytes = 4ull * (dim * 2 + picks * 2);
 #ifdef STRATA_HY41_SM86_MOE
                 if (post) row_bytes = 36ull * (dim / 32) + 4ull * (dim + picks * 2 + 1);
+                if (by_pick) row_bytes = 4ull * (dim + picks*2 + dim*picks/R);
 #endif
                 profile::start("p2p_exchange", main, 0, row_bytes * m * (R-1));
             }
@@ -1054,6 +1057,14 @@ template<int R> class Group final : public Team {
             };
             auto product = [&] {
 #ifdef STRATA_HY41_SM86_MOE
+                if (by_pick) {
+                    // Every selected expert owns a distinct row on the
+                    // primary. Its map masks every other rank. The single
+                    // final combine follows router order at both widths.
+                    sm86::run(v.hot,b.layer.type[0],b.layer.type[2],r.input,r.ids,v.slots,
+                              a[0].parts,m,b.layer.clamp,r.sm_scratch,s);
+                    return;
+                }
                 if (post) {
                     sm86::peer_window(v.hot,b.layer.type[0],b.layer.type[2],targets.rank[g],
                                       sum,m,b.layer.clamp,r.sm_scratch,s,R);
@@ -1143,7 +1154,7 @@ template<int R> class Group final : public Team {
         };
 #ifdef STRATA_HY41_SM86_MOE
         if (prompt && use_sm86(b.layer) && m >= sm86::mma_min_tokens()) grouped_rows += m;
-        if (ordered) {
+        if (ordered || by_pick) {
             // Each hot/cold map owns disjoint (token, pick) rows, all written
             // directly into rank zero. Reduce in router order, once, in FP32.
             join(main);
@@ -1244,7 +1255,9 @@ public:
         root = !ordered && gather && std::atoi(gather);
         const bool post = root && std::atoi(gather) == 4;
         compact_fold = post || (root && std::atoi(gather) == 3);
-        graph_return = compact_fold || (root && std::atoi(gather) == 2);
+        ordered_window = root && std::atoi(gather) == 5;
+        graph_return = ordered_window || compact_fold || (root && std::atoi(gather) == 2);
+        if (ordered_window) std::fprintf(stderr,"HY4_FLASH_EP_ROOT ordered_windows=1\n");
         if (compact_fold) std::fprintf(stderr, "HY4_FLASH_EP_ROOT fold_warps=%d\n", picks/R);
         if (graph_return) std::fprintf(stderr, "HY4_FLASH_EP_ROOT graph_direct=1\n");
         const auto* transport = std::getenv("STRATA_HY4_FLASH_EP_DMA");
