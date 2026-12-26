@@ -65,7 +65,7 @@ def local_files(root):
             if p.is_file() and not any(x.startswith(".") or x == "__pycache__" for x in p.relative_to(root).parts)}
 
 
-def stage(root, assets, copies):
+def stage(root, assets, copies, repo_id):
     root.mkdir(parents=True, exist_ok=True)
     if any(root.iterdir()):
         raise ValueError("stage needs an empty directory")
@@ -73,6 +73,8 @@ def stage(root, assets, copies):
         dst = root / name
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
+    card = root / "README.md"
+    card.write_text(card.read_text().replace("alesha-pro/Hy4.1-Flash-Uncensored", repo_id))
     for name in REQUIRED:
         if (assets / name).is_file():
             shutil.copy2(assets / name, root / name)
@@ -114,14 +116,16 @@ def main():
     p.add_argument("--preset", choices=["core", "all"], default="core")
     p.add_argument("--assets", type=Path, default=HERE / "hy41")
     p.add_argument("--out", type=Path)
-    p.add_argument("--repo")
+    p.add_argument("--repo-id", default="alesha-pro/Hy4.1-Flash-Uncensored")
+    p.add_argument("--remote", action="store_true", help="also verify the destination after publication")
     p.add_argument("--execute", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     a = p.parse_args()
-    if a.execute and (a.dry_run or a.mode != "stage" or not a.repo):
-        p.error("execution needs stage --repo NAME --execute without --dry-run")
+    if a.execute and (a.dry_run or a.mode != "stage" or not a.repo_id):
+        p.error("execution needs stage --repo-id NAME --execute without --dry-run")
     if a.mode != "plan" and not a.out:
         p.error("choose a stage directory with --out")
+    print("Target", a.repo_id)
     api = HfApi()
     copies = inventory(api, a.preset)
     ops = [CommitOperationCopy(src_repo_type="model", src_repo_id=x["repo"], src_revision=x["revision"],
@@ -132,23 +136,23 @@ def main():
     if a.mode == "plan":
         return
     if a.mode == "stage":
-        stage(a.out, a.assets, copies)
+        stage(a.out, a.assets, copies, a.repo_id)
     local = verify(a.out, copies, a.mode == "verify" or a.execute)
     if a.execute:
-        tip = api.model_info(a.repo)
+        tip = api.model_info(a.repo_id)
         if any(f.rfilename != ".gitattributes" for f in tip.siblings):
             raise ValueError("destination must be empty")
         ops.extend(CommitOperationAdd(path_in_repo=k, path_or_fileobj=v) for k, v in local.items())
-        api.create_commit(repo_id=a.repo, operations=ops, parent_commit=tip.sha,
+        api.create_commit(repo_id=a.repo_id, operations=ops, parent_commit=tip.sha,
                           commit_message="Add Hy4.1 Flash GGUF weights, runtime vectors and launch presets")
-    if a.repo and (a.execute or a.mode == "verify"):
-        remote = api.model_info(a.repo, files_metadata=True)
+    if a.execute or (a.remote and a.mode == "verify"):
+        remote = api.model_info(a.repo_id, files_metadata=True)
         index = {f.rfilename: f for f in remote.siblings}
         for k, v in copies.items():
             if index[k].size != v["size"] or index[k].lfs.sha256 != v["sha256"]:
                 raise ValueError(k)
         for k, path in local.items():
-            other = Path(hf_hub_download(a.repo, k, revision=remote.sha))
+            other = Path(hf_hub_download(a.repo_id, k, revision=remote.sha))
             if digest(other) != digest(path):
                 raise ValueError(k)
 

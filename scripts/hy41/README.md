@@ -9,7 +9,7 @@ tags:
 - control-vector
 ---
 
-# Hy4.1 Flash for Strata
+# Hy4.1-Flash Uncensored
 
 ## Credits first
 
@@ -28,6 +28,7 @@ Use Linux with NVIDIA CUDA, a C++17 compiler, Python 3.11+, CMake and Ninja.
 Run from the Strata checkout with the Hy4.1 cvec patch applied.
 
 ```sh
+export REPO=alesha-pro/Hy4.1-Flash-Uncensored
 export STRATA="$PWD" ENGINE="$PWD/build-hy41/strata"
 cmake -S engine -B build-hy41 -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 \
