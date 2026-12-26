@@ -565,6 +565,7 @@ void mla_absorb(const float* q, const void* wk_b, int wk_b_type, int qk_head, in
 
     const bool staged = nope_q8 && (per_query || n_tok == 1) && !teacher_fp32 && own::mmvq_supported(wk_b_type);
     const void* q8 = staged ? nope_q8 : work_q8;
+    bool defer_q8 = false;
     if (!staged) {
         launch_pdl(gather_heads_k, grid_for((long long) nope * n_head * n_tok), kBlock, 0,
                    static_cast<cudaStream_t>(stream), q, gathered, qk_head, 0, nope, n_head, n_tok);
@@ -573,8 +574,9 @@ void mla_absorb(const float* q, const void* wk_b, int wk_b_type, int qk_head, in
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
         if (!per_query && flash86::product(wk_b, wk_b_type, gathered, out, nope, kv_lora,
                                            n_head, n_tok, static_cast<cudaStream_t>(stream))) return;
+        defer_q8 = !per_query && flash86::defer_matvec_q8(n_tok);
 #endif
-        quantize_cols(gathered, work_q8, nope, n_head * n_tok, stream);
+        if (!defer_q8) quantize_cols(gathered, work_q8, nope, n_head * n_tok, stream);
     }
 
     const std::size_t head_stride = wk_b_type == 30 ? (std::size_t) nope * kv_lora * 2 :
@@ -598,6 +600,7 @@ void mla_absorb(const float* q, const void* wk_b, int wk_b_type, int qk_head, in
         !staged && gq != 0 && gq <= grouped_mmq_scratch_bytes(12, nope, n_head, n_tok) &&
         grouped_product_mmq(wk_b, wk_b_type, head_stride, gathered, nope, kv_lora, n_head, n_tok, out, gsc,
                             gq, stream);
+    if (defer_q8 && !grouped_batched) quantize_cols(gathered, work_q8, nope, n_head * n_tok, stream);
     if (n_tok > 8) {
         static int said = 0;
         if (said++ == 0)
@@ -1879,6 +1882,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
 
     if (deferred_latent) return;
     // Apply the head-specific value projection to the compressed latent.
+    bool defer_q8 = false;
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
     if (!teacher_fp32 && !pq && flash86::product(wv_b, wv_b_type, latent, head_out, kv_lora, v_head,
                                                  n_head, n_tok, static_cast<cudaStream_t>(stream))) {
@@ -1886,8 +1890,9 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
                    static_cast<cudaStream_t>(stream), head_out, out, v_head, n_head, n_tok);
         return;
     }
+    defer_q8 = !teacher_fp32 && !pq && flash86::defer_matvec_q8(n_tok);
 #endif
-    quantize_cols(latent, q8, kv_lora, n_head * n_tok, stream);
+    if (!defer_q8) quantize_cols(latent, q8, kv_lora, n_head * n_tok, stream);
     const std::size_t head_stride = wv_b_type == 30 ? (std::size_t) kv_lora * v_head * 2 :
         own::mmvq_weight_bytes(wv_b_type, kv_lora, v_head);
     const std::size_t q8_col = own::act_size(kv_lora, 1);
@@ -1897,6 +1902,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
         !teacher_fp32 && pq == nullptr && vq != 0 && vq <= grouped_mmq_scratch_bytes(12, kv_lora, n_head, n_tok) &&
         grouped_product_mmq(wv_b, wv_b_type, head_stride, latent, kv_lora, v_head, n_head, n_tok, head_out,
                             vsc, vq, stream);
+    if (defer_q8 && !wv_batched) quantize_cols(latent, q8, kv_lora, n_head * n_tok, stream);
     if (n_tok > 8) {
         static int said = 0;
         if (said++ == 0)

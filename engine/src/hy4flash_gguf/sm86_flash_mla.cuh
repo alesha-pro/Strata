@@ -408,11 +408,24 @@ inline void bmm(const unsigned char* w, const float* x, float* y, int n, int H, 
         heads<K,Type,8><<<dim3(n/16,(T+127)/128,H),256,0,s>>>(w,x,y,n,T);
 }
 
-inline bool product(const void* w, int type, const float* x, float* y, int k, int n, int H, int T, cudaStream_t s) {
+inline int product_mode() {
     static const int mode = [] {
         const char* v=std::getenv("STRATA_HY41_FLASH_BMM");
         return v ? std::atoi(v) : 0;
     }();
+    return mode;
+}
+
+// Mode 5 keeps the native prompt GEMM's activation format. Its own
+// quantizer reads FP32 directly, so defer the separate matvec staging
+// until a shape actually needs the fallback.
+inline bool defer_matvec_q8(int tokens) {
+    return tokens > 8 && product_mode() == 5 && supported();
+}
+
+inline bool product(const void* w, int type, const float* x, float* y, int k, int n, int H, int T, cudaStream_t s) {
+    const int mode = product_mode();
+    if (mode == 5) return false;
     // Mode 4 changes only the prefill value projection, keeping absorbed
     // queries and the one-column verification reduction unchanged.
     if (mode==4 && (T<=8 || k!=512)) return false;
