@@ -3563,6 +3563,7 @@ struct DenseResidency::Work {
     bool idx_engaged = false;   ///< last pass's `plan.engaged`; a flip rebuilds every graph
     // Opt-in T1 trunk/Engram/head graph. Embedding and all host input preparation remain outside.
     cudaGraphExec_t token_graph = nullptr;
+    int token_screen_k = 0, window_screen_k = 0;
     struct WindowGraph { cudaGraphExec_t exec=nullptr; cudaGraph_t source=nullptr; bool warm=false; };
     static_assert(DflyDrafter::kMaxK + 1 <= kWindowTokens, "DFly verifier must fit the expert window");
     WindowGraph window_graph[kWindowTokens+1][4];
@@ -6342,6 +6343,19 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             if (wk.head_screen.matches(head_screen_mode, ow_pre.type, ow_pre.p, n_embd, vocab)) {
                 active_head_screen = &wk.head_screen;
             }
+        }
+    }
+
+    // Unlike the persistent and verify buckets, the async token and window
+    // graphs have no shape vector. Their captured head must match this
+    // request too, particularly after switching from greedy to sampling.
+    if (token_path) {
+        const int wanted = active_head_screen ? head_screen_topk : tp_candidates;
+        int& captured = window_graph_path ? wk.window_screen_k : wk.token_screen_k;
+        if (captured != wanted) {
+            if (window_graph_path) wk.invalidate_window_graphs();
+            else wk.invalidate_token_graph();
+            captured = wanted;
         }
     }
 
