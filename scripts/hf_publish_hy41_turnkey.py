@@ -1,4 +1,13 @@
-"""Plan immutable copies or stage a local package. Only stage --execute writes to an existing repo."""
+"""Plan immutable copies or stage a local package. Only stage --execute writes to an existing repo.
+
+From the project root with Python 3.11+ and huggingface_hub 2.8.0:
+    python scripts/hf_publish_hy41_turnkey.py plan --preset all --dry-run
+    python scripts/hf_publish_hy41_turnkey.py stage --preset core --assets build/hy41-assets --out build/hy41-core
+    python scripts/hf_publish_hy41_turnkey.py verify --preset core --out build/hy41-core
+
+The destination must be empty and in the same Hub storage region as the sources.
+Every stage uses a new output directory. Local staging never fetches model weights.
+"""
 import argparse
 import hashlib
 import json
@@ -21,8 +30,14 @@ REVS = {
     EXTRA: "6b6d5cd2c49537889a02722ad0efda13324aa856",
     BASE: "e08355106a4203e212bc512c809912a28d2509ff",
 }
-REQUIRED = ["refusal-directions/Hy4.1-Flash-refusal-direction.gguf",
-            "expertnet_variant_a.bin", "expertnet.bin", "answer_counts.txt", "results.json"]
+VECTOR = "refusal-directions/Hy4.1-Flash-refusal-direction.gguf"
+FIXED = {
+    "refusal-directions/Hy4.1-Flash-refusal-direction.bin": "b40d8c05ddaacd771729f98278f4a77f51decf7a227080221cb642ec5ecbcdae",
+    "expertnet_variant_a.bin": "1439cf6e638e19ee2cf09939224fff21b1085d1c5132b54ecbe875a56d7e0919",
+    "expertnet.bin": "35bcd6fbba27697123cb246ddf74c4a79d5559a3c954f7fe3b6cc797268dd573",
+    "answer_counts.txt": "432287e8c8ca2de5c898ecd9426ad113f17c6d13c744f3191518670d2800acd2",
+}
+REQUIRED = [VECTOR, *FIXED, "results.json"]
 
 
 def digest(path):
@@ -39,7 +54,8 @@ def inventory(api, preset):
     files = {}
     for repo in [MAYA, ANGEL, EXTRA]:
         info = api.model_info(repo, revision=REVS[repo], files_metadata=True)
-        assert info.sha == REVS[repo]
+        if info.sha != REVS[repo]:
+            raise ValueError(f"unexpected revision for {repo}")
         for f in info.siblings:
             src = dst = f.rfilename
             if repo == MAYA:
@@ -102,6 +118,13 @@ def verify(root, copies, complete=True):
     if actual.keys() & copies.keys() or recorded != {**actual, **{k: v["sha256"] for k, v in copies.items()}}:
         raise ValueError("SHA256SUMS mismatch")
     missing = [k for k in REQUIRED if k not in local or not local[k].stat().st_size]
+    for k, expected in FIXED.items():
+        if k in actual and actual[k] != expected:
+            raise ValueError(f"unrecognized calibration artifact: {k}")
+    if "results.json" in local and VECTOR in local:
+        results = json.loads(local["results.json"].read_text())
+        if results["fit"]["sha256"] != actual[VECTOR]:
+            raise ValueError("benchmark results do not match the staged vector")
     if "PENDING" in local["README.md"].read_text():
         missing.append("measured tables")
     print("Missing:", ", ".join(missing) or "none")
