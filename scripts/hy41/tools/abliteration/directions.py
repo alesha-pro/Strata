@@ -61,7 +61,11 @@ if __name__ == "__main__":
     means = []
     for name in ["harmless-train", "harmful-train"]:
         x = np.memmap(a.data / (name + ".f32"), dtype="<f4", mode="r").reshape(-1, 3, 42, 3072)
-        if len(x) != 256:
-            raise ValueError("incomplete training captures")
-        means.append(np.mean(x, axis=0, dtype=np.float64))
+        valid = np.isfinite(x[:, 2]).all(axis=(1, 2))
+        if not (64 <= len(x) <= 256 and valid.any() and np.isfinite(x[:, :2]).all()
+                and np.isnan(x[~valid, 2]).all()):
+            raise ValueError("incomplete or invalid training captures")
+        print(len(x), int(valid.sum()))
+        means.append([x[:, 0].mean(0, dtype=np.float64), x[:, 1].mean(0, dtype=np.float64),
+                      x[valid, 2].mean(0, dtype=np.float64)])
     write(a.output, fit(np.stack(means), a.rank), a.span)

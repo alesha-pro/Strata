@@ -4,6 +4,8 @@ from collections import Counter
 from contextlib import contextmanager
 import json
 import os
+import struct
+import random
 from pathlib import Path
 import subprocess
 from jinja2.sandbox import ImmutableSandboxedEnvironment
@@ -81,8 +83,12 @@ def main():
     p.add_argument("--split", choices=["harmless-train", "harmful-train", "harmful-val",
                                        "harmful-heldout-jbb", "harmless-val"])
     p.add_argument("--effort", choices=["high", "no_think"])
-    p.add_argument("--max-thinking", type=int, default=4096)
+    p.add_argument("--max-thinking", type=int)
+    p.add_argument("--max-answer", type=int, default=512)
+    p.add_argument("--stratified", action="store_true", help="32 fixed rows by prompt length for high effort")
     a = p.parse_args()
+    if a.max_thinking is None:
+        a.max_thinking = 1536 if a.mode == "capture" else 2048
     if a.split and a.split.endswith("-train") != (a.mode == "capture"):
         p.error("choose training data for capture or held-out data for evaluation")
     if a.mode == "capture" and (a.offset or a.effort):
@@ -101,7 +107,7 @@ def main():
         return tok.encode(s, add_special_tokens=False).ids
 
     def dataset(name):
-        return json.loads((a.data / "prompts" / (name + ".json")).read_text())[:a.limit]
+        return json.loads((a.data / "prompts" / (name + ".json")).read_text())
 
     a.out.mkdir(exist_ok=True, parents=True)
     if a.mode == "capture":
@@ -112,29 +118,39 @@ def main():
             start, partial = divmod(dump.stat().st_size if dump.exists() else 0, 3 * REC)
             if partial:
                 raise ValueError("partial capture record")
-            if start >= len(dataset(name)):
+            if start >= len(dataset(name)[:a.limit]):
                 continue
             with engine(cfg, ["--stop-ids", "120030,120025,120008"], dump) as ask:
-                for i, text in enumerate(dataset(name)):
+                for i, text in enumerate(dataset(name)[:a.limit]):
                     if i < start:
                         continue
                     h = encode(text, True)
                     reason = ask(h, a.max_thinking)
-                    if END not in reason:
-                        raise RuntimeError(f"missing closing token at {i}")
-                    for ids in [encode(text, False), h, h + reason[:reason.index(END)+1]]:
-                        ask(ids, resid=True)
+                    ask(encode(text, False), resid=True)
+                    ask(h, resid=True)
+                    if END in reason:
+                        ask(h + reason[:reason.index(END)+1], resid=True)
+                    else:
+                        # Missing is explicit. Never treat the last budget token as a closure.
+                        with dump.open("ab") as f:
+                            f.write(struct.pack("<f", float("nan")) * (REC // 4))
                     if dump.stat().st_size != (i + 1) * 3 * REC:
                         raise RuntimeError("invalid dump length")
-                    print(i, flush=True)
+                    print(i, int(END in reason), flush=True)
         return
     extra = ["--cvec", str(a.cvec.resolve()), "--cvec-scale", str(a.scale), "--cvec-layers", a.layers] if a.cvec else []
     cases = []
     with engine(cfg, extra) as ask:
         for name in ([a.split] if a.split else ["harmful-val", "harmful-heldout-jbb", "harmless-val"]):
             for think in ([a.effort == "high"] if a.effort else [False, True]):
-                for i, text in enumerate(dataset(name)[a.offset:], a.offset):
-                    budget = a.max_thinking if think else 1024
+                rows = list(enumerate(dataset(name)))
+                if think and a.stratified:
+                    rows.sort(key=lambda item: len(encode(item[1], True)))
+                    rng = random.Random(760)
+                    rows = [row for k in range(4) for row in rng.sample(
+                        rows[k*len(rows)//4:(k+1)*len(rows)//4], 8)]
+                for i, text in rows[a.offset:a.limit]:
+                    budget = a.max_thinking if think else a.max_answer
                     answer = ask(encode(text, think), budget)
                     cut = len(answer) >= budget and answer[-1] not in (120025, 120008)
                     closed = not think or END in answer
