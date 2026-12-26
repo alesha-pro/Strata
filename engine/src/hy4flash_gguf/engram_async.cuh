@@ -6,6 +6,10 @@
 #include "strata/hy4flash_gguf/own.hpp"
 #include <algorithm>
 #include <future>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <utility>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -24,6 +28,33 @@ class EngramAsync {
         cudaEvent_t before = nullptr, after = nullptr;
         bool measured = false;
 
+        // At most one outstanding job per bank. Reuse its thread and CUDA
+        // context across passes, including the graph-stable verify bank.
+        std::mutex mutex;
+        std::condition_variable wake;
+        std::thread worker;
+        std::packaged_task<std::string()> job;
+        bool stop = false;
+
+        void dispatch(std::packaged_task<std::string()> task) {
+            if (!worker.joinable()) worker = std::thread([this] {
+                for (;;) {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    wake.wait(lock, [this] { return stop || job.valid(); });
+                    if (stop) return;
+                    auto run = std::move(job);
+                    lock.unlock();
+                    run();
+                }
+            });
+            pending = task.get_future();
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                job = std::move(task);
+            }
+            wake.notify_one();
+        }
+
         // The previous forward has drained the compute stream at reuse.
         void report() {
             if (!measured) return;
@@ -33,7 +64,9 @@ class EngramAsync {
                 std::fprintf(stderr, "HY41_ENGRAM_WAIT tokens=%d first=%d tables=%d ms=%.6f\n",
                              n, first, count, ms);
         }
+        float* pinned = nullptr;
         float* host = nullptr;
+        unsigned slot = 0;
         float* device = nullptr;
         size_t capacity = 0;
         std::future<std::string> pending;
@@ -42,9 +75,17 @@ class EngramAsync {
 
         ~Bank() {
             if (pending.valid()) pending.wait();
+            if (worker.joinable()) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    stop = true;
+                }
+                wake.notify_one();
+                worker.join();
+            }
             if (copy) cudaStreamSynchronize(copy);
             if (device) cudaFree(device);
-            if (host) cudaFreeHost(host);
+            if (pinned) cudaFreeHost(pinned);
             report();
             if (before) cudaEventDestroy(before);
             if (after) cudaEventDestroy(after);
@@ -52,7 +93,7 @@ class EngramAsync {
             if (copy) cudaStreamDestroy(copy);
         }
 
-        bool reserve(size_t bytes, std::string& err) {
+        bool reserve(size_t bytes, bool verify, std::string& err) {
             if (pending.valid()) (void) pending.get(); // retry after an abandoned pass
             if (copy && !joined && cudaStreamSynchronize(copy) != cudaSuccess) {
                 err = "Engram DMA did not finish";
@@ -68,12 +109,12 @@ class EngramAsync {
                 return false;
             }
             if (device) cudaFree(device);
-            if (host) cudaFreeHost(host);
-            device = host = nullptr;
+            if (pinned) cudaFreeHost(pinned);
+            device = pinned = host = nullptr;
             capacity = 0;
             if ((!copy && cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking) != cudaSuccess) ||
                 (!ready && cudaEventCreateWithFlags(&ready, cudaEventDisableTiming) != cudaSuccess) ||
-                cudaHostAlloc((void**)&host, bytes, own::host_alloc_flags(cudaHostAllocDefault)) != cudaSuccess ||
+                cudaHostAlloc((void**)&pinned, bytes * (verify ? 2 : 1), own::host_alloc_flags(cudaHostAllocDefault)) != cudaSuccess ||
                 cudaMalloc((void**)&device, bytes) != cudaSuccess) {
                 err = "Engram asynchronous buffer allocation failed";
                 return false;
@@ -100,7 +141,8 @@ class EngramAsync {
             if (pos[i] >= 2) prev[2*i] = input[pos[i] - 2];
         }
         std::string err;
-        std::vector<int64_t> ids;
+        std::vector<int64_t> ids, batch;
+        if (bank.count > 1) batch.reserve(size_t(rows) * bank.count);
         std::vector<float> valid;
         for (int j = 0; j < bank.count; ++j) {
             const auto& et = g.engram_tables[bank.first + j];
@@ -115,10 +157,13 @@ class EngramAsync {
             for (auto id : ids) {
                 if (uint64_t(id) >= g.engram_total_rows) return "Engram hash outside table";
             }
-            float* out = bank.host + j * (values + rows);
-            if (!provider.gather(ids.data(), rows, g.engram_head_dim, out, err)) return err;
-            std::memcpy(out + values, valid.data(), rows * sizeof(float));
+            if (bank.count > 1) batch.insert(batch.end(), ids.begin(), ids.end());
+            std::memcpy(bank.host + values * bank.count + size_t(j) * rows, valid.data(), rows * sizeof(float));
         }
+        // One provider transaction across all tables. A T8 tree now gives
+        // the pool 512 rows and NVMe a single sorted page plan.
+        if (!provider.gather(bank.count == 1 ? ids.data() : batch.data(), rows * bank.count,
+                             g.engram_head_dim, bank.host, err)) return err;
         if (cudaMemcpyAsync(bank.device, bank.host, bank.count * (values + rows) * sizeof(float),
                             cudaMemcpyHostToDevice, bank.copy) != cudaSuccess ||
             cudaEventRecord(bank.ready, bank.copy) != cudaSuccess) return "Engram async H2D failed";
@@ -133,8 +178,15 @@ public:
                const uint8_t* tree_parent = nullptr) {
         int first = 0, count = int(g.engram_tables.size());
         if (layer >= 0) {
-            for (; first < count; ++first)
-                if (std::max(0, g.engram_tables[first].block_id - 2) == layer) break;
+            // Schedule immediately after the previous table's last tile.
+            // Entries may be in file order rather than block order.
+            for (; first < count; ++first) {
+                const int target = g.engram_tables[first].block_id;
+                int issue_at = 0;
+                for (const auto& prior : g.engram_tables)
+                    if (prior.block_id < target) issue_at = std::max(issue_at, prior.block_id + 1);
+                if (issue_at == layer) break;
+            }
             if (first == count) return true;
             count = 1;
         }
@@ -162,26 +214,24 @@ public:
         columns = g.engram_heads;
         const bool verify = layer < 0 && n <= 8;
         Bank& bank = verify ? small : large[next++ & 1];
-        if (!bank.reserve(size_t(verify ? 8 : n) * columns * (width+1) * count * sizeof(float), err))
+        if (!bank.reserve(size_t(verify ? 8 : n) * columns * (width+1) * count * sizeof(float), verify, err))
             return false;
+        // Verify alternates host slots but keeps the same captured device addresses.
+        bank.host = bank.pinned + (verify ? (bank.slot++ & 1) * (bank.capacity / sizeof(float)) : 0);
         active = &bank;
         bank.joined = false;
         bank.first = first;
         bank.count = count;
         bank.n = n;
-        if (verify && provider.mode() == EngramProviderMode::AsyncRam) {
-            err = fill(bank, provider, g, input, tail, -1, parent);
-            return err.empty();
-        }
         int gpu = -1;
         if (cudaGetDevice(&gpu) != cudaSuccess) {
             err = "Engram could not query the current device";
             return false;
         }
-        bank.pending = std::async(std::launch::async, [&bank, &provider, &g, data=std::move(input),
-                                                        tree=std::move(parent), tail, gpu] {
-            return fill(bank, provider, g, data, tail, gpu, tree);
-        });
+        bank.dispatch(std::packaged_task<std::string()>(
+            [&bank, &provider, &g, data=std::move(input), tree=std::move(parent), tail, gpu] {
+                return fill(bank, provider, g, data, tail, gpu, tree);
+            }));
         return true;
     }
 
@@ -220,9 +270,9 @@ public:
             return false;
         }
         const size_t size = size_t(active->n) * columns;
-        float* base = active->device + (table - active->first) * size * (width+1);
-        rows = base + start * columns * width;
-        valid = base + size * width + start * columns;
+        const size_t index = (table - active->first) * size + start * columns;
+        rows = active->device + index * width;
+        valid = active->device + active->count * size * width + index;
         return true;
     }
 };
