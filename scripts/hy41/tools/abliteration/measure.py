@@ -35,7 +35,10 @@ def engine(cfg, extra, dump=None):
         def lines():
             for line in proc.stdout:
                 if line.startswith("ERR"):
-                    raise RuntimeError("engine error")
+                    kinds = ("graph", "allocation", "memory", "indexer", "RESID", "failed", "layer",
+                             "cache", "CUDA", "capacity", "context", "engram", "shape", "tile",
+                             "mismatch", "expert", "EP", "device", "token", "attention", "prefix")
+                    raise RuntimeError("engine error: " + " ".join(k for k in kinds if k in line))
                 yield line
             raise RuntimeError("engine exited")
 
@@ -117,7 +120,11 @@ def main():
             dump = a.out / (name + ".f32")
             start, partial = divmod(dump.stat().st_size if dump.exists() else 0, 3 * REC)
             if partial:
-                raise ValueError("partial capture record")
+                if partial % REC:
+                    raise ValueError("short write in capture file")
+                # Restart this item after an interrupted RESID sequence.
+                with dump.open("r+b") as f:
+                    f.truncate(start * 3 * REC)
             if start >= len(dataset(name)[:a.limit]):
                 continue
             with engine(cfg, ["--stop-ids", "120030,120025,120008"], dump) as ask:
