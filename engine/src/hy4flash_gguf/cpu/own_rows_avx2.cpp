@@ -18,9 +18,9 @@ template<int T>
 inline __m256i unpack(const uint8_t* p, int g) {
     if constexpr (T == 11) {
         const auto lo = _mm256_and_si256(_mm256_srli_epi16(load256(p+32+32*(g/4)), 2*(g&3)), _mm256_set1_epi8(3));
-        const auto hi = _mm256_and_si256(_mm256_srli_epi16(load256(p), g), _mm256_set1_epi8(1));
-        const auto neg = _mm256_cmpeq_epi8(hi, _mm256_setzero_si256());
-        return _mm256_sub_epi8(lo, _mm256_and_si256(neg, _mm256_set1_epi8(4)));
+        // Align the sign plane with bit 2. A cleared high bit subtracts 4.
+        const auto h = g>=2 ? _mm256_srli_epi16(load256(p),g-2) : _mm256_slli_epi16(load256(p),2-g);
+        return _mm256_sub_epi8(lo,_mm256_andnot_si256(h,_mm256_set1_epi8(4)));
     } else if constexpr (T == 13) {
         const auto lo = _mm256_and_si256(_mm256_srli_epi16(load256(p+48+32*(g/2)), 4*(g&1)), _mm256_set1_epi8(15));
         const auto hi = _mm256_and_si256(_mm256_srli_epi16(load256(p+16), g), _mm256_set1_epi8(1));
@@ -49,25 +49,28 @@ struct DotBytes { __m256i magnitude, sign; };
 
 template<int T>
 inline DotBytes dot_bytes(const uint8_t* p, int g) {
-    if constexpr (T == 16 || T == 22) {
-        // The magnitude codebooks have 256/1024 entries. Gather four
-        // 8-byte vectors, then expand sign codes entirely in registers.
-        const auto* codes = p + 2 + (T == 16 ? 8 : 4)*g;
-        auto idx = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(lowbit::u32(codes)));
-        __m128i signs;
-        if constexpr (T == 22) {
-            auto hi = _mm_srlv_epi32(_mm_set1_epi32(p[66+g]), _mm_setr_epi32(0,2,4,6));
-            idx = _mm_or_si128(idx,_mm_slli_epi32(_mm_and_si128(hi,_mm_set1_epi32(3)),8));
-            signs = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(lowbit::u32(p+34+4*g)));
-        } else {
-            const auto bits = _mm_set1_epi32(lowbit::u32(codes+4));
-            signs = _mm_and_si128(_mm_srlv_epi32(bits,_mm_setr_epi32(0,7,14,21)),_mm_set1_epi32(127));
-            // The eighth sign is the parity of the first seven.
-            const auto parity = _mm_setr_epi8(0,-128,-128,0,-128,0,0,-128,-128,0,0,-128,0,-128,-128,0);
-            signs = _mm_or_si128(signs,_mm_shuffle_epi8(parity,_mm_xor_si128(signs,_mm_srli_epi32(signs,4))));
-        }
-        const auto* table = T == 16 ? iq2xxs_grid : iq2s_grid;
-        const auto mag = _mm256_i32gather_epi64(reinterpret_cast<const long long*>(table),idx,8);
+    if constexpr (T == 22) {
+        // Four independent scalar loads avoid a microcoded AVX2 qword gather.
+        const auto* codes = p+2+4*g;
+        const unsigned hi = p[66+g];
+        const auto mag = _mm256_set_epi64x(iq2s_grid[codes[3] | ((hi&192)<<2)],
+                                            iq2s_grid[codes[2] | ((hi&48)<<4)],
+                                            iq2s_grid[codes[1] | ((hi&12)<<6)],
+                                            iq2s_grid[codes[0] | ((hi&3)<<8)]);
+        const auto bits = _mm256_shuffle_epi8(_mm256_set1_epi32(lowbit::u32(p+34+4*g)),
+            _mm256_set_epi64x(0x0303030303030303LL,0x0202020202020202LL,0x0101010101010101LL,0));
+        const auto sel = _mm256_set1_epi64x(0x8040201008040201ULL);
+        const auto neg = _mm256_cmpeq_epi8(_mm256_and_si256(bits,sel),sel);
+        return {mag, _mm256_or_si256(neg,_mm256_set1_epi8(1))};
+    } else if constexpr (T == 16) {
+        const auto* codes = p+2+8*g;
+        const auto idx = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(lowbit::u32(codes)));
+        const auto bits7 = _mm_set1_epi32(lowbit::u32(codes+4));
+        auto signs = _mm_and_si128(_mm_srlv_epi32(bits7,_mm_setr_epi32(0,7,14,21)),_mm_set1_epi32(127));
+        // The eighth sign is the parity of the first seven.
+        const auto parity = _mm_setr_epi8(0,-128,-128,0,-128,0,0,-128,-128,0,0,-128,0,-128,-128,0);
+        signs = _mm_or_si128(signs,_mm_shuffle_epi8(parity,_mm_xor_si128(signs,_mm_srli_epi32(signs,4))));
+        const auto mag = _mm256_i32gather_epi64(reinterpret_cast<const long long*>(iq2xxs_grid),idx,8);
         const auto bits = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(signs),
             _mm256_set_epi64x(0x0c0c0c0c0c0c0c0cLL,0x0808080808080808LL,0x0404040404040404LL,0));
         const auto sel = _mm256_set1_epi64x(0x8040201008040201ULL);
@@ -78,6 +81,23 @@ inline DotBytes dot_bytes(const uint8_t* p, int g) {
     } else {
         const auto q = unpack<T>(p,g);
         return {_mm256_abs_epi8(q),q};
+    }
+}
+
+template<int T>
+inline __m256i group_scale(const uint8_t* p, int g) {
+    if constexpr (T == 11) {
+        // Read the two adjacent half-group scales together. A byte shuffle
+        // broadcasts the two six-bit values to their respective 128-bit halves.
+        const int lo = lowbit::u16(p+96+2*(g&3)) >> (g&4);
+        const int hi = lowbit::u16(p+104+2*(g&1)) >> (g&6);
+        const int pair = (lo & 0x0f0f) | ((hi & 0x0303)<<4);
+        // 0x80 in each odd byte zero-extends the shuffled byte.
+        const auto mask = _mm256_set_m128i(_mm_set1_epi16(short(0x8001)), _mm_set1_epi16(short(0x8000)));
+        return _mm256_sub_epi16(_mm256_shuffle_epi8(_mm256_set1_epi16(short(pair)),mask), _mm256_set1_epi16(32));
+    } else {
+        return _mm256_set_m128i(_mm_set1_epi16(short(lowbit::scale<T>(p,g,1))),
+                                 _mm_set1_epi16(short(lowbit::scale<T>(p,g,0))));
     }
 }
 
@@ -104,8 +124,7 @@ inline void dot_chunk(const uint8_t* w, size_t stride, int64_t k, const void* co
                 constexpr bool paired = N > 1 && (T == 11 || T == 16 || T == 22);
                 const int g = paired ? step/2 + 4*(step&1) : step;
                 const auto q = dot_bytes<T>(p,g);
-                const auto scale = _mm256_set_m128i(_mm_set1_epi16(short(lowbit::scale<T>(p,g,1))),
-                                                    _mm_set1_epi16(short(lowbit::scale<T>(p,g,0))));
+                const auto scale = group_scale<T>(p,g);
                 for (int t=0; t<N; ++t) {
                     const auto& a = ab(act[t])[8*b+g];
                     const auto pairs = _mm256_maddubs_epi16(q.magnitude,_mm256_sign_epi8(load256(a.q),q.sign));
@@ -129,9 +148,81 @@ inline void dot_chunk(const uint8_t* w, size_t stride, int64_t k, const void* co
     }
 }
 
+// Store each token's activation in group order. Only the d field enters
+// these symmetric dots. The per-block activation sum is unused.
+template<int M>
+struct ActTile {
+    __m256i q[96][M];
+    float d[96][M];
+};
+
+template<int T, int M, int L>
+inline void lane_dot(const uint8_t* row, int blocks, const ActTile<M>& x, __m256* out) {
+    __m256 acc[M] = {};
+    for (int b=0; b<blocks; ++b) {
+        const auto* p = row + b*lowbit::bytes(T);
+        const float d = h2f(lowbit::d<T>(p))*lowbit::unit<T>();
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 8
+#pragma GCC unroll 2
+#endif
+        for (int g=L; g<8; g+=4) {
+            const auto q = dot_bytes<T>(p,g);
+            const auto scale = group_scale<T>(p,g);
+            const int i = 8*b+g;
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
+            // Keep the eight sums in registers at the unpack/dot boundary.
+            // Without this constraint GCC spills live sums to schedule the
+            // next unpack early. No instructions or memory fence emitted.
+            if constexpr (M == 8) {
+                __asm__("" : "+x"(acc[0]), "+x"(acc[1]), "+x"(acc[2]), "+x"(acc[3]),
+                             "+x"(acc[4]), "+x"(acc[5]), "+x"(acc[6]), "+x"(acc[7])
+                           : "x"(q.sign), "x"(q.magnitude), "x"(scale));
+            }
+#endif
+            for (int t=0; t<M; ++t) {
+                const auto pairs = _mm256_maddubs_epi16(q.magnitude,_mm256_sign_epi8(x.q[i][t],q.sign));
+                const auto dot = _mm256_cvtepi32_ps(_mm256_madd_epi16(pairs,scale));
+                acc[t] = _mm256_fmadd_ps(dot,_mm256_set1_ps(d*x.d[i][t]),acc[t]);
+            }
+        }
+    }
+    for (int t=0; t<M; ++t) out[t]=acc[t];
+}
+
+template<int T, int M>
+void tiled_rows(const uint8_t* w, size_t stride, int64_t k, const void* const* act,
+                int r0, int r1, float* const* out) {
+    ActTile<M> x;
+    for (int i=0; i<k/32; ++i) {
+        for (int t=0; t<M; ++t) {
+            const auto& a = ab(act[t])[i];
+            x.q[i][t] = load256(a.q);
+            x.d[i][t] = a.d;
+        }
+    }
+    // A whole encoded row fits in L1. Walk a single lane group through all
+    // superblocks before moving on, keeping only M accumulators live.
+    for (int r=r0; r<r1; ++r) {
+        __m256 sums[4][M];
+        const auto* row = w + r*stride;
+        lane_dot<T,M,0>(row,k/256,x,sums[0]);
+        lane_dot<T,M,2>(row,k/256,x,sums[2]);
+        lane_dot<T,M,1>(row,k/256,x,sums[1]);
+        lane_dot<T,M,3>(row,k/256,x,sums[3]);
+        for (int t=0; t<M; ++t)
+            out[t][r] = butterfly_x4(sums[0][t],sums[1][t],sums[2][t],sums[3][t]);
+    }
+}
+
 template<int T>
 void dot_lowbit(const uint8_t* w, size_t stride, int64_t k, const void* const* act,
                 int nt, int r0, int r1, float* const* out) {
+    if constexpr (T == 11 || T == 22) {
+        if (k==1536 || k==3072) {
+            if (nt==4) return tiled_rows<T,4>(w,stride,k,act,r0,r1,out);
+            if (nt==8) return tiled_rows<T,8>(w,stride,k,act,r0,r1,out);
+        }
+    }
     // Widths up to eight share the same weight pass. Only the N=1 case
     // needs to keep the four lane accumulators resident at all times.
     while (nt >= 8) {
