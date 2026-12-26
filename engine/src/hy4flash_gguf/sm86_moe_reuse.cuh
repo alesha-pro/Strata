@@ -57,13 +57,20 @@ __device__ __forceinline__ Block unpack(Ptr row, int k, const Tables& lut) {
     if constexpr (T==16 || T==18) {
         unsigned bits = u32(p + (T==16 ? 6+8*i : 66+4*i));
         v.lo.d = v.hi.d = fp(p)*(1+2*(bits>>28))*(T==16 ? .125f : .25f);
+        // IQ block strides only guarantee halfword alignment. Read
+        // two indices at once and keep all four lookups in registers.
         Ptr q = p+2+8*i;
+        const unsigned idx0 = u32(q);
+        const unsigned idx1 = T==18 ? u32(q+4) : 0;
         #pragma unroll
         for (int a=0;a<4;++a) {
             uint64_t mask = lut.signs[(bits>>(7*a))&127];
             uint64_t mag;
-            if constexpr (T==16) mag=lut.iq2[q[a]];
-            else mag=lut.iq3[q[2*a]] | (uint64_t(lut.iq3[q[2*a+1]])<<32);
+            if constexpr (T==16) mag=lut.iq2[(idx0>>(8*a))&255];
+            else {
+                unsigned pair = (a<2 ? idx0 : idx1)>>(16*(a%2));
+                mag=lut.iq3[pair&255] | (uint64_t(lut.iq3[(pair>>8)&255])<<32);
+            }
             #pragma unroll
             for (int n=0;n<2;++n) {
                 unsigned sign = unsigned(mask>>(32*n));
