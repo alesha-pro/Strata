@@ -299,7 +299,7 @@ static bool check_heads(Team& team, int heads, int window, cudaStream_t stream) 
         if (!team.plan_sequence({layer,heads,m,stride,ring,window,cells,8,8,8,8,8,8,8}))
             throw std::runtime_error("sequence plan declined");
         std::string err;
-        auto* mc = mat_ctx(m,width,3072*width,stream,err);
+        auto* mc = mat_ctx(m,width,13824*3072,stream,err);
         if (!mc) throw std::runtime_error("sequence reference context: "+err);
         auto* gate = matrix(3072,256);
         auto* wo = matrix(256,3072);
@@ -463,6 +463,7 @@ int main() try {
     }
     // A 257-row prompt crosses two tile boundaries in the DMA overlap test.
     auto team = Team::create(ranks, layers, 0, {}, overlap ? 128 : sequence_parallel() ? 4096 : 2048);
+    if (sequence_parallel()) team->limit_projection(13824*3072);
     constexpr int m = 257;
     std::vector<float> x(m*dim, 0.5f), rw(m*picks), output(m*dim);
     std::vector<int32_t> ids(m*picks);

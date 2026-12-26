@@ -57,9 +57,15 @@ protected:
     struct IndexRange {
         int block = -1, base = 0, capacity = 0;
     } index_range;
+    size_t projection_elems = 3072u*16384;
     uint64_t prefix_epoch = 1;
     bool ragged_window(int rows) const { return rows == ragged_rows_; }
 public:
+    // Set during construction, before the first peer GEMM. DenseGemm
+    // derives the row stripe size (and hence its GEMM shape) from this cap.
+    void limit_projection(size_t elems) {
+        if (elems && elems < projection_elems) projection_elems = elems;
+    }
     void invalidate_prefix() { ++prefix_epoch; }
     // Only the contiguous prefill caller knows the block and absolute base.
     // Bind them for this indexer call, including the no-selection case.

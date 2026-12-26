@@ -1602,7 +1602,10 @@ public:
     // QB and WO run sequentially and share the same rank-local GEMM arena.
     void prepare_gemm(Rank& r) {
         if (r.wo) return;
-        constexpr size_t elems = 3072*16384, workspace = 32u << 20;
+        // Match mat_ctx's dequantization stripes. For 64 heads the
+        // 81 MiB slab splits gate/WO where a 96 MiB slab would not.
+        constexpr size_t workspace = 32u << 20;
+        const size_t elems = projection_elems;
         // QB writes at most 256*32 floats per row and WO uses at most
         // 16384/2 + 3072. Neither uses the upper half of the routed
         // arena. Keep the dequantization slab size identical in both cases.
@@ -1673,7 +1676,7 @@ public:
             select(g);
             size_t free,total;
             check(cudaMemGetInfo(&free,&total),"EP sequence budget");
-            const size_t gemm = r.wo ? 0 : (32ull<<20) + (room < 3072*16384 ? (96ull<<20) : 0);
+            const size_t gemm = r.wo ? 0 : (32ull<<20) + (room < projection_elems ? 2*projection_elems : 0);
             const auto found = r.replica.find(x.block);
             const auto* old = found == r.replica.end() ? nullptr : &found->second;
             if (old && old->cache && old->capacity != capacity) return false;

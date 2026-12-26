@@ -4652,6 +4652,7 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
                 });
             }
             auto team = peer::Team::create(ranks, layers, opt.expert_vram_bytes, reserve, expert_rows, work);
+            if (peer::sequence_parallel()) team->limit_projection(elems);
             const auto stats = team->finish();
             if (upload.valid()) {
                 if (!upload.get()) return false;
