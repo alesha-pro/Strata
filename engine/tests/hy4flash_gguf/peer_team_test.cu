@@ -137,7 +137,8 @@ static void check_index(Team& team, int m, int live, int fmt, cudaStream_t s) {
     for (void* buf : std::vector<void*>{dq,dw,dk,pooled,dp,out,scores}) check(cudaFree(buf),"index free");
 }
 
-static void check_heads(Team& team, int heads, int window, cudaStream_t stream) {
+static bool check_heads(Team& team, int heads, int window, cudaStream_t stream) {
+    bool matched = true;
     // Compare a contiguous primary result to the peer slices with real Q8
     // layouts, nonuniform values, per-query visibility and unequal sinks.
     const int stride = sequence_parallel() ? 4096 : window ? 256 : 2048;
@@ -289,8 +290,8 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
     }
     if (mirror) team.verifier_prefix(false,0,nullptr);
     if (sequence_parallel()) for (int m : {512,2048}) {
-        // The first shape preserves parent GEMM dimensions. The second runs
-        // the native local dimensions on both two and four ranks. Treat the
+        // The first shape exercises small padded GEMMs. The second runs
+        // wider token partitions including the 512-column boundary. Treat the
         // independently generated weights as different immutable layers.
         const int layer = heads + int(m > 512);
         const int width = heads*256, ring = window ? stride-1 : 0;
@@ -400,9 +401,10 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
         mat_ctx_release();
         for (void* p : std::vector<void*>{gate,wo,src,q8,q,qr,qa,y,raw,out,sc,at,sel})
             if (p) check(cudaFree(p),"free sequence");
-        if (!exact) throw std::runtime_error("sequence result mismatch");
+        matched &= exact;
     }
     for (void* p : std::vector<void*>{k,v,qb,dl,dp,ds,kp}) check(cudaFree(p), "free");
+    return matched;
 }
 
 static void check_growth(cudaStream_t stream) {
@@ -626,9 +628,10 @@ int main() try {
     }
     if (!overlap && stats.slots == experts) check_moe_layout(*team,w,s);
     // The optional query projection and sparse key bits must not skip the head checks.
+    bool heads_match = true;
     if ((attention_mode() & 3) == 3) {
-        check_heads(*team,32,0,s);
-        check_heads(*team,64,128,s);
+        heads_match &= check_heads(*team,32,0,s);
+        heads_match &= check_heads(*team,64,128,s);
     }
     if (indexer_enabled(m) && !overlap) {
         check_index(*team,257,535,kIdxQ8,s);
@@ -658,6 +661,7 @@ int main() try {
     team.reset();
     for (void* ptr : std::vector<void*>{dx, dr, dy, di, w, q, baseline}) check(cudaFree(ptr), "free");
     check(cudaStreamDestroy(s), "destroy");
+    if (!heads_match) throw std::runtime_error("sequence result mismatch");
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "peer_team_test: %s\n", e.what());
