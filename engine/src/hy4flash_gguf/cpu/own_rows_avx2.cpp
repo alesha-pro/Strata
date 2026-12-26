@@ -45,7 +45,7 @@ inline __m256i unpack(const uint8_t* p, int g) {
     }
 }
 
-struct DotBytes { __m256i magnitude, sign; };
+struct DotBytes { __m256i magnitude, sign; uint32_t xxs = 0; };
 
 template<int T>
 inline DotBytes dot_bytes(const uint8_t* p, int g) {
@@ -62,22 +62,26 @@ inline DotBytes dot_bytes(const uint8_t* p, int g) {
         const auto sel = _mm256_set1_epi64x(0x8040201008040201ULL);
         const auto neg = _mm256_cmpeq_epi8(_mm256_and_si256(bits,sel),sel);
         return {mag, _mm256_or_si256(neg,_mm256_set1_epi8(1))};
-    } else if constexpr (T == 16) {
+    } else if constexpr (T == 16 || T == 18) {
+        // Each XXS group has four parity-coded signs and one shared scale.
+        // IQ2 stores them after four indices into the 8-byte grid. IQ3 uses a
+        // separate plane and eight indices into the 4-byte grid.
         const auto* codes = p+2+8*g;
-        const auto idx = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(lowbit::u32(codes)));
-        const auto bits7 = _mm_set1_epi32(lowbit::u32(codes+4));
-        auto signs = _mm_and_si128(_mm_srlv_epi32(bits7,_mm_setr_epi32(0,7,14,21)),_mm_set1_epi32(127));
-        // The eighth sign is the parity of the first seven.
-        const auto parity = _mm_setr_epi8(0,-128,-128,0,-128,0,0,-128,-128,0,0,-128,0,-128,-128,0);
-        signs = _mm_or_si128(signs,_mm_shuffle_epi8(parity,_mm_xor_si128(signs,_mm_srli_epi32(signs,4))));
-        const auto mag = _mm256_i32gather_epi64(reinterpret_cast<const long long*>(iq2xxs_grid),idx,8);
-        const auto bits = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(signs),
-            _mm256_set_epi64x(0x0c0c0c0c0c0c0c0cLL,0x0808080808080808LL,0x0404040404040404LL,0));
-        const auto sel = _mm256_set1_epi64x(0x8040201008040201ULL);
-        const auto neg = _mm256_cmpeq_epi8(_mm256_and_si256(bits,sel),sel);
-        // PSIGNB needs only the sign, so leave the codebook magnitudes
-        // unsigned for MADDUBSW instead of negating and undoing the sign.
-        return {mag, _mm256_or_si256(neg,_mm256_set1_epi8(1))};
+        const auto word = lowbit::u32(T == 16 ? codes+4 : p+66+4*g);
+        __m256i mag;
+        if constexpr (T == 16) {
+            mag = _mm256_set_epi64x(iq2xxs_grid[codes[3]],iq2xxs_grid[codes[2]],
+                                    iq2xxs_grid[codes[1]],iq2xxs_grid[codes[0]]);
+        } else {
+            mag = _mm256_set_epi32(iq3xxs_grid[codes[7]],iq3xxs_grid[codes[6]],
+                                   iq3xxs_grid[codes[5]],iq3xxs_grid[codes[4]],
+                                   iq3xxs_grid[codes[3]],iq3xxs_grid[codes[2]],
+                                   iq3xxs_grid[codes[1]],iq3xxs_grid[codes[0]]);
+        }
+        // PSIGNB needs +/-1. Leave the magnitudes unsigned for MADDUBSW.
+        const auto neg = _mm256_set_epi64x(ksigns64[(word>>21)&127],ksigns64[(word>>14)&127],
+                                            ksigns64[(word>>7)&127],ksigns64[word&127]);
+        return {mag,_mm256_or_si256(neg,_mm256_set1_epi8(1)),word};
     } else {
         const auto q = unpack<T>(p,g);
         return {_mm256_abs_epi8(q),q};
@@ -85,8 +89,10 @@ inline DotBytes dot_bytes(const uint8_t* p, int g) {
 }
 
 template<int T>
-inline __m256i group_scale(const uint8_t* p, int g) {
-    if constexpr (T == 11) {
+inline __m256i group_scale(const uint8_t* p, int g, const DotBytes& q) {
+    if constexpr (T == 16 || T == 18) {
+        return _mm256_set1_epi16(short(2*(q.xxs>>28)+1));
+    } else if constexpr (T == 11) {
         // Read the two adjacent half-group scales together. A byte shuffle
         // broadcasts the two six-bit values to their respective 128-bit halves.
         const int lo = lowbit::u16(p+96+2*(g&3)) >> (g&4);
@@ -108,7 +114,7 @@ inline void dot_chunk(const uint8_t* w, size_t stride, int64_t k, const void* co
         __m256 sums[N][4] = {};
         for (int b=0; b<k/256; ++b) {
             const auto* p = w + stride*r + b*lowbit::bytes(T);
-            if constexpr (N > 1 && (T == 11 || T == 16 || T == 22)) {
+            if constexpr (N > 1 && (T == 11 || T == 16 || T == 18 || T == 22)) {
                 if (b+2 < k/256) _mm_prefetch(reinterpret_cast<const char*>(p+2*lowbit::bytes(T)), _MM_HINT_T0);
             }
             const float d = h2f(lowbit::d<T>(p)) * lowbit::unit<T>();
@@ -121,10 +127,10 @@ inline void dot_chunk(const uint8_t* w, size_t stride, int64_t k, const void* co
                 // Visit both groups of one lane before changing lanes. This
                 // keeps the tile's M accumulators live across both FMAs without
                 // changing the per-lane order (0,4), (1,5), (2,6), (3,7).
-                constexpr bool paired = N > 1 && (T == 11 || T == 16 || T == 22);
+                constexpr bool paired = N > 1 && (T == 11 || T == 16 || T == 18 || T == 22);
                 const int g = paired ? step/2 + 4*(step&1) : step;
                 const auto q = dot_bytes<T>(p,g);
-                const auto scale = group_scale<T>(p,g);
+                const auto scale = group_scale<T>(p,g,q);
                 for (int t=0; t<N; ++t) {
                     const auto& a = ab(act[t])[8*b+g];
                     const auto pairs = _mm256_maddubs_epi16(q.magnitude,_mm256_sign_epi8(load256(a.q),q.sign));
@@ -157,17 +163,22 @@ struct ActTile {
 };
 
 template<int T, int M, int L>
-inline void lane_dot(const uint8_t* row, int blocks, const ActTile<M>& x, __m256* out) {
-    __m256 acc[M] = {};
+inline void lane_dot(const uint8_t* row, int blocks, const ActTile<M>& x, __m256 (&out)[4][M]) {
+    // A short tile can keep two independent lanes live. Reuse the header
+    // and interleave the table lookups without changing either FMA chain.
+    constexpr int lanes = M <= 2 ? 2 : 1;
+    __m256 acc[lanes*M] = {};
     for (int b=0; b<blocks; ++b) {
         const auto* p = row + b*lowbit::bytes(T);
         const float d = h2f(lowbit::d<T>(p))*lowbit::unit<T>();
 #if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 8
-#pragma GCC unroll 2
+#pragma GCC unroll 4
 #endif
-        for (int g=L; g<8; g+=4) {
+        for (int step=0; step<2*lanes; ++step) {
+            const int lane = step%lanes;
+            const int g = L+lane+4*(step/lanes);
             const auto q = dot_bytes<T>(p,g);
-            const auto scale = group_scale<T>(p,g);
+            const auto scale = group_scale<T>(p,g,q);
             const int i = 8*b+g;
 #if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
             // Keep the eight sums in registers at the unpack/dot boundary.
@@ -182,11 +193,20 @@ inline void lane_dot(const uint8_t* row, int blocks, const ActTile<M>& x, __m256
             for (int t=0; t<M; ++t) {
                 const auto pairs = _mm256_maddubs_epi16(q.magnitude,_mm256_sign_epi8(x.q[i][t],q.sign));
                 const auto dot = _mm256_cvtepi32_ps(_mm256_madd_epi16(pairs,scale));
-                acc[t] = _mm256_fmadd_ps(dot,_mm256_set1_ps(d*x.d[i][t]),acc[t]);
+                auto& sum = acc[lane*M+t];
+                sum = _mm256_fmadd_ps(dot,_mm256_set1_ps(d*x.d[i][t]),sum);
             }
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
+            // IQ3 needs eight independent table loads on the next unpack.
+            if constexpr (M == 8 && T == 18) {
+                __asm__("" : "+x"(acc[0]), "+x"(acc[1]), "+x"(acc[2]), "+x"(acc[3]),
+                             "+x"(acc[4]), "+x"(acc[5]), "+x"(acc[6]), "+x"(acc[7]));
+            }
+#endif
         }
     }
-    for (int t=0; t<M; ++t) out[t]=acc[t];
+    for (int l=0; l<lanes; ++l)
+        for (int t=0; t<M; ++t) out[L+l][t]=acc[l*M+t];
 }
 
 template<int T, int M>
@@ -200,15 +220,17 @@ void tiled_rows(const uint8_t* w, size_t stride, int64_t k, const void* const* a
             x.d[i][t] = a.d;
         }
     }
-    // A whole encoded row fits in L1. Walk a single lane group through all
-    // superblocks before moving on, keeping only M accumulators live.
+    // A whole encoded row fits in L1. Walk one or two lanes through all
+    // superblocks at a time, keeping at most eight accumulators live.
     for (int r=r0; r<r1; ++r) {
         __m256 sums[4][M];
         const auto* row = w + r*stride;
-        lane_dot<T,M,0>(row,k/256,x,sums[0]);
-        lane_dot<T,M,2>(row,k/256,x,sums[2]);
-        lane_dot<T,M,1>(row,k/256,x,sums[1]);
-        lane_dot<T,M,3>(row,k/256,x,sums[3]);
+        lane_dot<T,M,0>(row,k/256,x,sums);
+        lane_dot<T,M,2>(row,k/256,x,sums);
+        if constexpr (M>2) {
+            lane_dot<T,M,1>(row,k/256,x,sums);
+            lane_dot<T,M,3>(row,k/256,x,sums);
+        }
         for (int t=0; t<M; ++t)
             out[t][r] = butterfly_x4(sums[0][t],sums[1][t],sums[2][t],sums[3][t]);
     }
@@ -217,8 +239,12 @@ void tiled_rows(const uint8_t* w, size_t stride, int64_t k, const void* const* a
 template<int T>
 void dot_lowbit(const uint8_t* w, size_t stride, int64_t k, const void* const* act,
                 int nt, int r0, int r1, float* const* out) {
-    if constexpr (T == 11 || T == 22) {
+    if constexpr (T == 11 || T == 16 || T == 18 || T == 22) {
         if (k==1536 || k==3072) {
+            if constexpr (T == 16 || T == 18) {
+                if (nt==1) return tiled_rows<T,1>(w,stride,k,act,r0,r1,out);
+                if (nt==2) return tiled_rows<T,2>(w,stride,k,act,r0,r1,out);
+            }
             if (nt==4) return tiled_rows<T,4>(w,stride,k,act,r0,r1,out);
             if (nt==8) return tiled_rows<T,8>(w,stride,k,act,r0,r1,out);
         }
