@@ -727,7 +727,7 @@ void ExpertPool::diag(std::FILE* f) const {
     if (numa_n_ > 0) std::fprintf(f, "  expert pool NUMA slices:%s\n", numa_counters().c_str());
     std::fprintf(f, "  expert pool threads:");
     for (int i = 0; i < n_; ++i) {
-        const int32_t s = wstate_[(size_t) i].load();
+        const int32_t s = wstate_[(size_t) i].state.load();
         if (s == kParked) std::fprintf(f, " w%d=parked", i);
         else if (s == kSleeping) std::fprintf(f, " w%d=sleeping", i);
         else if (s == kBetween) std::fprintf(f, " w%d=draining", i);
@@ -746,9 +746,17 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     if (tasks < 0 || tasks > kMaxTasks) throw std::invalid_argument("expert pool tasks must be in 0..4096");
     pinned_ = pin;
     layout_ = logical_cpu_layout();   // now, before anything pins the caller (Linux reads the calling thread's allowed CPUs)
-    if (spread_ccx) spin_before_sleep_ = std::chrono::microseconds(200);
     if (const char* e = std::getenv("STRATA_POOL_SPIN_US"))   // a test knob; see kSpinBeforeSleep
         spin_before_sleep_ = std::chrono::microseconds((std::max)(0, std::atoi(e)));
+    else if (spread_ccx) {
+        spin_before_sleep_ = std::chrono::microseconds(200);
+        // Zero disables the extension. Bound even an explicit burst budget
+        // so this pool will sleep between requests.
+        const char* us = std::getenv("STRATA_HY4_CPU_SPIN_US");
+        const long budget = us ? std::strtol(us, nullptr, 10) : 2000;
+        if (budget > spin_before_sleep_.count())
+            burst_spin_ = std::chrono::microseconds((std::min)(budget, 20000L));
+    }
     // STRATA_NUMA_SPLIT, read here for the worker count (the split itself is decided below, once the count is known).
     // 0.2.2: with 2 or more NUMA nodes and neither variable set the split is tried by itself, and STRATA_NUMA_POOL=0 turns that
     // off (numa_pool.hpp).  One node: pick_numa_pool says Unchanged and nothing below differs from the pool before the split.
@@ -887,8 +895,8 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     plan_logical_ = plan_in.logical;
     if (n_ < 1) n_ = 1;
     scratch_.resize((size_t) n_);
-    wstate_.reset(new std::atomic<int32_t>[(size_t) n_]);
-    for (int i = 0; i < n_; ++i) wstate_[(size_t) i].store(kParked);
+    wstate_.reset(new WorkerState[(size_t) n_]);
+    local_park_ = spread_ccx;
     hstate_ms_.store(now_ms());
     g_diag_pool.store(this);
     strata::core::diag_pool_fn().store(&diag_active_pool);
@@ -1032,6 +1040,7 @@ void ExpertPool::worker(int id) {
         // After `kSpinBeforeSleep` with no work the worker sleeps instead (issue #4).  The clock is read once
         // every 1024 pauses, so the spin itself is unchanged.
         const auto parked_at = std::chrono::steady_clock::now();
+        const auto spin = burst_.load(std::memory_order_relaxed) ? burst_spin_ : spin_before_sleep_;
         uint32_t spins = 0;
         const uint64_t um = umwait_cycles();
 #if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
@@ -1054,15 +1063,15 @@ void ExpertPool::worker(int id) {
                 strata_cpu_pause();
                 if ((++spins & 1023u) != 0) continue;
             }
-            if (std::chrono::steady_clock::now() - parked_at < spin_before_sleep_) continue;
+            if (std::chrono::steady_clock::now() - parked_at < spin) continue;
             std::unique_lock<std::mutex> lk(sleep_mu_);
-            wstate_[(size_t) id].store(kSleeping, std::memory_order_relaxed);
+            wstate_[(size_t) id].state.store(kSleeping, std::memory_order_relaxed);
             sleepers_.fetch_add(1, std::memory_order_seq_cst);
             sleep_cv_.wait(lk, [&] {
                 return epoch_.load(std::memory_order_seq_cst) != seen || stop_.load(std::memory_order_relaxed);
             });
             sleepers_.fetch_sub(1, std::memory_order_relaxed);
-            wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
+            wstate_[(size_t) id].state.store(kParked, std::memory_order_relaxed);
         }
         if (stop_.load(std::memory_order_acquire)) return;
         // acquire: the batch this epoch published (`head`, and the description before it) is visible from here
@@ -1072,9 +1081,9 @@ void ExpertPool::worker(int id) {
         // Drain: one claim per iteration, so a slow worker takes fewer experts and a fast one takes more.
         // Every job is the same size (all experts are 1,382,400 bytes), so there is nothing to schedule.  Only
         // this epoch's jobs: if the host has already moved on, the claims fail and the worker parks again.
-        wstate_[(size_t) id].store(kBetween, std::memory_order_relaxed);
+        wstate_[(size_t) id].state.store(kBetween, std::memory_order_relaxed);
         drain(id, scratch_[(size_t) id], seen);
-        wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
+        wstate_[(size_t) id].state.store(kParked, std::memory_order_relaxed);
         parked_of(id).fetch_add(1, std::memory_order_acq_rel);   // back at the park
     }
 }
@@ -1103,7 +1112,15 @@ int ExpertPool::claim_slice(uint32_t epoch, int slice) {
 }
 
 uint32_t ExpertPool::parked_count() const {
-    if (numa_n_ == 0) return parked_.load(std::memory_order_acquire);
+    if (numa_n_ == 0) {
+        if (!local_park_) return parked_.load(std::memory_order_acquire);
+        // Flat native phases wait on done_, never on this diagnostic scan.
+        // Each worker contributes either zero or one, as on NUMA slices.
+        uint32_t count = 0;
+        for (int i = 0; i < n_; ++i)
+            count += wstate_[(size_t) i].parked.load(std::memory_order_acquire);
+        return count;
+    }
     uint32_t p = 0;   // each slice's counter is bounded by its own workers, so the sum is n_ only when each is full
     for (int k = 0; k < numa_n_; ++k) p += nsync_[(size_t) k].parked.load(std::memory_order_acquire);
     return p;
@@ -1224,7 +1241,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
         if (!sliced) ci = claim(epoch);
         if (ci < 0) break;
         const uint32_t i = (uint32_t) ci;
-        if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
+        if (id >= 0) wstate_[(size_t) id].state.store(ci, std::memory_order_relaxed);
         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
         if (mode_ == 0) {
             const ExpertJob& j = jobs_[i];
@@ -1465,6 +1482,11 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
     if (n <= 0) return;
     prepare_split_multi_native();
     const auto t0 = std::chrono::steady_clock::now();
+    // Use the idle interval between layers, excluding the previous layer's
+    // own compute time. A gate/up -> down transition is not a new layer.
+    if (burst_spin_.count() != 0)
+        burst_.store(last_native_done_ != std::chrono::steady_clock::time_point{} &&
+                     t0 - last_native_done_ < std::chrono::milliseconds(3), std::memory_order_relaxed);
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
@@ -1498,7 +1520,8 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
     }
     multi_bytes += (int64_t) n * (int64_t) f.bytes;
     mode_ = 0;
-    ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    last_native_done_ = std::chrono::steady_clock::now();
+    ms_drain_ += std::chrono::duration<double, std::milli>(last_native_done_ - t0).count();
 }
 
 void ExpertPool::run(ExpertJob* jobs, int n) {

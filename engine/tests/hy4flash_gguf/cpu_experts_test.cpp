@@ -11,11 +11,13 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace c = strata::hy4_flash::cpu;
@@ -112,7 +114,7 @@ static void fill_row(std::uint8_t* row, int type, std::int64_t k, Rng& r) {
 
 // Route one shared expert at a different rank for each token. Check the
 // entire scatter, including untouched ranks, against independent M=1 calls.
-static bool shared_expert(CpuExperts& pool, int type, bool packed, int dim) {
+static bool shared_expert(CpuExperts& pool, int type, bool packed, int dim, bool paced = false) {
     constexpr int ff = 1536, n = 8, top = 16;
     c::NativeFmt f{};
     std::string err;
@@ -145,6 +147,14 @@ static bool shared_expert(CpuExperts& pool, int type, bool packed, int dim) {
         std::fill(got.begin(),got.end(),-123.f);
         if (!run(m) || std::memcmp(ref.data(),got.data(),m*top*dim*sizeof(float))) return false;
     }
+    if (paced) {
+        // Exercise burst and quiet transitions without timing assertions.
+        for (int gap : {1, 1, 25, 1}) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(gap));
+            std::fill(got.begin(), got.end(), -123.f);
+            if (!run(n) || std::memcmp(ref.data(),got.data(),got.size()*sizeof(float))) return false;
+        }
+    }
     // Corrupt the final down row, then prove the error clears on the next batch.
     auto& high = w[f.down_off+(dim-1)*f.d_row+(type == 11 ? 109 : 1)];
     const auto saved = high;
@@ -174,13 +184,17 @@ static bool shared_expert(CpuExperts& pool, int type, bool packed, int dim) {
 
 int main() {
     check(swiglu_rows_match(), "Q8_0 SwiGLU rows match the formula (clamp 0 and 10, both sides of each bound)");
+    {
+        CpuExperts spread(4, true);
+        check(shared_expert(spread,18,true,1536,true), "IQ3_XXS spread pool resumes after burst and idle");
+    }
     CpuExperts pool(4);
-    for (int type : {16,22,11,12}) {
+    for (int type : {16,18,22,11,12}) {
         for (bool packed : {false,true}) {
             char msg[96];
             std::snprintf(msg,sizeof msg,"type %d packed %d M=2..8 bitwise scatter and nonfinite recovery",type,int(packed));
             check(shared_expert(pool,type,packed,1536),msg);
-            if (type == 11 || type == 22) {
+            if (type == 11 || type == 16 || type == 18 || type == 22) {
                 std::snprintf(msg,sizeof msg,"type %d packed %d K=3072 uneven M=1..8",type,int(packed));
                 check(shared_expert(pool,type,packed,3072),msg);
             }

@@ -345,7 +345,14 @@ private:
     // (kIdle, kWaitParked, kWaitDone, or its job), printed by the serve watchdog through `diag`
     static constexpr int32_t kParked = -1, kSleeping = -2, kBetween = -3, kIdle = -10, kWaitParked = -11,
                              kWaitDone = -12;
-    std::unique_ptr<std::atomic<int32_t>[]> wstate_;
+    // The state changes on every claim. Keep it off the other workers'
+    // cache lines. On a spread pool the park count is also worker-local.
+    struct alignas(64) WorkerState {
+        std::atomic<int32_t> state{kParked};
+        std::atomic<uint32_t> parked{0};
+    };
+    std::unique_ptr<WorkerState[]> wstate_;
+    bool local_park_ = false;
     std::atomic<int32_t> hstate_{kIdle};
     std::atomic<int64_t> hstate_ms_{0};
     alignas(64) std::atomic<uint64_t> head_{0};   // epoch << 32 | njobs << 16 | next index (issue #29)
@@ -359,6 +366,12 @@ private:
     std::mutex sleep_mu_;
     std::condition_variable sleep_cv_;
     std::chrono::microseconds spin_before_sleep_{kSpinBeforeSleep};
+    // Spread pools extend the park spin only between closely spaced calls.
+    // The host owns the timestamp. Late workers may still be parking when
+    // it announces the next batch, so the budget selector must be atomic.
+    std::chrono::microseconds burst_spin_{0};
+    std::chrono::steady_clock::time_point last_native_done_{};
+    std::atomic<bool> burst_{false};
     std::vector<std::thread> threads_;
     std::vector<ExpertScratch> scratch_;   // one per worker: no allocation, no false sharing of the hot data
     // run_split state: mode 0 = whole experts, 1 = gate/up row parts, 2 = down row parts
@@ -431,7 +444,10 @@ private:
     bool numa_phase() const { return numa_n_ > 0 && mode_ >= 5; }
     /// The claim of `claim()` on slice `slice`'s head: `base + i`, or -1.
     int claim_slice(uint32_t epoch, int slice);
-    std::atomic<uint32_t>& parked_of(int id) { return numa_n_ > 0 ? nsync_[(size_t) wslice_[(size_t) id]].parked : parked_; }
+    std::atomic<uint32_t>& parked_of(int id) {
+        if (numa_n_ > 0) return nsync_[(size_t) wslice_[(size_t) id]].parked;
+        return local_park_ ? wstate_[(size_t) id].parked : parked_;
+    }
     uint32_t parked_count() const;
     /// Fill the slices' descriptions for a mode-5/6 phase of `nb` experts of `per` rows; returns the total tasks.
     int numa_plan_phase(int per, int nb);
