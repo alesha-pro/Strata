@@ -377,6 +377,20 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
         -Wl,--wrap=cudaMemGetInfo -Wl,--wrap=cudaHostAlloc -Wl,--wrap=cudaFreeHost)
       add_test(NAME split_lend_complement_test COMMAND split_lend_complement_test)
       set_tests_properties(split_lend_complement_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
+      if(STRATA_GEOMETRY STREQUAL "q4_lite")
+        # STRATA_TOPK_SPLIT_AT when its graph finds no VRAM: the verifier's own capture path, no GPU needed
+        add_executable(qsa_topk_fallback_test tests/core/qsa_topk_fallback_test.cpp)
+        target_link_libraries(qsa_topk_fallback_test PRIVATE strata_engine)
+        foreach(fn IN ITEMS GetDevice DeviceGetAttribute GetLastError PeekAtLastError MemGetInfo Malloc Free HostAlloc FreeHost
+                HostGetDevicePointer Memset MemsetAsync Memcpy MemcpyAsync StreamCreateWithFlags StreamDestroy
+                StreamSynchronize StreamQuery StreamWaitEvent StreamBeginCapture StreamEndCapture EventCreate
+                EventCreateWithFlags EventDestroy EventRecord GetSymbolAddress LaunchKernel GraphInstantiate GraphUpload
+                GraphLaunch GraphDestroy GraphExecDestroy)
+          target_link_options(qsa_topk_fallback_test PRIVATE -Wl,--wrap=cuda${fn})
+        endforeach()
+        add_test(NAME qsa_topk_fallback_test COMMAND qsa_topk_fallback_test)
+        set_tests_properties(qsa_topk_fallback_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
+      endif()
     endif()
   endif()
   # #477: the learned expert profile (--expert-profile-save): its order and make_profile.py's file format (CPU only)
@@ -1264,6 +1278,20 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # the register kernel from the smallest prompt batch (the line gfx1151 moves to 4096 blocks): same ids at every case
   add_test(NAME qsa_topk_parity_reg_always COMMAND qsa_topk_parity --selftest)
   set_tests_properties(qsa_topk_parity_reg_always PROPERTIES ENVIRONMENT "STRATA_TOPK_REG_MIN_BLOCKS=0")
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+    # Single-row decode, the split kernel's last supported width, and the fallback beyond it.
+    foreach(rows IN ITEMS 1 16 17)
+      add_test(NAME qsa_topk_parity_split_${rows} COMMAND qsa_topk_parity 131072 ${rows} 3 262144 0)
+      set_tests_properties(qsa_topk_parity_split_${rows} PROPERTIES ENVIRONMENT "STRATA_TOPK_SPLIT=1;STRATA_QSA_CLUSTER=0")
+    endforeach()
+  endif()
+  if(STRATA_ENABLE_CUDA AND STRATA_GEOMETRY STREQUAL "q4_lite")
+    add_executable(qsa_topk_graph_test tests/core/qsa_topk_graph_test.cpp)
+    target_include_directories(qsa_topk_graph_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(qsa_topk_graph_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME qsa_topk_graph_test COMMAND qsa_topk_graph_test)
+    set_tests_properties(qsa_topk_graph_test PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
 
   # ---- P2.S4: the PLE n-gram hash, the IQ4_NL table read, and the PLE block ----
   # `ngram.cpp` is host-only but lives in `strata_kernels` because `ple.cu` shares its geometry constants, and
