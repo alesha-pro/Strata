@@ -103,7 +103,7 @@ class EngramNvme {
     // Linux native AIO needs no library. Small requests still use pread, as
     // does any unsubmitted suffix if the kernel cannot accept a full batch.
     struct Queue {
-        static constexpr int depth = 8;
+        static constexpr int depth = 32;
         struct alignas(page) Buffer { uint8_t bytes[page * burst]; };
         std::unique_ptr<Buffer[]> buffers;
         aio_context_t ctx = 0;
@@ -116,25 +116,46 @@ class EngramNvme {
             return ctx != 0;
         }
     };
-    void batch(Queue& q, size_t first, size_t end) {
+    // Each worker maintains a rolling window over the sorted, coalesced
+    // page list. Refill after half a window instead of waiting for the
+    // longest read of every group. A slot belongs to the kernel until
+    // its completion is reaped, even on partial submission or error.
+    void pump(Queue& q) {
         iocb cb[Queue::depth]{};
         iocb* list[Queue::depth];
         io_event events[Queue::depth];
-        const size_t n = end - first;
-        for (size_t i = 0; i < n; ++i) {
-            const auto& r = reads[first + i];
-            cb[i].aio_data = i;
-            cb[i].aio_fildes = fd;
-            cb[i].aio_lio_opcode = IOCB_CMD_PREAD;
-            cb[i].aio_buf = uintptr_t(q.buffers[i].bytes);
-            cb[i].aio_offset = page_at(r.begin) * page;
-            cb[i].aio_nbytes = (page_at(r.end - 1) + 1) * page - cb[i].aio_offset;
-            list[i] = cb + i;
-        }
-        // No further submissions until all accepted buffers have been reaped.
-        const long sent = std::max(0L, ::syscall(SYS_io_submit, q.ctx, n, list));
-        for (long left = sent; left;) {
-            const long count = ::syscall(SYS_io_getevents, q.ctx, left, left, events, nullptr);
+        unsigned slots[Queue::depth];
+        for (unsigned i = 0; i < Queue::depth; ++i) slots[i] = i;
+        size_t idle = Queue::depth;
+        bool exhausted = false;
+        for (;;) {
+            if (!exhausted && !failure.load(std::memory_order_relaxed)) {
+                const size_t first = cursor.fetch_add(idle, std::memory_order_relaxed);
+                const size_t n = first < reads.size() ? std::min(idle, reads.size()-first) : 0;
+                exhausted = n < idle;
+                for (size_t i = 0; i < n; ++i) {
+                    const auto& r = reads[first+i];
+                    const unsigned slot = slots[idle-1-i];
+                    auto& c = cb[slot];
+                    c.aio_data = (uint64_t(first+i) << 8) | slot;
+                    c.aio_fildes = fd;
+                    c.aio_lio_opcode = IOCB_CMD_PREAD;
+                    c.aio_buf = uintptr_t(q.buffers[slot].bytes);
+                    c.aio_offset = page_at(r.begin) * page;
+                    c.aio_nbytes = (page_at(r.end-1)+1) * page - c.aio_offset;
+                    list[i] = &c;
+                }
+                if (n) {
+                    const long sent = std::max(0L, ::syscall(SYS_io_submit, q.ctx, n, list));
+                    for (size_t i = sent; i < n; ++i)
+                        execute(reads[first+i], q.buffers[slots[idle-1-i]].bytes);
+                    idle -= sent;
+                    if (!sent && idle == Queue::depth) continue;
+                }
+            }
+            const size_t busy = Queue::depth - idle;
+            if (!busy) return;
+            const long count = ::syscall(SYS_io_getevents, q.ctx, std::min<size_t>(16, busy), busy, events, nullptr);
             if (count < 0 && errno == EINTR) continue;
             if (count <= 0) {
                 failure.store(count < 0 ? errno : EIO);
@@ -143,13 +164,12 @@ class EngramNvme {
                 return;
             }
             for (long j = 0; j < count; ++j) {
-                const size_t i = events[j].data;
+                const unsigned slot = events[j].data & 255;
                 if (events[j].res < 0) failure.store(int(-events[j].res));
-                else scatter(reads[first+i], q.buffers[i].bytes, events[j].res);
+                else scatter(reads[events[j].data >> 8], q.buffers[slot].bytes, events[j].res);
+                slots[idle++] = slot;
             }
-            left -= count;
         }
-        for (size_t i = sent; i < n; ++i) execute(reads[first+i], q.buffers[i].bytes);
     }
 
 #endif
@@ -174,11 +194,9 @@ class EngramNvme {
                     continue;
                 }
 #ifdef STRATA_ENGRAM_NATIVE_AIO
-                if (batch_enabled && reads.size() >= 4096 && q.init()) {
-                    const size_t i = cursor.fetch_add(Queue::depth, std::memory_order_relaxed);
-                    if (i >= reads.size()) break;
-                    batch(q, i, std::min(i + Queue::depth, reads.size()));
-                    continue;
+                if (batch_enabled && reads.size() >= 1024 && q.init()) {
+                    pump(q);
+                    break;
                 }
 #endif
                 const size_t i = cursor.fetch_add(1, std::memory_order_relaxed);

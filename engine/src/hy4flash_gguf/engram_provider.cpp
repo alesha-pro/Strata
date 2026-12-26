@@ -161,7 +161,44 @@ struct EngramRowProvider::Impl {
 
     std::atomic<uint64_t> tickets{0}, rows{0}, raw_bytes{0}, unpack_ns{0};
 
+    // A worker owns all destinations for one id. Decode into the first
+    // pinned row directly; only duplicates need a copy. No dense scratch
+    // table or concurrent reads of another worker's unfinished row.
+    struct UniqueRows {
+        std::vector<int64_t> ids;
+        std::vector<int> first, next;
+
+        void plan(const int64_t* input, int n) {
+            size_t slots = 1;
+            while (slots < 2 * size_t(n)) slots *= 2;
+            std::vector<int> index(slots, -1);
+            ids.reserve(n);
+            first.reserve(n);
+            next.assign(n, -1);
+            for (int i = 0; i < n; ++i) {
+                const auto id = input[i];
+                const uint64_t hash = uint64_t(id) * 0x9e3779b97f4a7c15ULL;
+                size_t slot = (hash ^ (hash >> 32)) & (slots-1);
+                while (index[slot] >= 0 && ids[index[slot]] != id) slot = (slot+1) & (slots-1);
+                if (index[slot] < 0) {
+                    index[slot] = int(ids.size());
+                    ids.push_back(id);
+                    first.push_back(i);
+                } else {
+                    const int head = first[index[slot]];
+                    next[i] = next[head];
+                    next[head] = i;
+                }
+            }
+        }
+        void broadcast(int head, float* out, size_t width) const {
+            for (int i = next[head]; i >= 0; i = next[i])
+                std::memcpy(out + i*width, out + head*width, width*sizeof(float));
+        }
+    };
+
     struct Pending {
+        UniqueRows unique;
         std::atomic<int> slices{0};
         std::mutex mu;
         std::condition_variable cv;
@@ -249,8 +286,8 @@ struct EngramRowProvider::Impl {
         if (t.pending->slices.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             std::lock_guard<std::mutex> lk(t.pending->mu);
             t.pending->done = true;
+            t.pending->cv.notify_one();
         }
-        t.pending->cv.notify_all();
     }
 
     void decode_ram_row(int64_t row, float* dst, int hd) const {
@@ -278,10 +315,12 @@ struct EngramRowProvider::Impl {
 
     void run_task(const Task& t) {
         const auto start = Clock::now();
+        const auto& unique = t.pending->unique;
         for (int i = t.begin; i < t.end; ++i) {
-            if (mode == EngramProviderMode::AsyncRam && i + 12 < t.end) prefetch_row(t.ids[i + 12]);
+            if (!t.raw && i + 12 < t.end) prefetch_row(t.ids[i + 12]);
             const int64_t row = t.ids[i];
-            float* dst = t.out + (std::size_t) i * (std::size_t) t.head_dim;
+            const int head = unique.first.empty() ? i : unique.first[i];
+            float* dst = t.out + size_t(head) * t.head_dim;
             if (t.raw != nullptr) {
                 const Table& tab = *t.table;
                 if (row < (int64_t) tab.desc.row_base || (uint64_t) row >= tab.end()) {
@@ -291,14 +330,8 @@ struct EngramRowProvider::Impl {
                 const uint8_t* src = t.raw + (std::size_t) i * (std::size_t) tab.desc.row_bytes;
                 dequant_row(tab, src, (uint64_t) row, dst, t.head_dim);
             } else {
-                const Table* tab = find_table(row);
-                if (tab == nullptr) {
-                    std::memset(dst, 0, sizeof(float) * (std::size_t) t.head_dim);
-                    continue;
-                }
-                const uint8_t* src =
-                    tab->rows.ptr + (std::size_t) ((uint64_t) row - tab->desc.row_base) * tab->desc.row_bytes;
-                dequant_row(*tab, src, (uint64_t) row, dst, t.head_dim);
+                decode_ram_row(row, dst, t.head_dim);
+                if (!unique.first.empty()) unique.broadcast(head, t.out, t.head_dim);
             }
         }
         const uint64_t ns =
@@ -326,18 +359,29 @@ struct EngramRowProvider::Impl {
             }
             try {
                 const Table& tab = tables.front();
+                auto& unique = t.pending->unique;
+                const int requested = t.end;
+                if (!t.raw_out && requested >= 512) {
+                    unique.plan(t.ids, requested);
+                    t.ids = unique.ids.data();
+                    t.end = int(unique.ids.size());
+                }
                 std::unique_ptr<uint8_t[]> storage;
                 if (!t.raw_out) storage.reset(new uint8_t[size_t(t.end) * tab.desc.row_bytes]);
                 auto* data = t.raw_out ? t.raw_out : storage.get();
                 if (!nvme->gather(t.ids, t.end, data, t.pending->error)) t.pending->failed = true;
                 else if (!t.raw_out) {
+                    nvme->stats().requests += requested - t.end;
+                    nvme->stats().dedup_rows += requested - t.end;
                     const auto begin = Clock::now();
                     nvme->parallel(t.end, [&](size_t a, size_t b) {
                         for (size_t i = a; i < b; ++i) {
-                            float* out = t.out + i * t.head_dim;
+                            const int head = unique.first.empty() ? int(i) : unique.first[i];
+                            float* out = t.out + size_t(head) * t.head_dim;
                             if (uint64_t(t.ids[i]) - tab.desc.row_base >= tab.desc.n_rows)
                                 std::memset(out, 0, t.head_dim * sizeof(float));
                             else dequant_row(tab, data + i * tab.desc.row_bytes, t.ids[i], out, t.head_dim);
+                            if (!unique.first.empty()) unique.broadcast(head, t.out, t.head_dim);
                         }
                     });
                     unpack_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -355,13 +399,18 @@ struct EngramRowProvider::Impl {
     std::shared_ptr<Pending> enqueue(const int64_t* ids, int n_rows, int head_dim, float* out, const uint8_t* raw,
                                      const Table* table, std::shared_ptr<void> keepalive, uint8_t* raw_out = nullptr) {
         auto p = std::make_shared<Pending>();
+        if (!nvme && !raw && n_rows >= 512) {
+            p->unique.plan(ids, n_rows);
+            ids = p->unique.ids.data();
+            n_rows = int(p->unique.ids.size());
+        }
         const int th = std::max(1, threads());
         // Decode-sized batches (<= 64 rows) go out as a single task per ticket: waking a worker per row costs more than
         // the decode itself. Larger batches are split to keep every worker busy, but never below 64 rows per task.
         int slice = 0;
         if (nvme) slice = n_rows;
         else if (n_rows > 64) {
-            const int want = th * 8;
+            const int want = th * 2;
             slice = (n_rows + want - 1) / want;
             if (slice < 64) slice = 64;
         } else if (n_rows > 0) {
@@ -434,7 +483,7 @@ struct EngramRowProvider::Impl {
                 auto p = std::make_shared<Pending>();
                 const auto start = Clock::now();
                 for (int i = 0; i < n_rows; ++i) {
-                    if (mode == EngramProviderMode::AsyncRam && i + 12 < n_rows) prefetch_row(ids[i + 12]);
+                    if (i + 12 < n_rows) prefetch_row(ids[i + 12]);
                     decode_ram_row(ids[i], out + (std::size_t) i * (std::size_t) head_dim, head_dim);
                 }
                 unpack_ns.fetch_add(
@@ -741,7 +790,8 @@ bool EngramRowProvider::open(const std::vector<EngramTableFile>& tables_in, int 
         int n_threads = options.threads;
         if (n_threads <= 0) {
             const unsigned hw = std::thread::hardware_concurrency();
-            n_threads = hw == 0 ? 8 : std::min(32u, hw);
+            const unsigned cap = options.mode == EngramProviderMode::Direct ? 32u : 16u;
+            n_threads = hw == 0 ? 8 : std::min(cap, hw);
         }
         if (n_threads > 256) n_threads = 256;
         if (options.mode == EngramProviderMode::Nvme) {

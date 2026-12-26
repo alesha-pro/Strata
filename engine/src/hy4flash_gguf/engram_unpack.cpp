@@ -55,7 +55,27 @@ inline float q8_delta(const uint8_t* src) {
 }
 
 #if defined(__x86_64__) || defined(__i386__)
+// The E4M3 magnitude fits exactly in the low four exponent bits and
+// high three fraction bits of binary16. Correct its bias by an exact
+// power of two *before* the BF16 multiply, including subnormal values.
+// Magnitude 127 is a signed quiet NaN, not a finite binary16 value.
+__attribute__((target("avx2,f16c")))
+void f8_96(const uint8_t* src, float scale, float* dst) {
+    const auto vs = _mm256_set1_ps(scale);
+    for (int i = 0; i < 96; i += 8) {
+        const auto bytes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src+i));
+        const auto u = _mm_cvtepu8_epi16(bytes);
+        const auto m = _mm_and_si128(u, _mm_set1_epi16(127));
+        const auto nan = _mm_cmpeq_epi16(m, _mm_set1_epi16(127));
+        const auto h = _mm_or_si128(_mm_slli_epi16(_mm_and_si128(u, _mm_set1_epi16(128)), 8),
+                                     _mm_blendv_epi8(_mm_slli_epi16(m, 7), _mm_set1_epi16(0x7e00), nan));
+        const auto v = _mm256_mul_ps(_mm256_cvtph_ps(h), _mm256_set1_ps(256.f));
+        _mm256_storeu_ps(dst+i, _mm256_mul_ps(v, vs));
+    }
+}
+
 __attribute__((target("avx2"))) void f8_avx2(const uint8_t* src, int n, bool scaled, float scale, float* dst) {
+    if (n == 96 && __builtin_cpu_supports("f16c")) return f8_96(src, scale, dst);
     const float* table = f8_values().data();
     const __m256 vs = _mm256_set1_ps(scale);
     int i = 0;
