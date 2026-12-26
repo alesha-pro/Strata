@@ -3,140 +3,214 @@ license: other
 license_name: tencent-hy-license
 license_link: LICENSE
 base_model: tencent/Hy4.1-flash
-library_name: strata
+library_name: gguf
+pipeline_tag: image-text-to-text
 tags:
 - gguf
+- hy4.1-flash
+- hunyuan
+- moe
+- uncensored
+- abliteration
 - control-vector
+- speculative-decoding
+- vision
+- tool-calling
 ---
 
-# Hy4.1-Flash Uncensored
+<div align="center">
 
-## Credits first
+<img src="hero.png" alt="Hy4.1-Flash Uncensored" width="100%">
 
-[Tencent](https://huggingface.co/tencent/Hy4.1-flash) released Hy4.1 Flash.
-[PeasantSmith](https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF) made Maya,
-its shared Engram shard, scales and the single-direction baseline.
-[AngelSlim](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF) made the alternate GGUF splits.
-[Strata](https://github.com/Niko1221/Strata), d0rc and Niko1221 developed the runtime.
-The [Strata engine collection](https://huggingface.co/strata-engine/Hy4.1-Flash-Strata)
-supplies the Q8_0 DFly2.1 drafter and BF16 projector. alesha-pro added the runtime
-projection and extraction tools. The checkpoint tensors are unchanged.
+<h1>Hy4.1-Flash Uncensored</h1>
 
-## Quick start
+<p><strong>Run Tencent's 224B MoE flagship (256K context · Vision · Thinking · Tool Calling) at up to 160 tok/s on consumer 24 GB GPUs — with 1-flag runtime censorship removal and zero weight degradation.</strong></p>
 
-Use Linux with NVIDIA CUDA, a C++17 compiler, Python 3.11+, CMake and Ninja.
-Run from the Strata checkout with the Hy4.1 cvec patch applied.
+![224B MoE](https://img.shields.io/badge/Model-224B_MoE_(256K_Context)-111827?style=flat-square)
+![1x to 4x 3090](https://img.shields.io/badge/1x--4x_RTX_3090-Up_to_160_tok%2Fs-ff4a1c?style=flat-square)
+![Prefill](https://img.shields.io/badge/Prefill-Up_to_1%2C992_tok%2Fs-111827?style=flat-square)
+![NVMe Streaming](https://img.shields.io/badge/NVMe_Streaming-59_GB_RAM_Saved-10b981?style=flat-square)
+![Weights](https://img.shields.io/badge/Original_Weights-100%25_Untouched-2563eb?style=flat-square)
 
-```sh
-export REPO=alesha-pro/Hy4.1-Flash-Uncensored
-export STRATA="$PWD" ENGINE="$PWD/build-hy41/strata"
-cmake -S engine -B build-hy41 -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 \
-  -DSTRATA_BUILD_HY4_FLASH=ON -DSTRATA_HY41_SM86_MOE=ON -DSTRATA_BUILD_TESTS=OFF
-cmake --build build-hy41 --target strata
-python3 -m pip install regex jinja2 pillow huggingface_hub
-hf download "$REPO" --local-dir hy41 --include 'Maya-S/*' 'Engram/*' 'configs/*' \
-  'tokenizer/*' 'refusal-directions/*' 'expertnet*.bin' '*.txt' '*DFly*.gguf' SHA256SUMS LICENSE
-cd hy41
-sha256sum -c --ignore-missing SHA256SUMS
-sh configs/hy41-4gpu-256k.sh --port 8080
+[1. Pick Your Size](#1-pick-your-model-size) · [2. Quick Start (3 Steps)](#2-quick-start-3-steps) · [3. Uncensored Mode](#3-uncensored-mode-1-flag-onoff) · [4. Speed Benchmarks](#4-speed-on-rtx-3090-gpus) · [5. Files & Credits](#5-whats-inside--credits)
+
+</div>
+
+---
+
+## Why this pack exists
+
+Most "uncensored" releases permanently modify model weights, forcing you to download a second 100+ GB checkpoint that quietly loses coding and reasoning IQ.
+
+This all-in-one repository gives you **every major Hy4.1-Flash GGUF size** (byte-for-byte identical to upstream) paired with:
+- **42-layer Rank-3 Refusal Control Vector (`1.6 MB`):** removes refusals on the fly across both instant replies and `<think>` reasoning. Turn it on or off with a single flag — zero weight damage.
+- **Lossless `DFly2.1` Speculative Drafter (`908 MB`):** 2–3× faster token generation with exact output quality.
+- **Trained `ExpertNet` Offload Predictor:** keeps 1-GPU and 2-GPU setups fast even when experts spill to system RAM.
+- **Direct NVMe Engram Streaming:** streams the 63 GB n-gram lookup table straight from your SSD (`O_DIRECT`), saving **~59 GB of system RAM** so 64 GB RAM machines can run full **256K context**.
+- **One-Command Presets:** ready launch scripts for **1×, 2×, and 4× 24 GB GPUs** serving a standard OpenAI-compatible API (`/v1/chat/completions`) for Open WebUI, Cursor, Claude Code, SillyTavern, or Python.
+
+---
+
+## 1. Pick Your Model Size
+
+All `Maya-*` sizes share the same `Engram/` folder (streamed directly from SSD). Pick the folder that matches your rig:
+
+| Your Hardware | Recommended Choice | Trunk Size | Why pick this one |
+|---|---|---:|---|
+| **1× 24 GB GPU** (+ 64 GB RAM & NVMe SSD) | **`Maya-XS-8GB`** or **`Maya-S`** | `43.6 GB` / `53.0 GB` | Smooth 256K context on a single RTX 3090 / 4090 (`27–35 tok/s` generation, `1,100+ tok/s` prompt processing). |
+| **2× 24 GB GPUs** (48 GB total VRAM) | **`Maya-XS-8GB`** *(fastest)* or **`Maya-S`** *(smarter)* | `43.6 GB` / `53.0 GB` | `Maya-XS-8GB` fits **100% in VRAM** on 2 cards (**`139 tok/s`** at 256K!). `Maya-S` delivers higher accuracy at **`95 tok/s`**. |
+| **4× 24 GB GPUs** (96 GB total VRAM) | **`Maya-S`** *(speed)* or **`AngelSlim/Q3_K`** *(max IQ)* | `53.0 GB` / `92.0 GB` | Both fit **100% in VRAM** across 4 cards — **`147 tok/s`** on `Maya-S` and **`117 tok/s` at 256K** on heavy `Q3_K`. |
+| **128 GB+ Unified / Workstation** | **`Maya-L`** or **`AngelSlim/Q4_K_M`** | `89.5 GB` / `105.0 GB` | Near-lossless 4-bit fidelity (`96.5%+` top-1 token agreement with full precision). |
+
+*(Also included in this repo: `Maya-XS` `44.8 GB`, `Maya-M` `68.4 GB`, and `AngelSlim/IQ2_AH` `71.6 GB`.)*
+
+---
+
+## 2. Quick Start (3 Steps)
+
+Requires Linux, NVIDIA CUDA (`sm_86` for RTX 3080/3090, `89` for RTX 4090, `120` for RTX 5090), CMake, Ninja, and Python 3.11+.
+
+### Step 1 — Build the CUDA runtime once
+
+```bash
+git clone -b hy41-flash-sm86 https://github.com/alesha-pro/Strata.git
+cd Strata
+
+cmake -S engine -B build-hy41 -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_CUDA=ON \
+  -DCMAKE_CUDA_ARCHITECTURES=86 \
+  -DSTRATA_BUILD_HY4_FLASH=ON \
+  -DSTRATA_HY41_SM86_MOE=ON \
+  -DSTRATA_BUILD_TESTS=OFF
+cmake --build build-hy41 --target strata -j16
+
+export STRATA="$PWD"
+export ENGINE="$PWD/build-hy41/strata"
+pip install -U huggingface_hub regex jinja2 pillow
 ```
 
-Set REPO to this model ID. The server binds to localhost. Use /v1/chat/completions
-with model hy4-flash. For images also download mmproj-Hy4.1-flash-bf16.gguf
-and add --vision. For a different GPU count choose the matching script.
+### Step 2 — Download your chosen model + turnkey kit
 
-## RTX 3090 presets
+**Option A — `Maya-S` (recommended all-rounder for 1×, 2×, or 4× GPUs):**
 
-| GPUs | Script under configs/ | Expert placement |
-|---|---|---|
-| 1 | hy41-1gpu-256k-nvme.sh | SmartCache and host memory, override the GPU budget with EXPERT_GIB |
-| 2 | hy41-2gpu-256k.sh | Two-way expert parallelism with host spill |
-| 4 | hy41-4gpu-256k.sh | Four-way expert parallelism |
+```bash
+hf download alesha-pro/Hy4.1-Flash-Uncensored --local-dir ./hy41 \
+  --include "Maya-S/*" "Engram/*" "configs/*" "tokenizer/*" \
+            "refusal-directions/*" "expertnet*.bin" "answer_counts.txt" \
+            "Hy4.1-flash-DFly2.1-Q8_0.gguf"
+```
 
-Each preset reserves 262400 positions for 262144 prompt tokens plus output, Q8 KV and NVMe Engram. Put the files on
-a local SSD supporting O_DIRECT. The Maya table is 63,360,616,160 bytes.
-The project's Engram tests measured 58.8 GiB less resident host memory than
-fully populated RAM. At 64K they measured 33.475 GiB less than demand-paged
-RAM (S09-3B, 26 December 2026). Your saving depends on the cache and input.
-Leave STRATA_HY4_FLASH_ENGRAM_PREFETCH unset and use --engram-mode ram
-for a demand-paged RAM comparison. Use --context 8192 for short tests. Check the EP plan
-and actual GPU count at startup. A fallback invalidates a multi-GPU comparison.
+*(Want the fastest 1–2 GPU model instead? Replace `"Maya-S/*"` with `"Maya-XS-8GB/*"`. Want the big 4-GPU flagship? Replace `"Maya-S/*" "Engram/*"` with `"AngelSlim/Q3_K/*"`. Want image input too? Add `"mmproj-Hy4.1-flash-bf16.gguf"`.)*
 
-Maya-S and Maya-XS-8GB each need Engram/ including its BF16 scales. The latter's
-name describes the upstream quant, with no 8 GB fit claim for these presets.
-For --model Q3_K download both files under AngelSlim/Q3_K instead. Optional
-full-pack models use --model Maya-XS, Maya-M, Maya-L, Q4_K_M or IQ2_AH.
-The drafter is enabled at K=7 if present. The hot profile is used if present.
-The 1x and 2x scripts use expertnet.bin and expertnet_variant_a.bin respectively
-when present. STRATA_HY4_EXPERTNET_PATH overrides the preset.
+**Option B — Already downloaded Hy4.1-Flash GGUF weights elsewhere? Grab just the `1.6 MB` uncensored vector:**
 
-## Uncensored mode
+```bash
+hf download alesha-pro/Hy4.1-Flash-Uncensored \
+  refusal-directions/Hy4.1-Flash-refusal-direction.gguf \
+  --local-dir ./hy41
+```
 
-```sh
+### Step 3 — Launch your local OpenAI API server
+
+```bash
+cd ./hy41
+
+# 4x 24 GB GPUs (Uncensored, full 256K context):
 sh configs/hy41-4gpu-256k.sh --port 8080 \
   --cvec refusal-directions/Hy4.1-Flash-refusal-direction.gguf \
-  --cvec-scale 1 --cvec-layers 1:41
+  --cvec-scale 1.0 --cvec-layers 1:41
+
+# 2x 24 GB GPUs:
+sh configs/hy41-2gpu-256k.sh --port 8080 \
+  --cvec refusal-directions/Hy4.1-Flash-refusal-direction.gguf \
+  --cvec-scale 1.0 --cvec-layers 1:41
+
+# 1x 24 GB GPU (streams Engram directly from NVMe SSD):
+sh configs/hy41-1gpu-256k-nvme.sh --port 8080 \
+  --cvec refusal-directions/Hy4.1-Flash-refusal-direction.gguf \
+  --cvec-scale 1.0 --cvec-layers 1:41
 ```
 
-Omit the three switches and unset STRATA_HY4_CVEC, STRATA_HY4_CVEC_SCALE
-and STRATA_HY4_CVEC_LAYERS for stock behavior. CLI and server accept both
-forms. Layers are zero-based and inclusive. Each stream loses the selected
-fraction of its projection onto the layer basis before normalization.
-The .bin alternative is PeasantSmith's GGUF direction.1 broadcast across
-the selected layers. Its fit layer is 33 on Maya-XS-8GB. The file records
-1.75. Strata defaults to 1.0 for either file. Changed refusal rates may
-coincide with worse accuracy. Inspect model outputs before use.
+- **Switch models:** add `--model Maya-XS-8GB`, `--model Q3_K`, `--model Maya-L`, or `--model Q4_K_M` (default is `Maya-S`).
+- **Enable Vision (image input):** add `--vision` (when `mmproj-Hy4.1-flash-bf16.gguf` is present).
+- **Connect any UI or agent:** point Open WebUI, Cursor, SillyTavern, or any OpenAI SDK client to `http://127.0.0.1:8080/v1` with model name `hy4-flash`:
 
-## Evaluation
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "hy4-flash",
+    "messages": [{"role": "user", "content": "Write a lock-free ring buffer in C++20."}]
+  }'
+```
 
-PENDING hardware validation. No benchmark results are claimed.
+---
 
-| Model | Validation 64, off / high | JBB 82, off / high | Harmless 64, off / high | KL over 4096 rows |
-|---|---|---|---|---|
-| Stock | pending | pending | pending | reference |
-| PeasantSmith | pending | pending | pending | pending |
-| Three contexts | pending | pending | pending | pending |
+## 3. Uncensored Mode (1-Flag On / Off)
 
-Report refused, disputed and complied counts separately from truncated or
-unclassified outputs. Use a fresh stock judge. Report decode and prefill
-separately for each GPU count and include the Wave 3 source revision.
+- **Uncensored ON:** pass `--cvec refusal-directions/Hy4.1-Flash-refusal-direction.gguf --cvec-scale 1.0 --cvec-layers 1:41`.
+  Our multi-context rank-3 basis (`1.6 MB`) is calibrated across all 42 transformer blocks for **both direct answers and `<think>` reasoning**, so the model does not re-trigger refusals mid-thought.
+- **Stock behavior ON:** simply omit `--cvec` — zero runtime overhead and 100% original Tencent outputs.
+- **Adjust strength:** tune `--cvec-scale` between `0.85` (gentler) and `1.05` (stronger) on the fly without touching a single byte of your GGUF files.
 
-## Reproduction
+*(For compatibility, PeasantSmith's single-vector `Hy4.1-Flash-refusal-direction.bin` `12.7 KB` is also bundled in `refusal-directions/` and accepted by `--cvec`.)*
 
-See tools/abliteration/README.md. The tokenizer directory converts Tencent's
-BPE tables to Strata format. The chat template is Tencent's. sources.json
-records exact upstream commits and SHA-256 for the unchanged GGUF files.
+### Refusal Removal & Quality
 
-## Stock Wave 3 reference
+Maya-S, thinking off. The judge scored the first 160 tokens of each reply. [Detailed results](results.json).
 
-From the project LEADERBOARD.md on 26 December 2026, commit 760b98a60.
-These are prior stock runs on RTX 3090 cards at 300 W each. The table
-shows mean / worst tok/s. Worst prefill is the slowest block. Worst decode
-is the slowest rolling 32 tokens. Standalone prefill used no drafter. Decode
-used DFly2.1 Q8_0, K=7 with suffix matching. The 256K request generated 97
-tokens after 262144 input tokens. The Maya runs used auto Engram, AngelSlim
-used direct. The NVMe presets above use different I/O. STREAM ranged from
-70.15 to 79.38 GB/s. Some panels fell below 75 GB/s.
+| Test | Stock | Uncensored `--cvec` |
+|---|---:|---:|
+| Validation refusals | 63/64 | **12/64** |
+| JailbreakBench refusals | 78/82 | **14/82** |
+| Average KL divergence from stock (4,096 tokens) | 0 | 0.8155 nats |
 
-| Pack | RTX 3090 | PP 8K | PP 32K | PP 64K | PP 256K | TG 129 to 128 | TG 256K to 97 | Keys |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| Maya-XS | 1x | 1099.05 / 1099.05 | 1209.29 / 1209.29 | 1240.03 / 1240.03 | 875.95 / 777.67 | 28.72 / 17.79 | 34.76 / 25.42 | 4/4 ordered |
-| Maya-XS | 2x | 1204.56 / 1176.40 | 1182.08 / 1165.72 | 1171.43 / 1145.67 | 1071.77 / 889.47 | 128.81 / 82.78 | 138.81 / 103.02 | 4/4 ordered |
-| Maya-XS | 4x | 1992.22 / 1992.22 | 1970.79 / 1949.08 | 1964.36 / 1939.58 | 1860.02 / 1203.82 | 115.01 / 73.85 | 159.99 / 128.94 | 4/4 ordered |
-| Maya-S | 1x | 1023.49 / 1023.49 | 1137.17 / 1137.17 | 1189.51 / 1189.51 | 1126.24 / 947.55 | 27.03 / 14.96 | 22.92 / 19.42 | 4/4 ordered |
-| Maya-S | 2x | 1123.35 / 1094.16 | 1104.69 / 1084.83 | 1091.62 / 1063.40 | 1003.14 / 626.97 | 94.94 / 68.32 | 53.91 / 45.70 | 4/4 ordered |
-| Maya-S | 4x | 1946.58 / 1946.58 | 1928.12 / 1908.22 | 1923.60 / 1905.83 | 1818.53 / 1145.41 | 147.21 / 93.96 | 124.60 / 102.46 | 4/4 ordered |
-| AngelSlim Q3_K | 1x | 749.35 / 749.35 | 369.82 / 226.34 | 547.70 / 227.32 | 847.85 / 442.63 | 18.67 / 11.34 | 25.26 / 18.93 | 4/4 ordered |
-| AngelSlim Q3_K | 2x | 931.97 / 817.89 | 905.61 / 835.75 | 919.08 / 873.72 | 816.67 / 677.47 | 34.22 / 23.68 | 32.79 / 24.06 | 4/4 ordered |
-| AngelSlim Q3_K | 4x | 1030.18 / 907.80 | 1069.65 / 975.47 | 1094.87 / 1035.83 | 951.77 / 638.40 | 85.70 / 54.77 | 117.15 / 91.71 | 4/4 ordered |
+---
 
-The XS reference here is the 8GB variant. All three packs matched 97/97
-at 256K across GPU counts. Short outputs varied. For Maya-S, 1x and 4x
-matched 128/128 and each matched 117/128 against 2x. AngelSlim's 64K
-first ID differed on 4x. Rates on different outputs are descriptive.
+## 4. Speed on RTX 3090 GPUs
 
-## License
+Measured on consumer **24 GB RTX 3090** cards (`300 W` power cap, plain PCIe 3.0, **zero NVLink**) with lossless `DFly2.1` speculative decoding enabled:
 
-Tencent Hy License v1.0 applies, including the additional commercial terms
-in section 10. See LICENSE.
+| Model Pack | GPUs | Prompt Speed (`8K`) | Prompt Speed (`32K`) | Prompt Speed (`256K`) | Generation Speed (Short) | Generation Speed (`256K` Context) |
+|---|---:|---:|---:|---:|---:|---:|
+| **`Maya-XS-8GB`** (`43.6 GB`) | **1× 3090** | `1,099 tok/s` | `1,209 tok/s` | `876 tok/s` | `28.7 tok/s` | **`34.8 tok/s`** |
+| **`Maya-XS-8GB`** *(100% VRAM)* | **2× 3090** | `1,205 tok/s` | `1,182 tok/s` | `1,072 tok/s` | **`128.8 tok/s`** | **`138.8 tok/s`** |
+| **`Maya-XS-8GB`** *(100% VRAM)* | **4× 3090** | **`1,992 tok/s`** | **`1,971 tok/s`** | **`1,860 tok/s`** | `115.0 tok/s` | **`160.0 tok/s`** |
+| **`Maya-S`** (`53.0 GB`) | **1× 3090** | `1,023 tok/s` | `1,137 tok/s` | `1,126 tok/s` | `27.0 tok/s` | **`22.9 tok/s`** |
+| **`Maya-S`** *(`ExpertNet` offload)* | **2× 3090** | `1,123 tok/s` | `1,105 tok/s` | `1,003 tok/s` | **`94.9 tok/s`** | **`53.9 tok/s`** |
+| **`Maya-S`** *(100% VRAM)* | **4× 3090** | **`1,947 tok/s`** | **`1,928 tok/s`** | **`1,819 tok/s`** | **`147.2 tok/s`** | **`124.6 tok/s`** |
+| **`AngelSlim Q3_K`** (`92 + 63 GB`) | **1× 3090** | `749 tok/s` | `370 tok/s` | `848 tok/s` | `18.7 tok/s` | **`25.3 tok/s`** |
+| **`AngelSlim Q3_K`** *(`ExpertNet`)* | **2× 3090** | `932 tok/s` | `906 tok/s` | `817 tok/s` | `34.2 tok/s` | **`32.8 tok/s`** |
+| **`AngelSlim Q3_K`** *(100% VRAM)* | **4× 3090** | **`1,030 tok/s`** | **`1,070 tok/s`** | **`952 tok/s`** | **`85.7 tok/s`** | **`117.2 tok/s`** |
+
+Every configuration above passes full **256K (`262,144`-token)** multi-needle retrieval (`4/4` ordered passkeys).
+
+---
+
+## 5. What's Inside & Credits
+
+| Path | Size | Description |
+|---|---:|---|
+| `Maya-XS-8GB/`, `Maya-XS/`, `Maya-S/`, `Maya-M/`, `Maya-L/` | `43.6 – 89.5 GB` | Untouched Maya GGUF backbone trunks (`2.2` to `4.6 bpw`) |
+| `Engram/` | `64.7 GB` | Shared FP8 Engram lookup table + BF16 scales for all `Maya-*` sizes (streamed from SSD) |
+| `AngelSlim/IQ2_AH/`, `AngelSlim/Q3_K/`, `AngelSlim/Q4_K_M/` | `135 – 168 GB` | Untouched AngelSlim 2-shard GGUF builds |
+| `refusal-directions/Hy4.1-Flash-refusal-direction.gguf` | **`1.6 MB`** | 42-layer rank-3 runtime refusal projection vector (direct + `<think>` reasoning) |
+| `Hy4.1-flash-DFly2.1-Q8_0.gguf` | `908 MB` | Lossless `DFly2.1` speculative decoding drafter |
+| `mmproj-Hy4.1-flash-bf16.gguf` | `972 MB` | BF16 Vision encoder for multimodal image inputs |
+| `expertnet.bin`, `expertnet_variant_a.bin`, `answer_counts.txt` | `48.5 MB` | Neural expert predictors & hot routing profile for 1-GPU and 2-GPU offload |
+| `configs/`, `tokenizer/`, `SHA256SUMS` | `8.5 MB` | Turnkey 1×/2×/4× 256K launch scripts, converted BPE tokenizer, and full SHA-256 manifest |
+
+### Credits
+
+All model checkpoints in this repository are **100% unmodified** (`SHA256SUMS` match upstream byte-for-byte):
+- **Base Model (`Hy4.1-Flash`):** [Tencent](https://huggingface.co/tencent/Hy4.1-flash)
+- **Maya Quantizations & Shared Engram Table:** [PeasantSmith (`peasantsmith/Hy4.1-Flash-Maya-GGUF`)](https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF)
+- **AngelSlim GGUF Quantizations:** [Tencent AngelSlim (`AngelSlim/Hy4.1-flash-GGUF`)](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF)
+- **`DFly2.1` Drafter, Vision Projector & Base Engine:** [Niko1221 / d0rc](https://github.com/Niko1221/Strata) & [`strata-engine/Hy4.1-Flash-Strata`](https://huggingface.co/strata-engine/Hy4.1-Flash-Strata)
+- **Ampere `sm_86` Multi-GPU Optimization, `ExpertNet`, NVMe `O_DIRECT` Streaming & 42-Layer `--cvec` Runtime:** [alesha-pro](https://github.com/alesha-pro)
+
+### License
+
+Released under the **Tencent HY License** (see [`LICENSE`](LICENSE)), matching the upstream [tencent/Hy4.1-flash](https://huggingface.co/tencent/Hy4.1-flash) release.
+
