@@ -4947,6 +4947,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // Measure host-side work with wall-clock time.
     PhaseTime* pt = opt.timing;
     const auto t_call = std::chrono::steady_clock::now();
+    const double ep_engram_start = opt.dfly && opt.dense && opt.dense->peer_ranks ? g_engram_secs : 0.;
     auto tick = [](double& into, const std::chrono::steady_clock::time_point& from) {
         into += std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
     };
@@ -8308,6 +8309,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     const bool time_replay = ep_profile && std::atoi(ep_profile);
     const bool time_graph = token_replay && (graph_census >= 2 || time_replay);
     float replay_ms = 0.f;
+    // The device event pair deliberately excludes input setup and D2H.
+    // Keep those phases visible in the same record when profiling EP.
+    auto ep_launch = t_call, ep_drained = t_call;
+    if (time_replay) ep_launch = std::chrono::steady_clock::now();
     if (token_capturing || token_replay) {
         if (profile::active) profile::launch(whole_entry ? whole_entry->exec : pass_graph, token_capturing);
         if (time_graph &&
@@ -8356,6 +8361,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         err = "forward_prefill: the pass did not complete on the device";
         return false;
     }
+    if (time_replay) ep_drained = std::chrono::steady_clock::now();
     if (time_graph) {
         if (cudaEventElapsedTime(&replay_ms, wk.replay_start, wk.replay_end) != cudaSuccess) {
             err = "forward_prefill: graph timing unavailable";
@@ -8452,9 +8458,15 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     if (wk.team && (!collecting_experts() || (g_layer_major->layer+1==n_blocks &&
         g_layer_major->state_offset+size_t(nt)*n_embd*hc==g_layer_major->state_bytes/sizeof(float)))) {
         const auto s = wk.team->finish(verify_replay ? nt : 0, verify_replay);
-        if (time_replay)
-            std::fprintf(stderr, "HY4_FLASH_EP_REPLAY pos=%d rows=%d device_ms=%.4f\n",
-                         base_pos, nt, replay_ms);
+        if (time_replay) {
+            const auto end = std::chrono::steady_clock::now();
+            using Ms = std::chrono::duration<double,std::milli>;
+            std::fprintf(stderr, "HY4_FLASH_EP_REPLAY pos=%d rows=%d device_ms=%.4f prep_ms=%.4f "
+                         "engram_ms=%.4f launch_drain_ms=%.4f result_ms=%.4f device_logits=%d\n",
+                         base_pos,nt,replay_ms,Ms(ep_launch-t_call).count(),
+                         (g_engram_secs-ep_engram_start)*1000.,Ms(ep_drained-ep_launch).count(),
+                         Ms(end-ep_drained).count(),int(opt.device_logits_out!=nullptr));
+        }
         if (peer_timing) {
             auto& p = *peer_timing;
             std::fprintf(stderr, "HY4_FLASH_EP_TIMING pos=%d rows=%d attn_ms=%.3f project_ms=%.3f "
