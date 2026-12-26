@@ -235,6 +235,56 @@ struct Dma {
     unsigned* error;
 };
 
+// The trunk owns one copy of the prompt. Split its packet between the
+// remote ranks, then let each fan out its own stripe on the peer mesh.
+// Disjoint writes need only the ready events before expert computation.
+template<int R> struct Stripes {
+    uint4* packet[R];
+    void* partial[R];
+};
+
+template<int R>
+static __global__ void fanout_stripe(Stripes<R> dst, int rank, int first, int end) {
+    const int i = first + blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= end) return;
+    const auto v = dst.packet[rank][i];
+    #pragma unroll
+    for (int g=1; g<R; ++g) if (g != rank) dst.packet[g][i] = v;
+}
+
+// Each source posts one contiguous shard to every destination's private
+// inbox. No producer writes over another rank's input or expert scratch.
+template<int R, bool Half>
+static __global__ void scatter_parts(Stripes<R> dst, int rank, const float2* x, int shard, unsigned* error) {
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= R*shard) return;
+    const auto v = x[i];
+    const int to = i/shard, at = rank*shard + i%shard;
+    if constexpr (Half) {
+        if (!(fabsf(v.x) <= 65504.f && fabsf(v.y) <= 65504.f)) atomicOr(error,2u);
+        static_cast<__half2*>(dst.partial[to])[at] = __floats2half2_rn(v.x,v.y);
+    } else {
+        static_cast<float2*>(dst.partial[to])[at] = v;
+    }
+}
+
+template<int R, bool Half>
+static __global__ void sum_shard(const void* parts, float2* dst, int shard, unsigned* error) {
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= shard) return;
+    float2 sum{};
+    #pragma unroll
+    for (int g=0; g<R; ++g) {
+        float2 v;
+        if constexpr (Half) v = __half22float2(static_cast<const __half2*>(parts)[g*shard+i]);
+        else v = static_cast<const float2*>(parts)[g*shard+i];
+        if (g == 0) sum = v;
+        else { sum.x += v.x; sum.y += v.y; }
+    }
+    if (!(isfinite(sum.x) && isfinite(sum.y))) atomicOr(error,2u);
+    dst[i] = sum;
+}
+
 static __global__ void pack(Dma d, int pairs) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= pairs) return;

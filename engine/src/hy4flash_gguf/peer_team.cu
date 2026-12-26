@@ -331,6 +331,8 @@ template<int R> class Group final : public Team {
     bool tp = true;
     bool direct_tp = false;
     bool packed_dma = false;
+    int striped_dma = 0;
+    Stripes<R> stripes{};
     bool graph_return = false;
     bool compact_fold = false;
 #ifdef STRATA_HY41_SM86_MOE
@@ -400,6 +402,10 @@ template<int R> class Group final : public Team {
             const char* v = std::getenv("STRATA_HY4_FLASH_EP_DMA");
             if (v && std::atoi(v))
                 check(cudaStreamCreateWithFlags(&r.peer_copy, cudaStreamNonBlocking), "EP peer DMA stream");
+        }
+        if (striped_dma) {
+            stripes.packet[g] = reinterpret_cast<uint4*>(r.ids);
+            stripes.partial[g] = r.alloc<char>(size_t(tile)*dim*(striped_dma == 3 ? 2 : 4));
         }
         // Root and ordered reductions never pack the legacy FP16 ring.
         const bool ring = !root && !ordered;
@@ -876,6 +882,34 @@ template<int R> class Group final : public Team {
         stats.staged_experts += b.plan.staged[g];
     }
 
+    void distribute(size_t bytes) {
+        const int vectors = int(bytes/sizeof(uint4));
+        for (int g=1; g<R; ++g) {
+            select(g);
+            const int first = vectors*(g-1)/(R-1), end = vectors*g/(R-1);
+            auto copy = a[g].peer_copy;
+            check(cudaMemcpyPeerAsync(stripes.packet[g]+first,g,stripes.packet[0]+first,0,
+                                      size_t(end-first)*sizeof(uint4),copy),"EP packet stripe");
+            if constexpr (R > 2)
+                fanout_stripe<<<(end-first+255)/256,256,0,copy>>>(stripes,g,first,end);
+            check(cudaEventRecord(a[g].sent,copy),"EP stripe ready");
+        }
+        select(0);
+    }
+
+    template<bool Half> void collect_shards(float* latent, int count) {
+        const int shard = count/(2*R);
+        for (int g=R-1; g>=0; --g) {
+            select(g);
+            auto s = a[g].stream;
+            for (int j=0; j<R; ++j) if (j != g)
+                check(cudaStreamWaitEvent(s,a[j].gathered,0),"EP wait for shard");
+            sum_shard<R,Half><<<(shard+255)/256,256,0,s>>>(stripes.partial[g],
+                reinterpret_cast<float2*>(latent)+g*shard,shard,box[g].error);
+            check(cudaPeekAtLastError(),"EP shard sum");
+        }
+    }
+
     void run(Block& b, int m, int base, const float* x, const int32_t* ids, const float* weights,
              float* latent, cudaStream_t main, bool prompt, Block* next, int predicted) {
         const bool cpu = b.partial && !prompt;
@@ -886,6 +920,7 @@ template<int R> class Group final : public Team {
         const bool packed = false;
 #endif
         const int count = picks*m, n = count*dim;
+        const bool striped = prompt && striped_dma && m >= 128;
         select(0);
         cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
         if (!prompt && !cpu) check(cudaStreamIsCapturing(main, &capture), "EP capture status");
@@ -915,6 +950,7 @@ template<int R> class Group final : public Team {
                 }
             }
             fork(main, root);
+            if (striped) distribute(2ull*tile*picks*sizeof(float) + m*dim*(packed ? 2 : 4));
         }
         else {
             if (profile::active) {
@@ -950,7 +986,10 @@ template<int R> class Group final : public Team {
             auto s = r.stream;
             const bool mapped = v.mapped && m <= window;
             if (prompt && !base && !mapped) stage(b, g);
-            if (prompt && root) {
+            if (striped) {
+                if (g) for (int j=1; j<R; ++j)
+                    check(cudaStreamWaitEvent(s,a[j].sent,0),"EP stripe join");
+            } else if (prompt && root) {
                 if (g) check(cudaMemcpyPeerAsync(r.ids, g, a[0].ids, 0,
                     2*tile*picks*sizeof(float) + m*dim*(packed ? 2 : 4),
                     r.peer_copy ? r.peer_copy : s), "EP prompt DMA");
@@ -1016,7 +1055,15 @@ template<int R> class Group final : public Team {
                 profile::start("moe_gemm_gpu", s);
             if (prompt || coordinated) {
                 product();
-                if (prompt && root && g) {
+                if (striped) {
+                    const int pairs = m*dim/2;
+                    auto* values = reinterpret_cast<const float2*>(dma[g].x);
+                    if (striped_dma == 3)
+                        scatter_parts<R,true><<<(pairs+255)/256,256,0,s>>>(stripes,g,values,pairs/R,box[g].error);
+                    else
+                        scatter_parts<R,false><<<(pairs+255)/256,256,0,s>>>(stripes,g,values,pairs/R,box[g].error);
+                    check(cudaEventRecord(r.gathered,s),"EP parts ready");
+                } else if (prompt && root && g) {
                     if (r.peer_copy) {
                         check(cudaEventRecord(r.gathered, s), "EP local product complete");
                         check(cudaStreamWaitEvent(r.peer_copy, r.gathered, 0), "EP return ready");
@@ -1073,6 +1120,14 @@ template<int R> class Group final : public Team {
         }
 #endif
         if (prompt && root) {
+            if (striped) {
+                if (striped_dma == 3) collect_shards<true>(latent,m*dim);
+                else collect_shards<false>(latent,m*dim);
+                join(main);
+                finish_exchange();
+                if (!b.partial) stats.gpu_picks += count;
+                return;
+            }
             join(main, true);
             finish_exchange();
             gathered_root<R><<<m*dim/threads,threads,0,main>>>(dma[0].x, gathered, latent,
@@ -1159,7 +1214,11 @@ public:
         if (compact_fold) std::fprintf(stderr, "HY4_FLASH_EP_ROOT fold_warps=%d\n", picks/R);
         if (graph_return) std::fprintf(stderr, "HY4_FLASH_EP_ROOT graph_direct=1\n");
         const auto* transport = std::getenv("STRATA_HY4_FLASH_EP_DMA");
-        packed_dma = root && transport && std::atoi(transport) == 2;
+        const int mode = transport ? std::atoi(transport) : 0;
+        striped_dma = root && (mode == 3 || mode == 4) ? mode : 0;
+        packed_dma = root && (mode == 2 || striped_dma);
+        if (striped_dma) std::fprintf(stderr,"HY4_FLASH_EP_DMA stripes=%d partial_bits=%d\n",
+                                      R-1,striped_dma == 3 ? 16 : 32);
         if (packed_dma) std::fprintf(stderr, "HY4_FLASH_EP_DMA packed_row_bytes=%d\n", 2*dim);
         if (root) std::fprintf(stderr, "HY4_FLASH_EP_ROOT fp32=1 packet_bytes=8 ranks=%d\n", R);
         if (ordered && !std::all_of(layers.begin(), layers.end(), use_sm86))
