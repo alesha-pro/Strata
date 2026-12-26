@@ -22992,6 +22992,303 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY4_FLASH_SMART_CANONICAL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/smart_cache.cu",
+     "line": 461,
+     "backend": "cuda-hip",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Use a consistent accumulation order for expert hits and misses.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "ec27a1b51d",
+   "first_date": "2026-12-25",
+   "last_commit": "ec27a1b51d",
+   "last_date": "2026-12-25",
+   "since": null
+  },
+  {
+   "name": "STRATA_HY4_FLASH_SMART_FREEZE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/smart_cache.cu",
+     "line": 462,
+     "backend": "cuda-hip",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Keep the live expert placement fixed.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "5ce5d76cf9",
+   "first_date": "2026-12-25",
+   "last_commit": "5ce5d76cf9",
+   "last_date": "2026-12-25",
+   "since": null
+  },
+  {
+   "name": "STRATA_HY4_FLASH_SMART_INTERLEAVE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/smart_cache.cu",
+     "line": 91,
+     "backend": "cuda-hip",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Interleave host memory for the live expert cache.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "3849ba4511",
+   "first_date": "2026-12-25",
+   "last_commit": "3849ba4511",
+   "last_date": "2026-12-25",
+   "since": null
+  },
+  {
+   "name": "STRATA_HY4_FLASH_SMART_LOCKED_RAM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/smart_cache.cu",
+     "line": 463,
+     "backend": "cuda-hip",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Lock the host memory used by the expert cache.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "5ce5d76cf9",
+   "first_date": "2026-12-25",
+   "last_commit": "5ce5d76cf9",
+   "last_date": "2026-12-25",
+   "since": null
+  },
+  {
+   "name": "STRATA_HY4_FLASH_SMART_MIN_PICKS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/smart_cache.cu",
+     "line": 459,
+     "backend": "cuda-hip",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Set the minimum pick count for a live cache move.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "5ce5d76cf9",
+   "first_date": "2026-12-25",
+   "last_commit": "5ce5d76cf9",
+   "last_date": "2026-12-25",
+   "since": null
+  },
+  {
+   "name": "STRATA_HY4_FLASH_SMART_MOVES",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/smart_cache.cu",
+     "line": 460,
+     "backend": "cuda-hip",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Limit how many expert slots the live cache can update at once.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "5ce5d76cf9",
+   "first_date": "2026-12-25",
+   "last_commit": "5ce5d76cf9",
+   "last_date": "2026-12-25",
+   "since": null
+  },
+  {
+   "name": "STRATA_HY4_FLASH_SMART_PEER_GIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/smart_cache.cu",
+     "line": 467,
+     "backend": "cuda-hip",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Limit expert cache space on the peer GPU in GiB.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "5ce5d76cf9",
+   "first_date": "2026-12-25",
+   "last_commit": "5ce5d76cf9",
+   "last_date": "2026-12-25",
+   "since": null
+  },
+  {
+   "name": "STRATA_HY4_FLASH_SMART_PIN_PCT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/smart_cache.cu",
+     "line": 458,
+     "backend": "cuda-hip",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Reserve a share of expert slots for frequently used experts.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "5ce5d76cf9",
+   "first_date": "2026-12-25",
+   "last_commit": "5ce5d76cf9",
+   "last_date": "2026-12-25",
+   "since": null
+  },
+  {
+   "name": "STRATA_HY4_FLASH_SMART_PREFETCH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/smart_cache.cu",
+     "line": 630,
+     "backend": "cuda-hip",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Prefetch predicted experts into spare slots of a single-card live cache.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "28b4c38953",
+   "first_date": "2026-12-26",
+   "last_commit": "28b4c38953",
+   "last_date": "2026-12-26",
+   "since": null
+  },
+  {
    "name": "STRATA_HY4_FLASH_SMART_PROFILE",
    "backends": [
     "cuda-hip"
@@ -23064,6 +23361,72 @@
    "note": "",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_SMART_WEIGHTED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/smart_cache.cu",
+     "line": 636,
+     "backend": "cuda-hip",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Rank live expert cache slots by expected hits per byte.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "96cb7ff26a",
+   "first_date": "2026-12-26",
+   "last_commit": "96cb7ff26a",
+   "last_date": "2026-12-26",
+   "since": null
+  },
+  {
+   "name": "STRATA_HY4_FLASH_SMART_WIDTH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/smart_cache.cu",
+     "line": 632,
+     "backend": "cuda-hip",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Limit the number of predicted expert transfers in a live cache fill.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "96cb7ff26a",
+   "first_date": "2026-12-26",
+   "last_commit": "96cb7ff26a",
+   "last_date": "2026-12-26",
+   "since": null
   },
   {
    "name": "STRATA_HY4_FLASH_SPLIT_CHECK",

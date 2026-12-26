@@ -31,7 +31,7 @@ using Clock = std::chrono::steady_clock;
 void cuda_ok(cudaError_t status) {
     if (status!=cudaSuccess) throw std::runtime_error(std::string("smart cache: ")+cudaGetErrorString(status));
 }
-int option(const char* key, int fallback, int max) {
+int env_int(const char* key, int fallback, int max) {
     const char* text=std::getenv(key);
     if (!text || !*text) return fallback;
     char* end=nullptr;
@@ -88,7 +88,7 @@ struct Locked {
         auto* base=reinterpret_cast<uint8_t*>((uintptr_t(allocation)+align-1)&~(align-1));
         // Only bind our private copy, before its first touch. On NPS1 the
         // memory controller selects channels within the single Linux node.
-        if (option("STRATA_HY4_FLASH_SMART_INTERLEAVE",0,1)) {
+        if (env_int("STRATA_HY4_FLASH_SMART_INTERLEAVE",0,1)) {
             unsigned long nodes[16]={};
             constexpr unsigned long bits=sizeof(nodes)*8;
             if (syscall(SYS_get_mempolicy,nullptr,nodes,bits,nullptr,MPOL_F_MEMS_ALLOWED) ||
@@ -455,16 +455,16 @@ bool uses_q8_1(int gu, int down) {
 
 Config config_from_env() {
     Config c;
-    c.pin_pct=option("STRATA_HY4_FLASH_SMART_PIN_PCT",c.pin_pct,100);
-    c.min_picks=option("STRATA_HY4_FLASH_SMART_MIN_PICKS",c.min_picks,65535);
-    c.moves=option("STRATA_HY4_FLASH_SMART_MOVES",c.moves,max_blocks);
-    c.canonical=option("STRATA_HY4_FLASH_SMART_CANONICAL",0,1)!=0;
-    c.freeze=option("STRATA_HY4_FLASH_SMART_FREEZE",0,1)!=0;
-    c.locked_ram=option("STRATA_HY4_FLASH_SMART_LOCKED_RAM",0,1)!=0;
+    c.pin_pct=env_int("STRATA_HY4_FLASH_SMART_PIN_PCT",c.pin_pct,100);
+    c.min_picks=env_int("STRATA_HY4_FLASH_SMART_MIN_PICKS",c.min_picks,65535);
+    c.moves=env_int("STRATA_HY4_FLASH_SMART_MOVES",c.moves,max_blocks);
+    c.canonical=env_int("STRATA_HY4_FLASH_SMART_CANONICAL",0,1)!=0;
+    c.freeze=env_int("STRATA_HY4_FLASH_SMART_FREEZE",0,1)!=0;
+    c.locked_ram=env_int("STRATA_HY4_FLASH_SMART_LOCKED_RAM",0,1)!=0;
     if (const auto* s=std::getenv("STRATA_HY4_FLASH_SMART_PROFILE")) c.profile=s;
     if (const auto* s=std::getenv("STRATA_HY4_FLASH_SMART_SAVE_PROFILE")) c.save_profile=s;
     c.peer=own::peer_device();
-    c.peer_bytes=size_t(option("STRATA_HY4_FLASH_SMART_PEER_GIB",c.peer>=0?22:0,512))<<30;
+    c.peer_bytes=size_t(env_int("STRATA_HY4_FLASH_SMART_PEER_GIB",c.peer>=0?22:0,512))<<30;
     return c;
 }
 
@@ -627,13 +627,13 @@ struct SmartExpertCache::Impl {
         if (local_slots<2 || (cfg.peer>=0 && remote_slots<2))
             throw std::runtime_error("smart cache needs at least two physical slots per layer");
         lookahead=cfg.canonical && !cfg.freeze && cfg.hints && cfg.peer<0 && cfg.moves &&
-                  local_slots<experts && option("STRATA_HY4_FLASH_SMART_PREFETCH",0,1);
+                  local_slots<experts && env_int("STRATA_HY4_FLASH_SMART_PREFETCH",0,1);
         if (lookahead) {
-            const int requested=option("STRATA_HY4_FLASH_SMART_WIDTH",1,max_fills);
+            const int requested=env_int("STRATA_HY4_FLASH_SMART_WIDTH",1,max_fills);
             fill_width=std::clamp(requested,1,local_slots/2);
         }
         const bool weighted=cfg.peer<0 && local_slots<experts && !cfg.profile.empty() &&
-                            option("STRATA_HY4_FLASH_SMART_WEIGHTED",0,1);
+                            env_int("STRATA_HY4_FLASH_SMART_WEIGHTED",0,1);
         const auto layout=weighted ? allocate_slots(src,profile,bytes,local_slots,fill_width)
                                    : std::vector<int>(count,local_slots);
         size_t primary_bytes=0;
