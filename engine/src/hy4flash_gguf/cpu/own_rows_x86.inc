@@ -119,7 +119,8 @@ void quant_x86(const float* x, std::int64_t k, void* out) { quant_vector<false>(
 
 // ---- Q4_K ------------------------------------------------------------------------------------------------------------
 // Lane = 8 * (superblock mod 4) + 4 * half + g; vector k = superblock mod 4 holds the lanes (half, g) as [g0..g3 of half 0 | g0..g3 of half 1].
-void q4k_rows(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0, int r1,
+template<int M>
+void q4k_tile(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0, int r1,
               float* const* out) {
     const int nsb = static_cast<int>(k / 256);
     const __m256i m4 = _mm256_set1_epi8(15);
@@ -127,9 +128,25 @@ void q4k_rows(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void*
     const __m256i idx_even = _mm256_setr_epi32(0, 20, 40, 60, 0, 20, 40, 60);
     const __m256i idx_odd = _mm256_setr_epi32(10, 30, 50, 70, 10, 30, 50, 70);
     for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
-        const int nn = imin(kMaxTokens, nt - t0);
+        const int nn = M ? M : imin(kMaxTokens, nt - t0);
+        // In a 1536-wide verify tile, each activation scale is reused by
+        // every output row. Gather the four unique lanes once, then broadcast
+        // from L1 instead of gathering eight floats four times per row.
+        struct Scales { __m128 d0, s0, d1, s1; };
+        Scales scales[6][M ? M : 1];
+        if constexpr (M) {
+            for (int sb = 0; sb < 6; ++sb) {
+                for (int t = 0; t < M; ++t) {
+                    const auto* a = ab(act[t0+t]) + 8*sb;
+                    scales[sb][t] = {_mm_setr_ps(a[0].d,a[2].d,a[4].d,a[6].d),
+                                     _mm_setr_ps(a[0].s,a[2].s,a[4].s,a[6].s),
+                                     _mm_setr_ps(a[1].d,a[3].d,a[5].d,a[7].d),
+                                     _mm_setr_ps(a[1].s,a[3].s,a[5].s,a[7].s)};
+                }
+            }
+        }
         for (int r = r0; r < r1; ++r) {
-            __m256 acc[kMaxTokens][4];
+            __m256 acc[M ? M : kMaxTokens][4];
             for (int t = 0; t < nn; ++t)
                 for (int i = 0; i < 4; ++i) acc[t][i] = _mm256_setzero_ps();
             const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
@@ -146,16 +163,13 @@ void q4k_rows(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void*
                     sc[j] = (s[j + 4] & 15) | ((s[j - 4] >> 6) << 4);
                     mn[j] = (s[j + 4] >> 4) | ((s[j] >> 6) << 4);
                 }
-                float f_dsc0[8], f_dsc1[8], f_mm0[8], f_mm1[8];
-                for (int hf = 0; hf < 2; ++hf)
-                    for (int g = 0; g < 4; ++g) {
-                        f_dsc0[4 * hf + g] = d * static_cast<float>(sc[2 * g]);
-                        f_dsc1[4 * hf + g] = d * static_cast<float>(sc[2 * g + 1]);
-                        f_mm0[4 * hf + g] = hf == 0 ? dmin * static_cast<float>(mn[2 * g]) : 0.0f;
-                        f_mm1[4 * hf + g] = hf == 0 ? dmin * static_cast<float>(mn[2 * g + 1]) : 0.0f;
-                    }
-                const __m256 dsc0 = _mm256_loadu_ps(f_dsc0), dsc1 = _mm256_loadu_ps(f_dsc1);
-                const __m256 mm0 = _mm256_loadu_ps(f_mm0), mm1 = _mm256_loadu_ps(f_mm1);
+                const auto factors = [](const int* x, float scale) {
+                    return _mm_mul_ps(_mm_set1_ps(scale), _mm_cvtepi32_ps(_mm_setr_epi32(x[0],x[2],x[4],x[6])));
+                };
+                const auto d0 = factors(sc,d), d1 = factors(sc+1,d);
+                const auto dsc0 = _mm256_set_m128(d0,d0), dsc1 = _mm256_set_m128(d1,d1);
+                const auto mm0 = _mm256_set_m128(_mm_setzero_ps(),factors(mn,dmin));
+                const auto mm1 = _mm256_set_m128(_mm_setzero_ps(),factors(mn+1,dmin));
                 __m256i wv[8];
                 for (int g = 0; g < 4; ++g) {
                     const __m256i raw = load256(blk + 16 + 32 * g);
@@ -169,9 +183,20 @@ void q4k_rows(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void*
                     for (int j = 0; j < 8; ++j) v[j] = dot_u8s8(wv[j], load256(a[j].q));
                     const __m256 i0 = _mm256_cvtepi32_ps(half_sums4(v[0], v[2], v[4], v[6]));
                     const __m256 i1 = _mm256_cvtepi32_ps(half_sums4(v[1], v[3], v[5], v[7]));
-                    const float* af = reinterpret_cast<const float*>(a);
-                    const __m256 dax = _mm256_i32gather_ps(af, idx_even, 4), say0 = _mm256_i32gather_ps(af + 1, idx_even, 4);
-                    const __m256 day = _mm256_i32gather_ps(af, idx_odd, 4), say1 = _mm256_i32gather_ps(af + 1, idx_odd, 4);
+                    __m256 dax, say0, day, say1;
+                    if constexpr (M) {
+                        const auto& v = scales[sb][t];
+                        dax = _mm256_broadcast_ps(&v.d0);
+                        say0 = _mm256_broadcast_ps(&v.s0);
+                        day = _mm256_broadcast_ps(&v.d1);
+                        say1 = _mm256_broadcast_ps(&v.s1);
+                    } else {
+                        const float* af = reinterpret_cast<const float*>(a);
+                        dax = _mm256_i32gather_ps(af, idx_even, 4);
+                        say0 = _mm256_i32gather_ps(af + 1, idx_even, 4);
+                        day = _mm256_i32gather_ps(af, idx_odd, 4);
+                        say1 = _mm256_i32gather_ps(af + 1, idx_odd, 4);
+                    }
                     __m256 v_acc = acc[t][k_sbl];
                     v_acc = _mm256_fmadd_ps(i0, _mm256_mul_ps(dsc0, dax), v_acc);
                     v_acc = _mm256_fnmadd_ps(mm0, say0, v_acc);
@@ -183,6 +208,19 @@ void q4k_rows(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void*
             for (int t = 0; t < nn; ++t) out[t0 + t][r] = butterfly_x4(acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
         }
     }
+}
+
+void q4k_rows(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0, int r1,
+              float* const* out) {
+    if (k == 1536) {
+        switch (nt) {
+            case 1: return q4k_tile<1>(w,rb,k,act,nt,r0,r1,out);
+            case 2: return q4k_tile<2>(w,rb,k,act,nt,r0,r1,out);
+            case 4: return q4k_tile<4>(w,rb,k,act,nt,r0,r1,out);
+            case 8: return q4k_tile<8>(w,rb,k,act,nt,r0,r1,out);
+        }
+    }
+    q4k_tile<0>(w,rb,k,act,nt,r0,r1,out);
 }
 
 // ---- Q6_K ------------------------------------------------------------------------------------------------------------
