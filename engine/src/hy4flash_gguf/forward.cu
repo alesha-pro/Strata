@@ -6932,15 +6932,23 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             profile::start("qkv_a_proj", stream, 2. * nt * weights);
         }
         // Peer staging uses physical positions and cannot convey per-query ancestor masks.
-        const bool shard_heads = !teacher_fp32 && !opt.ragged && !tree_mask && wk.team && opt.cache && kv_format(*opt.cache) == kKvQ8 &&
-            (peer::attention_mode() & (nt > kWindowTokens ? 1 : 2)) && !opt.picture &&
+        const bool peer_geometry = !teacher_fp32 && !opt.ragged && !tree_mask && wk.team && opt.cache &&
+            kv_format(*opt.cache) == kKvQ8 && !opt.picture &&
             (n_head == 32 || n_head == 64) && kv_lora == 512 && n_rot == 64 &&
             qk_head == 256 && nope == 192 && v_head == 256 &&
             (pq_merged || !per_query) && nt <= std::max(9, std::min(4096, prefill_compute_chunk())) &&
             (window ? opt.cache->is_swa_ring(il) : !opt.cache->is_dsa_tiered(il)) &&
             !opt.on_attn && !opt.teacher_state && !opt.poison_scratch;
+        const bool sequence = peer_geometry && nt >= 512 && peer::sequence_parallel() &&
+            !per_query && !opt.exact_columns && !gate_join && q_lora == 1024 && n_embd == 3072 &&
+            cur_in.f16 && mat_gemm_path(mc,nt,kSiteQB) && mat_gemm_path(mc,nt,kSiteAttnGate) &&
+            mat_gemm_path(mc,nt,kSiteWO) && (qb.type == 8 || qb.type == 12 || qb.type == 14) &&
+            own::mmvq_supported(qb.type) && wk.team->plan_sequence({il,n_head,nt,kv_stride,
+                window ? opt.cache->swa_ring_cap-1 : 0,window,max_sel,qb.type,kb.type,vb.type,agate.type,wo.type});
+        const bool shard_heads = sequence ||
+            (peer_geometry && (peer::attention_mode() & (nt > kWindowTokens ? 1 : 2)));
         MlaProjected pj{};
-        pj.peer_query = shard_heads && (peer::attention_mode() & 4) && q_lora == 1024 &&
+        pj.peer_query = shard_heads && (sequence || (peer::attention_mode() & 4)) && q_lora == 1024 &&
             (nt <= kGemmT || nt >= 128) && (qb.type == 8 || qb.type == 12 || qb.type == 14) &&
             own::mmvq_supported(qb.type);
         if (profile) profile->project.mark(stream);
@@ -7319,14 +7327,17 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             const bool append = g_layer_major && nt > kWindowTokens && !window &&
                 !attn_ring_mask && !attn_sel_is_slots && !pq_merged && attn_n_kv == base_pos + nt;
             const int resident = append && g_layer_major->peer_head_end == base_pos ? base_pos : 0;
-            wk.team->attend({il, n_head, nt, pq_merged ? base_pos + nt : attn_n_kv, attn_kv_stride,
+            const peer::AttentionTile tile{il, n_head, nt, pq_merged ? base_pos + nt : attn_n_kv, attn_kv_stride,
                              window, attn_ring_mask, pj.q, pj.q_pe, sinks.as<float>(), kb.p, vb.p,
                              keys, keys_pe, kb.type, vb.type, d_pos.as<int32_t>(), attn_kv_pos,
                              attn_d_n_kv, attn_sel, n_sel, max_sel, attn_kv_pos_linear,
                              attn_sel_is_slots, pq_merged ? &pq_meta : nullptr, kqv.as<float>(), resident,
                              pj.peer_query ? qb.p : nullptr, pj.peer_query_f16 ?
                                  static_cast<const void*>(pj.peer_query_f16) : pj.q_resid_q8,
-                             qb.type, rope_base}, stream);
+                             qb.type, rope_base};
+            if (sequence) {
+                wk.team->sequence(tile, {cur_in.f16,agate.p,wo.p,agate.type,wo.type,attn_out.as<float>()},stream);
+            } else wk.team->attend(tile, stream);
             if (g_layer_major) g_layer_major->peer_head_end = append ? attn_n_kv : 0;
         } else if (pq_merged) {
             // Every query's own count comes from pq_meta; n_kv is the largest of them.
@@ -7413,7 +7424,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if (profile) profile->out.mark(stream);
         if (profile::active) profile::start("wv_b_wo", stream, 4. * n_embd * n_head * v_head * nt);
         const bool defer_attn_norm = transition && !partial_attn_graph;
-        mla_output(kqv.as<float>(), reduced.as<float>(), agate.p, agate.type, wo.p, wo.type, pan.as<float>(), n_embd,
+        if (sequence) {
+            if (!defer_attn_norm)
+                own::rms_norm_weighted_wide(attn_out.as<float>(),pan.as<float>(),nt,n_embd,rms_eps,stream);
+        } else mla_output(kqv.as<float>(), reduced.as<float>(), agate.p, agate.type, wo.p, wo.type, pan.as<float>(), n_embd,
                    v_head * n_head, nt, rms_eps, attn_out.as<float>(), o_sc.p, stream, cur_in, gate_join,
                    wk.team.get(), il, defer_attn_norm);
         if (profile) profile->out.mark(stream);
@@ -8567,6 +8581,11 @@ bool forward_prefill(const std::string& gguf_path, const Geometry& g, const std:
             ok = run(canonical);
         } else ok = run(opt);
         if(ok){
+            // A subsequent request may restore another prefix of exactly
+            // the same length. Keep mirrors only across prompt chunks.
+            if (!g_layer_major && opt.dense && opt.dense->work && opt.dense->work->team &&
+                (opt.want_logits || opt.ragged || opt.exact_columns))
+                opt.dense->work->team->invalidate_prefix();
             if(opt.want_logits && opt.dense && opt.dense->work)opt.dense->work->auto_prompt_chunk=0;
             return true;
         }
@@ -8592,6 +8611,7 @@ void forward_exchange_indexer(DenseResidency& dense, std::unique_ptr<IndexerCach
 void forward_session_changed(DenseResidency& dense) {
     if (!dense.work) return;
     auto& w = *dense.work;
+    if (w.team) w.team->invalidate_prefix();
     w.invalidate_token_graph();
     w.invalidate_window_graphs();
     w.invalidate_verify_graphs();

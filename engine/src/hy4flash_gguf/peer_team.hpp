@@ -10,6 +10,8 @@
 namespace strata::hy4_flash::peer {
 
 struct AttentionTile;
+struct SequenceShape;
+struct SequenceOutput;
 struct IndexTile {
     const float *queries, *weights;
     const void* pools;
@@ -46,8 +48,10 @@ struct Stats {
 class Team {
     int ragged_rows_ = 0;
 protected:
+    uint64_t prefix_epoch = 1;
     bool ragged_window(int rows) const { return rows == ragged_rows_; }
 public:
+    void invalidate_prefix() { ++prefix_epoch; }
     // A layer's MoE callback receives a row count but carries no slot
     // metadata. Only an explicitly bound decode pass can opt into splitting.
     class RaggedPass {
@@ -76,6 +80,8 @@ public:
     virtual bool project_prompt(int block, int type, const void* weight, const uint16_t* input,
                                 float* output, int in, int cols, int rows, void* stream) = 0;
     virtual void attend(const AttentionTile& tile, void* stream) = 0;
+    virtual bool plan_sequence(const SequenceShape& shape) = 0;
+    virtual void sequence(const AttentionTile& tile, const SequenceOutput& output, void* stream) = 0;
     virtual void index(const IndexTile& tile, void* stream) = 0;
     // Count the rows of a resident whole-pass replay, which bypasses moe().
     virtual Stats finish(int replay_rows = 0) = 0;

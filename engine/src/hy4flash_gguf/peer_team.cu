@@ -114,6 +114,15 @@ struct Block {
 };
 
 struct Rank : Arena {
+    struct Replica {
+        char* weights{};
+        char* cache{};
+        size_t capacity{};
+        uint64_t epoch{};
+        int end{};
+        bool loaded{};
+    };
+    std::map<int,Replica> replica;
     int32_t *ids{}, *index{};
     float *input{}, *weights{}, *parts{}, *gate{}, *up{}, *projection{};
     uint8_t *q{}, *hidden{}, *staging{};
@@ -288,6 +297,13 @@ template<int R> class Group final : public Team {
     int reported_heads = 0;
     std::pair<unsigned*, size_t> visible_slots{};
     bool reported_wo = false;
+    struct SequenceLayout {
+        size_t bytes[5]{}, matrix{}, capacity{};
+        int rows{};
+        bool ready{};
+    };
+    std::map<int,SequenceLayout> sequences;
+    size_t sequence_reserve[R]{};
     bool ordered = false;
     bool mapped_checks = false;
     bool root = false;
@@ -1210,9 +1226,11 @@ public:
         const auto plan = place(Heat{}, R, caps);
         if (budget && size_t(caps[0]+std::min(live_slots, plan.staged[0]))*stride > budget)
             throw std::invalid_argument("EP primary slots exceed --expert-vram; lower EP_SLOTS");
-        for (int g = 0; g < R; ++g)
+        for (int g = 0; g < R; ++g) {
+            sequence_reserve[g] = (size_t(384) << 20) + (tp ? dense[g] : 0);
             std::fprintf(stderr, "HY4_FLASH_EP_PLAN rank=%d per_block=%d bytes=%zu dense_estimate=%zu\n",
                          g, caps[g], size_t(caps[g])*stride, dense[g]);
+        }
         size_t stage[R]{};
         for (const auto& l : layers) {
             auto& b = blocks[l.block];
@@ -1423,6 +1441,178 @@ public:
         std::string err;
         if (!r.wo->init_external(r.stream, tmp, elems, ws, workspace, err))
             throw std::runtime_error("EP projection: " + err);
+    }
+
+    // The parts arena is idle between index selection and routed experts.
+    // During QB and the two output GEMMs its upper half belongs to DenseGemm.
+    // During attention the same space is available for absorbed Q and scratch.
+    bool plan_sequence(const SequenceShape& x) override {
+        if (x.rows < 512 || x.rows % R || x.rows > tile || (x.heads != 32 && x.heads != 64) ||
+            x.stride < x.rows || (x.window && !x.ring) || x.max_sel < 0) return false;
+        const int m = x.rows/R;
+        const size_t ne = size_t(x.heads)*m;
+        const size_t room = size_t(tile)*dim*picks;
+        const size_t extra = std::max(mla_absorb_scratch_bytes(192,m,x.heads),
+            mla_attention_scratch_bytes(512,256,x.heads,m,x.stride,x.max_sel,false,x.window,x.heads*R));
+        if (640*ne > room/2 || (640+512)*ne*4+extra > room*4 ||
+            size_t(m)*(2049+x.max_sel)+x.heads > size_t(tile)*dim) return false;
+        auto& plan = sequences[x.block];
+        const size_t capacity = x.ring ? x.ring+1 : x.stride;
+        if (plan.rows) return plan.ready && plan.capacity == capacity;
+        plan.rows = x.rows;
+        plan.capacity = capacity;
+        const int width = x.heads*256;
+        if (!pgemm::dequant_supported(x.qt) || !pgemm::dequant_supported(x.gate_type) ||
+            !pgemm::dequant_supported(x.wo_type)) return false;
+        auto size = [](int type, int n, int cols) {
+            return type == 30 || type == 1 ? size_t(n)*cols*2 : own::mmvq_weight_bytes(type,n,cols);
+        };
+        plan.bytes[0] = size(x.qt,1024,width);
+        plan.bytes[1] = x.heads*size(x.kt,192,512);
+        plan.bytes[2] = x.heads*size(x.vt,512,256);
+        plan.bytes[3] = size(x.gate_type,3072,width);
+        plan.bytes[4] = size(x.wo_type,width,3072);
+        for (auto bytes : plan.bytes) {
+            if (!bytes) return false;
+            plan.matrix += bytes;
+        }
+        Restore restore;
+        const size_t need = plan.matrix + capacity*(x.ring ? 672 : 676);
+        for (int g = R-1; g >= 0; --g) {
+            auto& r = a[g];
+            select(g);
+            size_t free,total;
+            check(cudaMemGetInfo(&free,&total),"EP sequence budget");
+            const size_t gemm = r.wo ? 0 : (32ull<<20) + (room < 3072*16384 ? (96ull<<20) : 0);
+            if (free < (g ? need : 0) + gemm + (g ? sequence_reserve[g] : (64ull<<20))) {
+                std::fprintf(stderr,"HY4_FLASH_EP_SEQ skip block=%d rank=%d free=%zu replica=%zu\n",
+                             x.block,g,free,need);
+                return false;
+            }
+        }
+        for (int g = R-1; g >= 0; --g) {
+            auto& r = a[g];
+            select(g);
+            prepare_gemm(r);
+            if (g) {
+                auto& v = r.replica[x.block];
+                v.weights = r.template alloc<char>(need);
+                v.cache = v.weights+plan.matrix;
+                v.capacity = capacity;
+            }
+        }
+        std::fprintf(stderr,"HY4_FLASH_EP_SEQ block=%d ranks=%d heads=%d rows=%d local=%d replica=%zu\n",
+                     x.block,R,x.heads,x.rows,m,need);
+        plan.ready = true;
+        return true;
+    }
+
+    void sequence(const AttentionTile& x, const SequenceOutput& out, void* stream) override {
+        Restore restore;
+        const auto& plan = sequences.at(x.block);
+        if (!plan.ready || !x.qb || !x.latent || x.pq || x.slots || x.n_kv < x.rows ||
+            x.n_kv > x.stride || x.rows%R || x.n_sel > x.max_sel || !out.hidden ||
+            !out.gate || !out.wo || !out.result || (x.window && !x.ring))
+            throw std::invalid_argument("EP sequence layout");
+        const int h = x.heads, m = x.rows/R, ne = h*m;
+        const int base = x.n_kv - x.rows;
+        const int width = h*256;
+        auto main = static_cast<cudaStream_t>(stream);
+        select(0);
+        fork(main);
+        for (int g = R-1; g >= 0; --g) {
+            select(g);
+            auto& r = a[g];
+            auto s = r.stream;
+            const int begin = g*m;
+            const void* weights[5] = {x.qb,x.kb,x.vb,out.gate,out.wo};
+            const auto* qr = static_cast<const uint16_t*>(x.latent)+begin*1024;
+            const auto* hidden = out.hidden+begin*3072;
+            const auto* pos = x.pos+begin;
+            const auto* sel = x.sel ? x.sel+size_t(begin)*x.n_sel : nullptr;
+            const auto* sinks = x.sinks;
+            const auto* keys = x.kv_pos;
+            const void* lat = x.lat;
+            const void* pe = x.pe;
+            if (g) {
+                auto copy = [&](void* to, const void* from, size_t bytes) {
+                    check(cudaMemcpyPeerAsync(to,g,from,0,bytes,s),"EP sequence copy");
+                };
+                auto& v = r.replica.at(x.block);
+                char* dst = v.weights;
+                for (int i = 0; i < 5; ++i) {
+                    if (!v.loaded) copy(dst,weights[i],plan.bytes[i]);
+                    weights[i] = dst;
+                    dst += plan.bytes[i];
+                }
+                v.loaded = true;
+                auto* input = reinterpret_cast<uint16_t*>(r.input);
+                auto* meta = reinterpret_cast<int32_t*>(input+4096*m);
+                copy(input,qr,m*2048);
+                copy(input+1024*m,hidden,m*6144);
+                qr = input;
+                hidden = input+1024*m;
+                copy(meta,pos,m*4);
+                pos = meta;
+                if (sinks) {
+                    copy(meta+m,sinks,h*4);
+                    sinks = reinterpret_cast<float*>(meta+m);
+                }
+                if (sel) {
+                    copy(meta+m+h,sel,size_t(m)*x.n_sel*4);
+                    sel = meta+m+h;
+                }
+                // Only contiguous calls of this same request can append.
+                // A rewind, non-sequential view or new session reloads the
+                // whole live prefix (only the visible part of an SWA ring).
+                char* rot = v.cache+544*v.capacity;
+                char* indices = rot+128*v.capacity;
+                auto range = [&](int first, int n) {
+                    copy(v.cache+544ull*first,static_cast<const char*>(lat)+544ull*first,544ull*n);
+                    copy(rot+128ull*first,static_cast<const char*>(pe)+128ull*first,128ull*n);
+                    if (!x.ring && keys) copy(indices+4ull*first,keys+first,4ull*n);
+                };
+                int from = v.epoch == prefix_epoch && v.end == base ? base : 0;
+                if (x.ring) {
+                    from = std::max(from,base-x.window+1);
+                    const int slot = from & x.ring;
+                    const int count = std::min(x.n_kv-from,x.ring+1-slot);
+                    range(slot,count);
+                    if (from+count < x.n_kv) range(0,x.n_kv-from-count);
+                } else {
+                    range(from,x.n_kv-from);
+                    if (keys) keys = reinterpret_cast<const int32_t*>(indices);
+                }
+                lat = v.cache;
+                pe = rot;
+                v.end = x.n_kv;
+                v.epoch = prefix_epoch;
+            }
+            auto* q = r.parts;
+            auto* y = q + 256*ne;
+            auto* rope = y + 256*ne;
+            auto* qa = q + 640*ne;
+            void* sc = qa + 512*ne;
+            if (!r.wo->native(qr,x.qt,weights[0],q,m,width,1024))
+                throw std::runtime_error("EP sequence QB");
+            rope_norm(q,rope,64,64,h,m,pos,x.rope_base,s,256,192);
+            mla_absorb(q,weights[1],x.kt,256,192,512,h,m,qa,sc,s);
+            // The split planner uses heads * query rows. Preserve the
+            // unsliced grid size without inflating actual heads or buffers.
+            mla_attention(qa,rope,lat,pe,kKvQ8,sinks,weights[2],x.vt,512,64,256,h,m,x.n_kv,
+                          pos,keys,x.window,1.f/16.f,y,sc,s,x.stride,nullptr,sel,x.n_sel,x.max_sel,
+                          nullptr,x.ring,x.linear,false,nullptr,h*R);
+            if (!r.wo->native(hidden,out.gate_type,weights[3],q,m,width,3072))
+                throw std::runtime_error("EP sequence gate");
+            auto* gated = reinterpret_cast<uint16_t*>(rope);
+            gate_sequence<<<ne,256,0,s>>>(y,q,gated,256*ne);
+            auto* result = out.result+size_t(begin)*3072;
+            if (!r.wo->native(gated,out.wo_type,weights[4],g ? q : result,m,3072,width))
+                throw std::runtime_error("EP sequence WO");
+            if (g) check(cudaMemcpyPeerAsync(result,0,q,g,size_t(m)*3072*4,s),"EP sequence gather");
+            check(cudaPeekAtLastError(),"EP sequence launch");
+        }
+        join(main);
     }
 
     void attend(const AttentionTile& x, void* stream) override {

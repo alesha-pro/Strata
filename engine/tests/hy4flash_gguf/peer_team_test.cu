@@ -12,6 +12,7 @@
 #include "strata/hy4flash_gguf/cpu_experts.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -96,7 +97,7 @@ static void check_index(Team& team, int m, int live, int fmt, cudaStream_t s) {
 static void check_heads(Team& team, int heads, int window, cudaStream_t stream) {
     // Compare a contiguous primary result to the peer slices with real Q8
     // layouts, nonuniform values, per-query visibility and unequal sinks.
-    const int stride = window ? 256 : 2048;
+    const int stride = window ? (sequence_parallel() ? 1024 : 256) : 2048;
     std::mt19937 gen(9217 + heads);
     auto scalar = [&] { return (int(gen()%256)-128)/256.f; };
     auto matrix = [&](int in, int out) {
@@ -231,6 +232,75 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
         if (residual) check(cudaFree(residual),"free query image");
         if (selection) check(cudaFree(selection),"free selection");
         for (void* p : std::vector<void*>{dq,dr,qa,out,sc,at,ends,map}) check(cudaFree(p), "free");
+    }
+    if (sequence_parallel()) {
+        constexpr int m = 512;
+        const int width = heads*256, ring = window ? stride-1 : 0;
+        const int cells = window ? 0 : 64;
+        if (!team.plan_sequence({heads,heads,m,stride,ring,window,cells,8,8,8,8,8}))
+            throw std::runtime_error("sequence plan declined");
+        std::string err;
+        auto* mc = mat_ctx(m,width,3072*width,stream,err);
+        if (!mc) throw std::runtime_error("sequence reference context: "+err);
+        auto* gate = matrix(3072,256);
+        auto* wo = matrix(256,3072);
+        std::vector<float> hidden(m*4096), ref(m*3072), got(m*3072);
+        for (auto& f : hidden) f = scalar();
+        auto* src = gpu(hidden.size(),hidden.data());
+        auto* q8 = gpu<char>(own::act_size(4096,m));
+        auto* q = gpu<float>(m*width);
+        auto* qr = gpu<float>(m*heads*64);
+        auto* qa = gpu<float>(m*heads*512);
+        auto* y = gpu<float>(m*width);
+        auto* out = gpu<float>(m*3072);
+        auto* sc = gpu<char>(std::max({mla_absorb_scratch_bytes(192,m,heads),
+            mla_attention_scratch_bytes(512,256,heads,m,stride,cells,false,window),
+            mla_output_scratch_bytes(3072,width,m)}));
+        auto* at = gpu<int32_t>(m);
+        auto* sel = cells ? gpu<int32_t>(m*cells) : nullptr;
+        std::vector<int32_t> pos(m), list(m*cells);
+        for (int pass=0; pass<3; ++pass) {
+            const int base = pass == 2 && !ring ? m : pass*m, live = base+m;
+            std::iota(pos.begin(),pos.end(),base);
+            check(cudaMemcpyAsync(at,pos.data(),m*4,cudaMemcpyHostToDevice,stream),"query offsets");
+            if (pass == 2 && !ring) {
+                // Simulate a restore with a different prefix of the same length.
+                team.invalidate_prefix();
+                check(cudaMemsetAsync(dl,0,m*544,stream),"replace prefix");
+            }
+            if (sel) {
+                for (int t=0; t<m; ++t) for (int j=0; j<cells; ++j)
+                    list[t*cells+j] = (11*j+t)%(pos[t]+1);
+                check(cudaMemcpyAsync(sel,list.data(),list.size()*4,cudaMemcpyHostToDevice,stream),"selections");
+            }
+            mat_pass_begin(mc);
+            const auto input = mat_stage(mc,src,q8,3072,m,stream);
+            const auto latent = mat_stage(mc,src+3072*m,q8+own::act_size(3072,m),1024,m,stream);
+            if (!input.f16 || !latent.f16) throw std::runtime_error("sequence test needs FP16 images");
+            mat_apply(latent,8,qb,q,1024,width,m,stream,kSiteQB);
+            rope_norm(q,qr,64,64,heads,m,at,10000.f,stream,256,192);
+            mla_absorb(q,k,8,256,192,512,heads,m,qa,sc,stream);
+            mla_attention(qa,qr,dl,dp,kKvQ8,ds,v,8,512,64,256,heads,m,live,at,kp,
+                          window,1.f/16,y,sc,stream,stride,nullptr,sel,cells,cells,nullptr,ring,true,false);
+            mla_output(y,src,gate,8,wo,8,src,3072,width,m,1e-6f,out,sc,stream,input,nullptr,nullptr,0,true);
+            check(cudaMemcpyAsync(ref.data(),out,ref.size()*4,cudaMemcpyDeviceToHost,stream),"sequence reference");
+            check(cudaMemsetAsync(out,0xff,got.size()*4,stream),"sequence poison");
+            team.sequence({heads,heads,m,live,stride,window,ring,q,qr,ds,k,v,dl,dp,8,8,at,kp,nullptr,
+                           sel,cells,cells,true,false,nullptr,y,0,qb,latent.f16,8,10000.f},
+                          {input.f16,gate,wo,8,8,out},stream);
+            check(cudaMemcpyAsync(got.data(),out,got.size()*4,cudaMemcpyDeviceToHost,stream),"sequence result");
+            check(cudaStreamSynchronize(stream),"sequence join");
+            float delta = 0;
+            for (size_t i=0; i<got.size(); ++i) {
+                if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) throw std::runtime_error("nonfinite sequence");
+                delta = std::max(delta,std::abs(got[i]-ref[i]));
+            }
+            std::printf("sequence heads=%d rows=%d window=%d pass=%d max_abs=%g\n",heads,m,window,pass,delta);
+            if (delta != 0) throw std::runtime_error("sequence result mismatch");
+        }
+        mat_ctx_release();
+        for (void* p : std::vector<void*>{gate,wo,src,q8,q,qr,qa,y,out,sc,at,sel})
+            if (p) check(cudaFree(p),"free sequence");
     }
     for (void* p : std::vector<void*>{k,v,qb,dl,dp,ds,kp}) check(cudaFree(p), "free");
 }

@@ -18,6 +18,26 @@ inline int attention_mode() {
     return mode;
 }
 
+inline bool sequence_parallel() {
+    static const bool enabled = [] {
+        const char* flag = std::getenv("STRATA_HY4_EP_SEQ_PAR");
+        return flag && std::atoi(flag) == 1;
+    }();
+    return enabled;
+}
+
+struct SequenceShape {
+    int block, heads, rows, stride, ring, window, max_sel;
+    int qt, kt, vt, gate_type, wo_type;
+};
+
+struct SequenceOutput {
+    const uint16_t* hidden;
+    const void *gate, *wo;
+    int gate_type, wo_type;
+    float* result;
+};
+
 struct AttentionTile {
     int block, heads, rows, n_kv, stride, window, ring;
     const float *query, *rope, *sinks;
