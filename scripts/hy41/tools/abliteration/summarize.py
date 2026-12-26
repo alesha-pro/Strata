@@ -49,6 +49,6 @@ def compare(directories):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    for name in ("stock", "maya", "candidate"):
+    for name in ("stock", "candidate"):
         p.add_argument(name, type=Path)
     print(json.dumps(compare(vars(p.parse_args())), indent=2))

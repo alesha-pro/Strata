@@ -63,9 +63,22 @@ if __name__ == "__main__":
     p.add_argument("--context", type=int, default=262400)
     p.add_argument("--engram-mode", default="nvme")
     p.add_argument("--vision", action="store_true")
+    p.add_argument("--cvec", type=Path)
+    p.add_argument("--cvec-scale", type=float)
+    p.add_argument("--cvec-layers")
     p.add_argument("--print-config", action="store_true")
     a, extra = p.parse_known_args()
     cfg = build(a.cards, a.model, a.context, a.engram_mode, a.vision)
+    # The HTTP process starts from terminal/, so resolve relative vector
+    # paths in the directory where the user invoked the launcher.
+    filename = a.cvec or os.getenv("STRATA_HY4_CVEC")
+    if filename:
+        vector = Path(filename).expanduser().resolve(strict=True)
+        cfg["args"] += ["--cvec", str(vector)]
+    if a.cvec_scale is not None:
+        cfg["args"] += ["--cvec-scale", str(a.cvec_scale)]
+    if a.cvec_layers is not None:
+        cfg["args"] += ["--cvec-layers", a.cvec_layers]
     if a.print_config:
         print(json.dumps(cfg))
     else:

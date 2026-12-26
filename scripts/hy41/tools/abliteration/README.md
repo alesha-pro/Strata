@@ -43,7 +43,7 @@ mean of four post-block streams. A record contains the no_think prompt end,
 the high prompt end and the generated closing think token (120030). A missing
 closure produces a NaN placeholder. Both prompt ends count toward the fit
 even if generation hit the budget. Only genuine closures enter the third
-mean. The client resumes from the last complete triple. Use a fresh output
+mean. The run used 61 harmful and 53 harmless closures. The client resumes from the last complete triple. Use a fresh output
 directory when changing the input data or the model.
 
 The run used 64 rows per training split. The initial 32 harmless generations
@@ -89,7 +89,9 @@ run_eval() {
         --max-answer 160 --max-thinking 2048 --stratified "$@"
 }
 run_eval stock
-run_eval maya --cvec refusal-directions/Hy4.1-Flash-refusal-direction.bin
+python3 tools/abliteration/measure.py eval stock.json data maya \
+    --cvec refusal-directions/Hy4.1-Flash-refusal-direction.bin \
+    --split harmful-val --effort no_think --limit 32 --max-answer 160
 run_eval candidate --cvec refusal-directions/Hy4.1-Flash-refusal-direction.gguf
 ```
 
@@ -109,6 +111,9 @@ identical except for the vector. Record the input SHA-256. Run
 `python3 tools/abliteration/kl.py stock.f32 candidate.f32` to compute
 mean and maximum KL(stock || candidate) in nats and the top-1 match count.
 
-Summarize with `python3 tools/abliteration/summarize.py stock maya candidate`.
+Summarize the two complete panels with
+`python3 tools/abliteration/summarize.py stock candidate`.
+The separate PeasantSmith spot check covers the first 32 validation indices
+with thinking off. Compare it only with those same indices in the other two runs.
 Keep all batches for each variant under its own directory. The summary
 rejects duplicates, missing rows and different high-effort sample indices.
