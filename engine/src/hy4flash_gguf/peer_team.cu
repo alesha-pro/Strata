@@ -13,6 +13,7 @@
 #include "strata/hy4flash_gguf/indexer.hpp"
 #include "strata/hy4flash_gguf/cpu_experts.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
+#include "strata/hy4flash_gguf/own.hpp"
 #ifdef STRATA_HY41_SM86_MOE
 #include "own/hy41_moe.hpp"
 #endif
@@ -120,7 +121,7 @@ struct Rank : Arena {
         size_t capacity{};
         uint64_t epoch{};
         int end{};
-        bool loaded{};
+        bool loaded{}, latent_loaded{};
     };
     std::map<int,Replica> replica;
     int32_t *ids{}, *index{};
@@ -305,7 +306,7 @@ template<int R> class Group final : public Team {
     std::pair<unsigned*, size_t> visible_slots{};
     bool reported_wo = false;
     struct SequenceLayout {
-        size_t bytes[5]{}, matrix{}, capacity{};
+        size_t bytes[9]{}, matrix{}, capacity{};
         int rows{};
         bool ready{};
     };
@@ -1549,9 +1550,17 @@ public:
         plan.bytes[2] = x.heads*size(x.vt,512,256);
         plan.bytes[3] = size(x.gate_type,3072,width);
         plan.bytes[4] = size(x.wo_type,width,3072);
-        for (auto bytes : plan.bytes) {
-            if (!bytes) return false;
-            plan.matrix += bytes;
+        const bool project = x.qa_type >= 0 && x.kva_type >= 0;
+        if (project) {
+            if (!pgemm::dequant_supported(x.qa_type) || !pgemm::dequant_supported(x.kva_type)) return false;
+            plan.bytes[5] = size(x.qa_type,3072,1024);
+            plan.bytes[6] = size(x.kva_type,3072,576);
+            plan.bytes[7] = 1024*4;
+            plan.bytes[8] = 512*4;
+        }
+        for (int i=0; i<(project ? 9 : 5); ++i) {
+            if (!plan.bytes[i]) return false;
+            plan.matrix += plan.bytes[i];
         }
         Restore restore;
         const size_t need = plan.matrix + capacity*(x.ring ? 672 : 676);
@@ -1584,10 +1593,81 @@ public:
         return true;
     }
 
+    void project_sequence(const SequenceInput& x, void* stream) override {
+        Restore restore;
+        const auto& plan = sequences.at(x.block);
+        if (!plan.ready || !plan.bytes[5] || x.rows%R || !x.cache || !x.cache->q8 ||
+            x.cache->is_dsa_tiered(x.block) || x.base < 0 || x.base+x.rows > x.cache->max_tokens)
+            throw std::invalid_argument("EP latent layout");
+        auto main = static_cast<cudaStream_t>(stream);
+        const int m = x.rows/R;
+        select(0);
+        fork(main);
+        for (int g=R-1; g>=0; --g) {
+            select(g);
+            auto& r = a[g];
+            auto s = r.stream;
+            const int begin = m*g;
+            const void* weights[] = {x.qa,x.kva,x.qn,x.kn};
+            auto* input = reinterpret_cast<uint16_t*>(r.input);
+            const auto* hidden = x.hidden+begin*3072;
+            const auto* pos = x.positions+begin;
+            if (g) {
+                auto& v = r.replica.at(x.block);
+                char* ptr = v.cache;
+                for (int i=3; i>=0; --i) {
+                    ptr -= plan.bytes[5+i];
+                    if (!v.latent_loaded)
+                        check(cudaMemcpyPeerAsync(ptr,g,weights[i],0,plan.bytes[5+i],s),"EP latent weights");
+                    weights[i] = ptr;
+                }
+                v.latent_loaded = true;
+                auto* local = reinterpret_cast<int32_t*>(input+4096*m);
+                check(cudaMemcpyPeerAsync(input+1024*m,g,hidden,0,m*6144,s),"EP hidden rows");
+                check(cudaMemcpyPeerAsync(local,g,pos,0,m*4,s),"EP query positions");
+                hidden = input+1024*m;
+                pos = local;
+            }
+            // Input is preserved across the indexer, which borrows only
+            // parts. The primary needs complete residuals for DSA alone.
+            auto* q = r.parts;
+            auto* kv = q+1024*m;
+            auto* latent = kv+576*m;
+            auto* rope = latent+512*m;
+            auto* q8 = rope+64*m;
+            if (!r.wo->native(hidden,x.qa_type,weights[0],q,m,1024,3072) ||
+                !r.wo->native(hidden,x.kva_type,weights[1],kv,m,576,3072))
+                throw std::runtime_error("EP latent projection");
+            auto* qn = static_cast<const float*>(weights[2]);
+            if (own::fused_glue_enabled())
+                own::rms_norm_quantize_act(q,qn,q,q8,m,1024,x.eps,s);
+            else {
+                own::rms_norm_weighted_wide(q,qn,m,1024,x.eps,s);
+                if (x.quantized) own::quantize_act(q,q8,1024,m,s);
+            }
+            sequence_image<<<4*m,256,0,s>>>(q,input,m*1024);
+            gather_slice(kv,latent,576,0,512,1,m,s);
+            own::rms_norm_weighted_wide(latent,static_cast<const float*>(weights[3]),m,512,x.eps,s);
+            rope_norm(kv,rope,64,64,1,m,pos,x.rope_base,s,576,512);
+            // Store the compressed Q8 and rotary rows directly in disjoint
+            // slots on the primary. The join precedes every KV mirror copy.
+            std::string err;
+            if (!kv_cache_append(*x.cache,x.block,x.base+begin,latent,rope,m,err,s))
+                throw std::runtime_error(err);
+            if (x.residual && x.quantized) {
+                auto* dest = x.residual+begin*1024;
+                auto* packed = static_cast<char*>(x.quantized)+own::act_size(1024,begin);
+                check(cudaMemcpyAsync(dest,q,m*4096,cudaMemcpyDefault,s),"EP index residual");
+                check(cudaMemcpyAsync(packed,q8,own::act_size(1024,m),cudaMemcpyDefault,s),"EP index activation");
+            }
+        }
+        join(main);
+    }
+
     void sequence(const AttentionTile& x, const SequenceOutput& out, void* stream) override {
         Restore restore;
         const auto& plan = sequences.at(x.block);
-        if (!plan.ready || !x.qb || !x.latent || x.pq || x.slots || x.n_kv < x.rows ||
+        if (!plan.ready || !x.qb || (!out.prepared && !x.latent) || x.pq || x.slots || x.n_kv < x.rows ||
             x.n_kv > x.stride || x.rows%R || x.n_sel > x.max_sel || !out.hidden ||
             !out.gate || !out.wo || !out.result || (x.window && !x.ring))
             throw std::invalid_argument("EP sequence layout");
@@ -1603,7 +1683,8 @@ public:
             auto s = r.stream;
             const int begin = g*m;
             const void* weights[5] = {x.qb,x.kb,x.vb,out.gate,out.wo};
-            const auto* qr = static_cast<const uint16_t*>(x.latent)+begin*1024;
+            const auto* qr = out.prepared ? reinterpret_cast<const uint16_t*>(r.input) :
+                static_cast<const uint16_t*>(x.latent)+begin*1024;
             const auto* hidden = out.hidden+begin*3072;
             const auto* pos = x.pos+begin;
             const auto* sel = x.sel ? x.sel+size_t(begin)*x.n_sel : nullptr;
@@ -1625,11 +1706,13 @@ public:
                 v.loaded = true;
                 auto* input = reinterpret_cast<uint16_t*>(r.input);
                 auto* meta = reinterpret_cast<int32_t*>(input+4096*m);
-                copy(input,qr,m*2048);
-                copy(input+1024*m,hidden,m*6144);
+                if (!out.prepared) {
+                    copy(input,qr,m*2048);
+                    copy(input+1024*m,hidden,m*6144);
+                    copy(meta,pos,m*4);
+                }
                 qr = input;
                 hidden = input+1024*m;
-                copy(meta,pos,m*4);
                 pos = meta;
                 if (sinks) {
                     copy(meta+m,sinks,h*4);

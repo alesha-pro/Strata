@@ -6940,12 +6940,15 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             (pq_merged || !per_query) && nt <= std::max(9, std::min(4096, prefill_compute_chunk())) &&
             (window ? opt.cache->is_swa_ring(il) : !opt.cache->is_dsa_tiered(il)) &&
             !opt.on_attn && !opt.teacher_state && !opt.poison_scratch;
+        const bool split_latent = peer_geometry && nt >= 512 && peer::sequence_parallel() &&
+            mat_gemm_path(mc,nt,kSiteQA) && mat_gemm_path(mc,nt,kSiteKVA) && !compact_projections(nt);
         const bool sequence = peer_geometry && nt >= 512 && peer::sequence_parallel() &&
             !per_query && !opt.exact_columns && !gate_join && q_lora == 1024 && n_embd == 3072 &&
             cur_in.f16 && mat_gemm_path(mc,nt,kSiteQB) && mat_gemm_path(mc,nt,kSiteAttnGate) &&
             mat_gemm_path(mc,nt,kSiteWO) && (qb.type == 8 || qb.type == 12 || qb.type == 14) &&
             own::mmvq_supported(qb.type) && wk.team->plan_sequence({il,n_head,nt,kv_stride,
-                window ? opt.cache->swa_ring_cap-1 : 0,window,max_sel,qb.type,kb.type,vb.type,agate.type,wo.type});
+                window ? opt.cache->swa_ring_cap-1 : 0,window,max_sel,qb.type,kb.type,vb.type,agate.type,wo.type,
+                split_latent ? qa.type : -1, split_latent ? kvm.type : -1});
         const bool shard_heads = sequence ||
             (peer_geometry && (peer::attention_mode() & (nt > kWindowTokens ? 1 : 2)));
         MlaProjected pj{};
@@ -6953,7 +6956,16 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             (nt <= kGemmT || nt >= 128) && (qb.type == 8 || qb.type == 12 || qb.type == 14) &&
             own::mmvq_supported(qb.type);
         if (profile) profile->project.mark(stream);
-        mla_project(reduced.as<float>(), qa.p, qa.type, qan.as<float>(), qb.p, qb.type, kvm.p, kvm.type,
+        if (sequence && split_latent) {
+            // The indexer is the only primary-side residual consumer. The
+            // large query projection stays in each rank's own work arena.
+            pj.appended = true;
+            pj.q_resid = window ? nullptr : p_sc.as<float>();
+            void* q8 = window ? nullptr : pj.q_resid+size_t(nt)*q_lora;
+            pj.q_resid_q8 = q8;
+            wk.team->project_sequence({il,nt,base_pos,qa.type,kvm.type,cur_in.f16,qa.p,kvm.p,
+                qan.as<float>(),kvn.as<float>(),query_pos,rms_eps,rope_base,opt.cache,pj.q_resid,q8},stream);
+        } else mla_project(reduced.as<float>(), qa.p, qa.type, qan.as<float>(), qb.p, qb.type, kvm.p, kvm.type,
                     kvn.as<float>(), n_embd, q_lora, kv_lora, qk_head, n_rot, n_head, nt,
                     query_pos, rms_eps, rope_base, p_sc.p, pj, cur_in, stream, opt.picture ? opt.picture->rope : ImageRope{},
                     opt.ragged ? nullptr : opt.cache, il, d_len.as<int32_t>(),
@@ -7337,7 +7349,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                  static_cast<const void*>(pj.peer_query_f16) : pj.q_resid_q8,
                              qb.type, rope_base};
             if (sequence) {
-                wk.team->sequence(tile, {cur_in.f16,agate.p,wo.p,agate.type,wo.type,attn_out.as<float>()},stream);
+                wk.team->sequence(tile, {cur_in.f16,agate.p,wo.p,agate.type,wo.type,attn_out.as<float>(),
+                                          split_latent},stream);
             } else wk.team->attend(tile, stream);
             if (g_layer_major) g_layer_major->peer_head_end = append ? attn_n_kv : 0;
         } else if (pq_merged) {

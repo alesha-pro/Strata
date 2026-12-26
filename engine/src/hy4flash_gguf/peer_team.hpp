@@ -16,6 +16,7 @@ bool plan_cache(KvCache& cache, size_t workspace, size_t dense, std::string& err
 
 struct AttentionTile;
 struct SequenceShape;
+struct SequenceInput;
 struct SequenceOutput;
 struct IndexTile {
     const float *queries, *weights;
@@ -86,6 +87,7 @@ public:
                                 float* output, int in, int cols, int rows, void* stream) = 0;
     virtual void attend(const AttentionTile& tile, void* stream) = 0;
     virtual bool plan_sequence(const SequenceShape& shape) = 0;
+    virtual void project_sequence(const SequenceInput& input, void* stream) = 0;
     virtual void sequence(const AttentionTile& tile, const SequenceOutput& output, void* stream) = 0;
     virtual void index(const IndexTile& tile, void* stream) = 0;
     // Capture after the last join. Read status only after synchronizing the

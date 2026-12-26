@@ -6,6 +6,11 @@
 
 namespace strata::hy4_flash::peer {
 
+static __global__ void sequence_image(const float* x, uint16_t* out, int n) {
+    const int i = blockIdx.x*blockDim.x+threadIdx.x;
+    if (i < n) out[i] = __half_as_ushort(__float2half_rn(x[i]));
+}
+
 // Preserve the gate's FP32 arithmetic and the single FP16 rounding at
 // the input to WO. Each rank owns complete rows, including all heads.
 static __global__ void gate_sequence(const float* y, const float* gate, uint16_t* out, int n) {

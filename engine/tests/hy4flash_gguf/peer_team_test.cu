@@ -237,7 +237,7 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
         constexpr int m = 512;
         const int width = heads*256, ring = window ? stride-1 : 0;
         const int cells = window ? 0 : 64;
-        if (!team.plan_sequence({heads,heads,m,stride,ring,window,cells,8,8,8,8,8}))
+        if (!team.plan_sequence({heads,heads,m,stride,ring,window,cells,8,8,8,8,8,8,8}))
             throw std::runtime_error("sequence plan declined");
         std::string err;
         auto* mc = mat_ctx(m,width,3072*width,stream,err);
@@ -259,6 +259,39 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
         auto* at = gpu<int32_t>(m);
         auto* sel = cells ? gpu<int32_t>(m*cells) : nullptr;
         std::vector<int32_t> pos(m), list(m*cells);
+        if (!window) {
+            // Independent QA, normalization, compressed keys and rotary rows
+            // must match the primary implementation before scoring any query.
+            KvCache cache;
+            if (!kv_cache_init(cache,heads+1,512,64,stride,kKvQ8,err)) throw std::runtime_error(err);
+            mat_pass_begin(mc);
+            auto in = mat_stage(mc,src,q8,3072,m,stream);
+            auto* proj = gpu<char>(mla_project_scratch_bytes(3072,1024,512,256,64,heads,m));
+            auto* residual = gpu<float>(m*1024);
+            auto* packed = gpu<char>(own::act_size(1024,m));
+            auto* kva = gate+own::mmvq_weight_bytes(8,3072,1024);
+            MlaProjected expected{};
+            expected.peer_query = true;
+            mla_project(src,gate,8,src,qb,8,kva,8,src+1024,3072,1024,512,256,64,heads,m,kp,
+                        1e-6f,10000.f,proj,expected,in,stream);
+            if (!kv_cache_append(cache,0,0,expected.kv_cmpr,expected.k_pe,m,err,stream))
+                throw std::runtime_error(err);
+            team.project_sequence({heads,m,0,8,8,in.f16,gate,kva,src,src+1024,kp,1e-6f,10000.f,
+                                   &cache,residual,packed},stream);
+            auto compare = [&](const void* a,const void* b,size_t bytes,const char* label) {
+                std::vector<char> ref(bytes), got(bytes);
+                check(cudaMemcpyAsync(ref.data(),a,bytes,cudaMemcpyDeviceToHost,stream),label);
+                check(cudaMemcpyAsync(got.data(),b,bytes,cudaMemcpyDeviceToHost,stream),label);
+                check(cudaStreamSynchronize(stream),label);
+                if (got!=ref) throw std::runtime_error(label);
+            };
+            compare(expected.q_resid,residual,m*4096,"sequence QA residual");
+            compare(expected.q_resid_q8,packed,own::act_size(1024,m),"sequence QA packed");
+            compare(cache.kv_cmpr[0],cache.kv_cmpr[heads],m*544,"sequence compressed KV");
+            compare(cache.k_pe[0],cache.k_pe[heads],m*128,"sequence rotary KV");
+            for (void* p : std::vector<void*>{proj,residual,packed}) check(cudaFree(p),"free latent");
+            std::puts("sequence QA, Q8 residual, compressed and rotary KV exact");
+        }
         for (int pass=0; pass<3; ++pass) {
             const int base = pass == 2 && !ring ? m : pass*m, live = base+m;
             std::iota(pos.begin(),pos.end(),base);

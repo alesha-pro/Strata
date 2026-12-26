@@ -5,6 +5,7 @@
 
 namespace strata::hy4_flash {
 struct MlaPerQuery;
+struct KvCache;
 namespace peer {
 
 // 1 = prompt, 2 = decode/verify, 3 = both. Add 4 to shard QB and RoPE,
@@ -29,6 +30,19 @@ inline bool sequence_parallel() {
 struct SequenceShape {
     int block, heads, rows, stride, ring, window, max_sel;
     int qt, kt, vt, gate_type, wo_type;
+    int qa_type = -1, kva_type = -1;
+};
+
+struct SequenceInput {
+    int block, rows, base, qa_type, kva_type;
+    const uint16_t* hidden;
+    const void *qa, *kva;
+    const float *qn, *kn;
+    const int32_t* positions;
+    float eps, rope_base;
+    KvCache* cache;
+    float* residual;
+    void* quantized;
 };
 
 struct SequenceOutput {
@@ -36,6 +50,7 @@ struct SequenceOutput {
     const void *gate, *wo;
     int gate_type, wo_type;
     float* result;
+    bool prepared = false;
 };
 
 struct AttentionTile {
