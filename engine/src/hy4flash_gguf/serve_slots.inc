@@ -69,12 +69,23 @@ struct IndexBinding {
     ~IndexBinding() { forward_exchange_indexer(dense, slot.index); }
 };
 
+// Older peer teams dispatch M > 8 as a prompt, changing reduction order.
+// RaggedPass keeps the expert packets within their decode capacity.
+template<class T, class = void> struct HasRaggedPass : std::false_type {};
+template<class T> struct HasRaggedPass<T, std::void_t<typename T::RaggedPass>> : std::true_type {};
+
 // The forward stream is a blocking CUDA stream. Legacy-stream events
 // bracket the complete pass, including waits for peer and host dispatch.
 // No extra fences in ordinary operation.
 struct SlotTimer {
     cudaEvent_t begin = nullptr, end = nullptr;
-    double elapsed[17]{};
+    // Keep independent timings for a single pass and a split batch
+    // using the same row width, e.g. B=16 and B=32 with M=16.
+    struct Stats {
+        size_t passes = 0;
+        double ms = 0;
+    };
+    Stats groups[33][17]{};
 
     static void check(cudaError_t e) {
         if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
@@ -86,13 +97,15 @@ struct SlotTimer {
     void start() {
         if (begin) check(cudaEventRecord(begin, cudaStreamLegacy));
     }
-    void finish(size_t width) {
+    void finish(size_t batch, size_t width) {
         if (!end) return;
         check(cudaEventRecord(end, cudaStreamLegacy));
         check(cudaEventSynchronize(end));
         float ms = 0;
         check(cudaEventElapsedTime(&ms, begin, end));
-        elapsed[width] += ms;
+        auto& stats = groups[batch][width];
+        ++stats.passes;
+        stats.ms += ms;
     }
     ~SlotTimer() {
         if (begin) cudaEventDestroy(begin);
@@ -178,11 +191,14 @@ bool serve_slots(const ServeState& s, Lines& in, int capacity, std::string& firs
         opt.history = &a.ids;
         opt.logits_last_only = true;
         std::vector<float> logits;
-        for (int i = 0; i < a.prompt; i += chunk) {
-            const int end = std::min(i + chunk, a.prompt);
+        // A canonical EP tail must have the same tile boundaries as GEN.
+        for (int i = 0; i < a.prompt;) {
+            const int tile = peer::prompt_batch(peer::canonical_prompt(), chunk, a.prompt - i);
+            const int end = std::min(i + tile, a.prompt);
             opt.want_logits = end == a.prompt;
             const std::vector<int32_t> part(a.ids.begin() + i, a.ids.begin() + end);
             if (!forward_prefill(*s.gguf, *s.g, *s.pack, part, logits, err, opt)) throw std::runtime_error(err);
+            i = end;
         }
         if (logits.size() != size_t(s.vocab)) throw std::runtime_error("slot prefill logits missing");
         a.sample(s, logits.data());
@@ -230,10 +246,15 @@ bool serve_slots(const ServeState& s, Lines& in, int capacity, std::string& firs
     std::vector<float> logits;
     std::vector<DecodeRow> rows;
     std::vector<int32_t> tokens;
-    // Wide slots are opt-in. Partial peer teams stage cold experts as a
-    // prompt above their decode window. Keep those on the stable path.
+    // Full peer residency only. Above eight rows the output projection
+    // already falls back to the local head, outside the TP scratch window.
     const char* wide = std::getenv("STRATA_HY41_BATCH_WIDE");
-    const size_t width = wide && std::atoi(wide) && dense.peer_full ? 16 : 8;
+    const char* tp = std::getenv("STRATA_HY4_FLASH_TP");
+    const bool requested = wide && std::atoi(wide);
+    const size_t width = requested && dense.peer_full && HasRaggedPass<peer::Team>::value &&
+                         tp && std::atoi(tp) == 0 ? 16 : 8;
+    if (requested && width == 8)
+        std::fprintf(stderr, "HY41_BATCH using M<=8 (wide slots require resident ragged EP and TP=0)\n");
     SlotTimer timer;
     const char* timing = std::getenv("STRATA_HY41_SLOT_TIMING");
     if (timing && std::atoi(timing)) timer.enable();
@@ -249,9 +270,14 @@ bool serve_slots(const ServeState& s, Lines& in, int capacity, std::string& firs
                 for (int i = 1; i <= 16; ++i) if (widths[i])
                     std::fprintf(stderr, "HY41_BATCH rows=%d passes=%zu forward_ms=%.3f\n",
                                  i, widths[i], pass_ms[i]);
-                if (timer.begin) for (int i = 1; i <= 16; ++i) if (widths[i])
-                    std::fprintf(stderr, "HY41_SLOT_CUDA rows=%d passes=%zu elapsed_ms=%.3f\n",
-                                 i, widths[i], timer.elapsed[i]);
+                if (timer.begin) for (int b = 1; b <= capacity; ++b) {
+                    for (int i = 1; i <= 16; ++i) {
+                        const auto& stats = timer.groups[b][i];
+                        if (stats.passes)
+                            std::fprintf(stderr, "HY41_SLOT_CUDA rows=%d passes=%zu elapsed_ms=%.3f batch=%d\n",
+                                         i, stats.passes, stats.ms, b);
+                    }
+                }
                 if (s.dfly) s.dfly->drafter.unbind();
                 forward_session_changed(dense);
                 if (solo) first_line = std::move(line);
@@ -298,7 +324,7 @@ bool serve_slots(const ServeState& s, Lines& in, int capacity, std::string& firs
             if (logits.size() != size_t(s.vocab) * rows.size()) throw std::runtime_error("short batch logits");
             ++widths[rows.size()];
             pass_ms[rows.size()] += ms_since(started);
-            timer.finish(rows.size());
+            timer.finish(active.size(), rows.size());
             for (size_t j = first; j < end; ++j)
                 active[j]->sample(s, logits.data() + (j - first) * s.vocab);
         }
