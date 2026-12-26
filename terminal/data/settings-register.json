@@ -17095,7 +17095,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/sm86_flash_mla.cuh",
-     "line": 255,
+     "line": 308,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -17121,6 +17121,39 @@
    "since": null
   },
   {
+   "name": "STRATA_HY41_FLASH_SWA",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/sm86_flash_mla.cuh",
+     "line": 312,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Override streaming sliding-window attention on Ampere. When unset, follow STRATA_HY41_FLASH_MLA.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "fd3d451508",
+   "first_date": "2026-12-26",
+   "last_commit": "fd3d451508",
+   "last_date": "2026-12-26",
+   "since": null
+  },
+  {
    "name": "STRATA_HY41_FLASH_VERIFY",
    "backends": [
     "cuda"
@@ -17128,7 +17161,7 @@
    "reads": [
     {
      "file": "engine/src/hy4flash_gguf/sm86_flash_mla.cuh",
-     "line": 282,
+     "line": 316,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -44665,8 +44698,14 @@
    ],
    "reads": [
     {
+     "file": "engine/src/hy4flash_gguf/sm86_flash_mla.cuh",
+     "line": 326,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/kernels/cuda/mla_latent_attn.cu",
-     "line": 821,
+     "line": 825,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
