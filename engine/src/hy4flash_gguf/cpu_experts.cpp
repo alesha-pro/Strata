@@ -15,6 +15,7 @@ namespace strata::hy4_flash {
 struct CpuExperts::Impl {
     cpu::ExpertPool pool;
     std::mutex mutex;
+    std::atomic<bool> nonfinite{false};
     std::mutex reduce_mutex;
     std::vector<float> masked_parts;
     alignas(64) std::array<uint8_t, cpu::kNativeActBytes> activation{};
@@ -198,6 +199,7 @@ bool CpuExperts::compute_window(const cpu::NativeFmt& layer, const WindowJob* jo
     cpu::NativeFmt f{};
     if (!validate_layer(layer, f, err)) return false;
     std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->nonfinite.store(false, std::memory_order_relaxed);
     bool quantized[kWindowTokens] = {};
     bool assigned[kWindowEntries] = {};
     for (int j = 0; j < count; ++j) {
@@ -216,6 +218,7 @@ bool CpuExperts::compute_window(const cpu::NativeFmt& layer, const WindowJob* jo
         job.fmt = &fmt;
         job.blob = fmt.gate_data;
         job.nt = source.count;
+        job.nonfinite = &impl_->nonfinite;
         for (int i = 0; i < source.count; ++i) {
             const int entry = source.entries[i];
             if (entry < 0 || entry >= tokens * kWindowTopK || assigned[entry]) {
@@ -242,16 +245,9 @@ bool CpuExperts::compute_window(const cpu::NativeFmt& layer, const WindowJob* jo
     }
     impl_->pool.run_split_multi_native(f, impl_->window_jobs.data(), count,
                                        cpu::NativeArithmetic::WindowInvariant);
-    for (int j = 0; j < count; ++j) {
-        const auto& job = impl_->window_jobs[j];
-        for (int i = 0; i < job.nt; ++i) {
-            for (int d = 0; d < f.n_embd; ++d) {
-                if (!std::isfinite(job.out[i][d])) {
-                    err = "non-finite CPU window output";
-                    return false;
-                }
-            }
-        }
+    if (impl_->nonfinite.load(std::memory_order_relaxed)) {
+        err = "non-finite CPU window output";
+        return false;
     }
     return true;
 }

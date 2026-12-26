@@ -1273,6 +1273,11 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                     for (int t = 0; t < mjobs_[e].nt; ++t)
                         for (int r = r0; r < r1; ++r)
                             sb.ff[t][r] = (gbuf[t][r] / (1.f + std::exp(-gbuf[t][r]))) * ubuf[t][r];
+                } else if (mode_ == 5 && fused_quant_) {
+                    const auto& job = mjobs_[e];
+                    uint8_t* hq[MAXT];
+                    for (int t = 0; t < job.nt; ++t) hq[t] = sb.hq[t];
+                    native_gu_quant_rows(*nfmt, job.blob, job.nact, job.nt, hq, r0, r1);
                 } else if (mode_ == 5) {
                     float* ff[MAXT];
                     for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
@@ -1280,12 +1285,6 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                         native_gu_rows_invariant(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
                     else
                         native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
-                    if (fused_quant_) {
-                        NativeFmt slice = *nfmt;
-                        slice.n_ff = r1-r0;
-                        for (int t=0; t<mjobs_[e].nt; ++t)
-                            native_quant_h(slice,ff[t]+r0,sb.hq[t]+(r0/32)*40);
-                    }
                 } else if (q2_native_kernels(nfmt->d_type)) {
                     // Q2_0 down (most IQ layers): the AVX-512 kernel, ggml-cpu has only a scalar one on x86
                     const ActQ* a2[MAXT];
@@ -1299,6 +1298,14 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                         native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
                     else
                         native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+                }
+                if (mode_ == 6 && mjobs_[e].nonfinite) {
+                    const auto& job = mjobs_[e];
+                    unsigned bad = 0;
+                    for (int t = 0; t < job.nt; ++t)
+                        for (int r = r0; r < r1; ++r)
+                            bad |= !std::isfinite(job.out[t][r]);
+                    if (bad) job.nonfinite->store(true, std::memory_order_relaxed);
                 }
                 g += l1 - l0;
             }

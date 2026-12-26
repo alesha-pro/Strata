@@ -73,6 +73,9 @@ struct ExpertJobMulti {
     /// 149-cold: this job's own layout (null: the layer's) - the GGUF read in place, where gate / up / down are three
     /// tensors: `blob` is the gate rows and the offsets reach the expert's up and down rows in the mapping.
     const NativeFmt* fmt = nullptr;
+    // Optional per-batch error flag. Each native down worker checks its own
+    // slice before signalling completion, while the values are still local.
+    std::atomic<bool>* nonfinite = nullptr;
 };
 
 /// How worker threads are allocated across physical/logical CPU cores (#272).  `All` is the layout the pool has

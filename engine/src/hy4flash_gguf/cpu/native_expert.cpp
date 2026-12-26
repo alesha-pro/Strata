@@ -82,8 +82,8 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     (f.q8_1 ? rows::quant_q8_1 : rows::best().quant)(h, f.n_ff, dst);
 }
 
-void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
-                    int r1) {
+static void gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt,
+                    float* const* ff, uint8_t* const* hq, int r0, int r1) {
     if (r1 <= r0 || nt <= 0) return;
     const rows::Kernels& k = rows::best();
     const rows::DotRowsFn dot = k.for_type(f.gu_type);
@@ -102,15 +102,28 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         dot(gate, f.gu_row, f.n_embd, act + t0, nn, r0, r1, gp);
         dot(up, f.gu_row, f.n_embd, act + t0, nn, r0, r1, up_);
         for (int t = 0; t < nn; ++t) {
+            // The fused path consumes gate in place. Only the packed down
+            // activation needs to cross the pool barrier.
+            float* dst = hq ? g[t] : ff[t0+t];
 #if defined(STRATA_OWN_ROWS_X86)
-            if (f.q8_1 && k.tier!=rows::Tier::Scalar && f.swiglu_clamp==10.f && (r1-r0)%8==0) {
-                rows::swiglu_avx2(g[t]+r0,u[t]+r0,ff[t0+t]+r0,r1-r0,f.swiglu_clamp);
-                continue;
-            }
+            if (f.q8_1 && k.tier!=rows::Tier::Scalar && f.swiglu_clamp==10.f && (r1-r0)%8==0)
+                rows::swiglu_avx2(g[t]+r0,u[t]+r0,dst+r0,r1-r0,f.swiglu_clamp);
+            else
 #endif
-            for (int r = r0; r < r1; ++r) ff[t0 + t][r] = swiglu(g[t][r], u[t][r], f.swiglu_clamp);
+                for (int r = r0; r < r1; ++r) dst[r] = swiglu(g[t][r], u[t][r], f.swiglu_clamp);
+            if (hq) (f.q8_1 ? rows::quant_q8_1 : k.quant)(dst+r0, r1-r0, hq[t0+t]+act_row_bytes(r0));
         }
     }
+}
+
+void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
+                    int r0, int r1) {
+    gu_rows(f,blob,act,nt,ff,nullptr,r0,r1);
+}
+
+void native_gu_quant_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt,
+                          uint8_t* const* hq, int r0, int r1) {
+    gu_rows(f,blob,act,nt,nullptr,hq,r0,r1);
 }
 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out, int r0,
