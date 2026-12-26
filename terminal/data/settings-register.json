@@ -17603,6 +17603,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY4_EP_SEQ_PAR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/peer_attention.hpp",
+     "line": 23,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Shard prompt query and output rows across EP devices with local Q8 key caches.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "2435dd2b91",
+   "last_commit": "2435dd2b91",
+   "first_date": "2026-12-26",
+   "last_date": "2026-12-26",
+   "since": null
+  },
+  {
    "name": "STRATA_HY4_EXPERTNET_MAX_PREFETCH",
    "backends": [
     "cuda-hip"
