@@ -16,6 +16,7 @@
 #include <hip/hip_runtime.h>
 #else
 #include <cuda_runtime.h>
+#include "own/act_quant.cuh"
 #endif
 
 namespace strata::hy4_flash {
@@ -36,6 +37,112 @@ __device__ __forceinline__ float warp_sum(float v) {
     for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m, 32);
     return v;
 }
+
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+// Match own/rms_norm.cu exactly. The warp sums are added in warp order,
+// unlike the second butterfly used for the gate below.
+template<int width, int warps>
+__device__ __forceinline__ float inverse_rms(float acc, float (&sums)[warps]) {
+    acc = warp_sum(acc);
+    if (!(threadIdx.x & 31)) sums[threadIdx.x >> 5] = acc;
+    __syncthreads();
+    float total = 0;
+#pragma unroll
+    for (int i = 0; i < warps; ++i) total = __fadd_rn(total, sums[i]);
+    return __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn(__fdiv_rn(total, float(width)), kEngramEps)));
+}
+
+// One 96-wide lookup per CTA. Produce both the original FP32 activation
+// for prompt GEMMs and the Rule E image for decode/fallback projections.
+__global__ void lookup_pack_k(const float* rows, const float* norm, const float* valid,
+                              float* out, char* q) {
+    __shared__ float sums[2];
+    const int row = blockIdx.x, i = threadIdx.x, lane = i & 31;
+    const float* r = rows + row * 96;
+    float a = r[i], b = i < 32 ? r[i+64] : 0.f;
+    float acc = __fmaf_rn(a, a, 0.f);
+    if (i < 32) acc = __fmaf_rn(b, b, acc);
+    float inv = inverse_rms<96>(acc, sums);
+    const float* w = norm + (row % 16) * 96;
+    const float mask = valid[row];
+    for (int offset = i; offset < 96; offset += 64) {
+        float v = __fmul_rn(__fmul_rn(offset == i ? a : b, inv), w[offset]) * mask;
+        out[row * 96 + offset] = v;
+        float peak = fabsf(v);
+#pragma unroll
+        for (int m = 16; m; m >>= 1) peak = fmaxf(peak, __shfl_xor_sync(~0u, peak, m));
+        const bool live = peak >= own::kActFlush;
+        const float id = live ? __fdiv_rn(127.f, peak) : 0.f;
+        const float d = live ? __fdiv_rn(peak, 127.f) : 0.f;
+        const int code = int(fminf(127.f, fmaxf(-127.f, own::round_half_away_dev(__fmul_rn(v, id)))));
+        char* col = q + (row / 16) * 1920;
+        const int j = (row % 16) * 96 + offset;
+        col[j] = static_cast<char>(code);
+        int sum = code;
+#pragma unroll
+        for (int m = 16; m; m >>= 1) sum += __shfl_xor_sync(~0u, sum, m);
+        if (!lane) {
+            reinterpret_cast<float*>(col + 1536)[j/32] = d;
+            reinterpret_cast<float*>(col + 1728)[j/32] = __fmul_rn(d, float(sum));
+        }
+    }
+}
+
+// A block owns one (token, residual stream). Keep the six elements
+// per thread live through bias, three exact norms, gate and residual.
+// Re-reading the shared value row avoids a global intermediate and a launch.
+__global__ __launch_bounds__(512) void inject_k(const float* x, const float* kv, const float* bias,
+                                               const float* gate, const float* gamma, const float* scale,
+                                               const float* valid, float* out) {
+    const int ht = blockIdx.x, t = ht / 4, h = ht % 4, i = threadIdx.x;
+    const int base = ht * 3072, k = (t * 5 + h) * 3072, v = (t * 5 + 4) * 3072;
+    float a[6], b[6], c[6], sx = 0, sk = 0, sv = 0;
+#pragma unroll
+    for (int j = 0; j < 6; ++j) {
+        const int d = i + j * 512;
+        a[j] = x[base+d];
+        b[j] = __fadd_rn(kv[k+d], bias[h*3072+d]);
+        c[j] = __fadd_rn(kv[v+d], bias[4*3072+d]);
+        sx = __fmaf_rn(a[j], a[j], sx);
+        sk = __fmaf_rn(b[j], b[j], sk);
+        sv = __fmaf_rn(c[j], c[j], sv);
+    }
+    __shared__ float px[16], pk[16], pv[16], pd[16], g, any;
+    const float ix = inverse_rms<3072>(sx, px);
+    const float ik = inverse_rms<3072>(sk, pk);
+    const float iv = inverse_rms<3072>(sv, pv);
+    float dot = 0.f;
+#pragma unroll
+    for (int j = 0; j < 6; ++j) {
+        const float pair = __fmul_rn(__fmul_rn(a[j], ix), __fmul_rn(b[j], ik));
+        dot = __fadd_rn(dot, __fmul_rn(pair, gate[h*3072+i+j*512]));
+    }
+    dot = warp_sum(dot);
+    if (!(i & 31)) pd[i/32] = dot;
+    if (i == 0) {
+        float sum = 0;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) sum += valid[t*16+j];
+        any = sum > 0 ? 1.f : 0.f;
+    }
+    __syncthreads();
+    if (i < 32) {
+        dot = __fmul_rn(warp_sum(i < 16 ? pd[i] : 0.f), 1.f / sqrtf(3072.f));
+        if (i == 0) {
+            float mag;
+            asm("sqrt.approx.ftz.f32 %0, %1;" : "=f"(mag) : "f"(fmaxf(fabsf(dot), 1e-6f)));
+            g = __fdividef(1.f, 1.f + __expf(dot < 0.f ? mag : -mag));
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 6; ++j) {
+        const int d = i + j * 512;
+        const float signal = __fmul_rn(c[j], iv) * gamma[d];
+        out[base+d] = a[j] + signal * (g + scale[h*3072+d]) * any;
+    }
+}
+#endif
 
 /// One block per (column, token): rms_norm that row of `head_dim`, scale by its head's weight and by valid.
 __global__ __launch_bounds__(kBlock) void rows_normed_k(const float* rows_,
@@ -273,6 +380,23 @@ void engram_layer(const float* x, const float* rows, const float* valid, const E
     float* nk = (float*) take((std::size_t) n_embd * hc * n_tok * f);
     float* nv = (float*) take((std::size_t) n_embd * n_tok * f);
 
+    static const bool reference_sum = [] {
+        const char* value = std::getenv("STRATA_HY4_FLASH_REFERENCE_ENGRAM");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    if (!reference_sum && head_dim == 96 && columns == 16 && n_embd == 3072 && hc == 4) {
+        const auto st = static_cast<cudaStream_t>(stream);
+        lookup_pack_k<<<16*n_tok, 64, 0, st>>>(rows, w.lookup_norm, valid, r, static_cast<char*>(q8));
+        const MatIn look = mat_staged(mc, r, q8, 1536, n_tok, stream, kSiteEngramKV);
+        mat_apply(look, w.kv_type, w.kv, kv, 1536, 15360, n_tok, stream, kSiteEngramKV);
+        inject_k<<<4*n_tok, 512, 0, st>>>(x, kv, w.kv_b, w.gate, w.pre_gamma, w.hc_scale, valid, out);
+        const auto e = cudaGetLastError();
+        if (e != cudaSuccess) throw std::runtime_error(std::string("engram_layer: ") + cudaGetErrorString(e));
+        return;
+    }
+#endif
+
     // Use the same CUDA RMS reduction order for all four streams.
     // The cost is four extra launches an Engram layer, against four layers a token.
     engram_lookup(rows, w.lookup_norm, valid, head_dim, columns, n_tok, r, stream);
@@ -294,10 +418,6 @@ void engram_layer(const float* x, const float* rows, const float* valid, const E
         own::rms_norm_block(kv + ((std::size_t) t * (hc + 1) + hc) * n_embd, nullptr,
                                 nv + (std::size_t) t * n_embd, 1, n_embd, kEngramEps, stream);
     }
-    static const bool reference_sum = [] {
-        const char* value = std::getenv("STRATA_HY4_FLASH_REFERENCE_ENGRAM");
-        return value && std::strcmp(value, "1") == 0;
-    }();
     int threads = kEngramGateThreads;
     auto kernel = engram_gate_k<kEngramGateThreads, false>;
     if (reference_sum) {
