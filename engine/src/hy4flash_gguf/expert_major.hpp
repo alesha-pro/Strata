@@ -3,8 +3,15 @@
 
 #include "strata/hy4flash_gguf/attention.hpp"
 #include <vector>
+#include <utility>
 
 namespace strata::hy4_flash {
+
+// Map a nonempty byte range of the compact DMA image to the half-open
+// range of (plane, expert) jobs whose payload intersects it.
+std::pair<int,int> prefill_packet_jobs(int n, const std::size_t* plane, const std::size_t* stride,
+                                       std::size_t lo, std::size_t hi);
+void copy_prefill_plane(char* dst, const char* src, std::size_t bytes);
 
 struct ExpertMajor {
     int tokens = 0, tile = 0, hidden = 0, hc = 0, dim = 0, ff = 0, experts = 0, k = 0;
@@ -25,7 +32,10 @@ struct ExpertMajor {
     // EP ranks own their own sorted GEMM scratch and FP32 partials.
     // Reserve only the compact attention staging image on the primary.
     std::size_t peer_stage=0;
-    std::vector<int32_t> first_bank;
+    // Whole cold banks already requested while the attention tiles ran.
+    std::vector<int32_t> early_ids;
+    // Intersection of copy events with disjoint trunk intervals, in ms.
+    double copy_overlap_ms() const;
     std::vector<int32_t> histogram(int rows,void* stream);
     bool fp16() const;
     bool supports(int gu, int up, int dn) const;

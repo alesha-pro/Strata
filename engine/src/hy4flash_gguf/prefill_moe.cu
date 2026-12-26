@@ -735,6 +735,36 @@ LatentMoeTile ExpertMajor::view(int at) const {
             shared + (std::size_t)at * hidden};
 }
 
+double ExpertMajor::copy_overlap_ms() const {
+    if (!profile || profile->h2d.marks.empty()) return 0;
+    // Both consumers use the same trunk stream, so the attention and
+    // GEMM intervals do not intersect. Use one device clock for all three
+    // series. No per-bank synchronization or host timestamps.
+    const auto& dma = profile->h2d.marks;
+    auto time = [&](cudaEvent_t e) {
+        float ms;
+        if (cudaEventElapsedTime(&ms, dma.front(), e) != cudaSuccess)
+            throw std::runtime_error("expert-major: cannot read overlap timestamp");
+        return double(ms);
+    };
+    auto intersect = [&](const PrefillProfile::Series& series) {
+        const auto& c = series.marks;
+        if (c.empty()) return 0.;
+        if (c.size()%2 || cudaEventSynchronize(c.back()) != cudaSuccess)
+            throw std::runtime_error("expert-major: incomplete compute intervals");
+        double sum = 0;
+        for (size_t i=0, j=0; i<dma.size() && j<c.size();) {
+            const double end = time(dma[i+1]), other = time(c[j+1]);
+            sum += std::max(0., std::min(end, other) - std::max(time(dma[i]), time(c[j])));
+            if (end <= other) i+=2;
+            else j+=2;
+        }
+        return sum;
+    };
+    // The caller has already closed and timed the H2D series.
+    return intersect(profile->experts) + intersect(profile->attention);
+}
+
 std::vector<int32_t> ExpertMajor::histogram(int rows,void* stream) {
     const auto st = static_cast<cudaStream_t>(stream);
     const int n=rows*k;
@@ -766,12 +796,12 @@ std::vector<int32_t> ExpertMajor::run(const LatentMoeWeights& w, const int32_t* 
     std::vector<int32_t> cursor(experts),cold,hot;
     // A preloaded prefix may no longer match after asynchronous cache
     // restoration. Reuse it only if every key still needs this exact DMA.
-    if (int(first_bank.size())==width && std::all_of(first_bank.begin(),first_bank.end(),
+    if ((int(early_ids.size())==width || int(early_ids.size())==2*width) && std::all_of(early_ids.begin(),early_ids.end(),
         [&](int e){return hist[e] && host_slot[e]<0;})) {
-        cold=first_bank;
+        cold=early_ids;
         for (int e:cold) cursor[e]=-1;
     }
-    first_bank.clear();
+    early_ids.clear();
     for (int e = 0; e < experts; ++e) if (hist[e]) {
         if (host_slot[e] >= w.stage_resident_slots) throw std::runtime_error("expert-major: invalid tier slot");
         if (cursor[e]<0) continue;

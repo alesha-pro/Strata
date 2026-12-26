@@ -132,7 +132,7 @@ bool hy41_split_enabled() {
     return false;
 #endif
 }
-void copy_prefill_plane(char* dst, const char* src, std::size_t bytes);
+
 
 // Collect row-read statistics separately from the synchronization used in phase timing.
 double g_engram_secs = 0.0;      ///< wall inside the row read
@@ -2406,7 +2406,7 @@ struct ExpertSlices {
     }
     std::vector<int32_t> prefill_plan;
     std::vector<std::vector<int32_t>> prefill_history;
-    std::size_t prefill_cursor = 0;
+    std::size_t prefill_cursor = 0, prefill_primed = 0;
     int prefill_plan_block = -1;
     PrefillRing* prefill_current = nullptr;
     std::thread prefill_issuer;
@@ -2434,7 +2434,7 @@ struct ExpertSlices {
         }
         prefill_issue_cv.notify_all(); prefill_issuer.join();
     }
-    void prefill_schedule(std::size_t at, cudaStream_t stream) {
+    void prefill_schedule(std::size_t at, cudaStream_t stream, bool pair=false) {
         if (!prefill_host_async()) { prefill_prepare(at, stream); return; }
         if (!prefill_issuer.joinable()) {
             const int device = strata::hy4_flash::own::engine_device();
@@ -2467,7 +2467,10 @@ struct ExpertSlices {
             if (prefill_issue_pending) throw std::runtime_error("prefill issuer: outstanding supply job");
             if (prefill_issue_error) std::rethrow_exception(prefill_issue_error);
             prefill_issue_pending = true;
-            prefill_issue_job = [this, at, stream] { prefill_prepare(at, stream); };
+            prefill_issue_job = [this, at, stream, pair] {
+                prefill_prepare(at, stream);
+                if (pair) prefill_prepare(at + pring.slots, stream);
+            };
         }
         prefill_issue_cv.notify_all();
     }
@@ -2526,10 +2529,15 @@ struct ExpertSlices {
         if (collecting_experts() && !hy41_split_enabled() && !exclusive && !own::peer_portable()) {
             const char* overlap = std::getenv("STRATA_HY4_FLASH_PREFILL_GATHER_OVERLAP");
             overlap_gather = !overlap || std::atoi(overlap) != 0;
-            // Hold a complete bank, including the wider Maya-S layers.
+            // By default hold a complete bank, including wider Maya-S layers.
             // Splitting a 64-expert bank at 128 MiB stalls the producer
             // twice and serializes a small tail copy behind the main one.
             pring.packet_bytes = total;
+            // The opt-in SmartCache issuer alternates two host packets
+            // within a bank too. Start DMA after one plane, while CPU
+            // workers are still gathering the other two.
+            if (smart_cache && compact_loan() && overlap_gather)
+                pring.packet_bytes=std::max({pring.pin_bytes[0],pring.pin_bytes[1],pring.pin_bytes[2]});
             if (cudaMallocHost(&pring.packet, pring.packet_bytes) != cudaSuccess ||
                 cudaEventCreateWithFlags(&pring.sent, cudaEventDisableTiming) != cudaSuccess) {
                 cudaGetLastError();
@@ -2604,7 +2612,9 @@ struct ExpertSlices {
             const auto hi = std::min(bytes, lo + host.packet_bytes);
             const auto start = std::chrono::steady_clock::now();
             std::atomic<bool> failed{false};
-            pool->run(3*n, [&](int job) {
+            const auto jobs = prefill_packet_jobs(n, bank.plane, bank.stride_r, lo, hi);
+            pool->run(jobs.second-jobs.first, [&](int task) {
+                const int job = jobs.first+task;
                 const int r = job / n, i = job % n;
                 const auto begin = bank.plane[r] + i * stride[r];
                 const auto a = std::max(begin, lo), b = std::min(begin + stride[r], hi);
@@ -2682,7 +2692,7 @@ struct ExpertSlices {
             return v != nullptr && std::atoi(v) != 0;
         }();
         bool direct = !hy41_split_enabled() && !exclusive && (direct_on || expert_major_on()) && gg->expert_pin_ready();
-        std::vector<const char*> sources((std::size_t) n * 3);
+        std::vector<const char*> sources(direct ? (std::size_t) n * 3 : 0);
         if (direct) for (int r = 0; r < 3; ++r) for (int i = 0; i < n; ++i) {
             sources[(std::size_t) r * n + i] = static_cast<const char*>(gg->at(
                 base[r] + (uint64_t) want[(std::size_t) i] * stride[r], stride[r]));
@@ -2924,22 +2934,26 @@ struct ExpertSlices {
         prefill_ring_close_one(pring);
         prefill_ring_close_one(pring_ahead);
         prefill_plan.clear();
+        prefill_primed=0;
         prefill_current = nullptr;
     }
 
-    void prefill_plan_begin(int block_id, const int32_t* ids, int n, cudaStream_t stream) {
+    void prefill_plan_begin(int block_id, const int32_t* ids, int n, cudaStream_t stream, bool early=false) {
         if (n <= 0 || ids == nullptr) throw std::runtime_error("prefill pipeline: empty plan");
         prefill_issue_wait(); // previous plan/source metadata must not be changed under the issuer
         dma_profile = collecting_experts() ? g_layer_major->super.profile : nullptr;
-        const bool ready=collecting_experts() && prefill_cursor==0 && block_id==prefill_plan_block &&
-            int(prefill_plan.size())==pring.slots && n>=pring.slots &&
+        const bool ready=collecting_experts() && !early && prefill_primed && prefill_cursor==0 && block_id==prefill_plan_block &&
+            prefill_plan.size()==prefill_primed && size_t(n)>=prefill_primed &&
             std::equal(prefill_plan.begin(),prefill_plan.end(),ids);
         prefill_plan.assign(ids, ids + n);
         prefill_cursor = 0;
         prefill_plan_block = block_id;
         prefill_current = nullptr;
         if (ready) ++g_layer_major->reused;
-        else prefill_schedule(0, stream);
+        else {
+            prefill_primed=early ? n : 0;
+            prefill_schedule(0, stream, early && n==2*pring.slots);
+        }
     }
 
     // For a short prompt the first tile proves that every selected key
@@ -2947,7 +2961,7 @@ struct ExpertSlices {
     // supply bank zero before the next attention layer even starts.
     void prefill_first(int il,const std::vector<int32_t>& hist,cudaStream_t stream,bool predicted) {
         if (!collecting_experts() || complete || !pring.dev || int(hist.size())!=n_expert ||
-            !g_layer_major->super.first_bank.empty()) return;
+            !g_layer_major->super.early_ids.empty()) return;
         auto& lm=*g_layer_major;
         std::array<int32_t,smart::experts> hot;
         ExpertGroup group;
@@ -2956,12 +2970,18 @@ struct ExpertSlices {
             smart_cache->prompt_slots(il,group,hot.data());
             slots=hot.data();
         }
+        // Submit both packets on the issuer while the rest of the layer
+        // is still doing attention. A short prefix falls back to one bank.
+        const bool pair=smart_cache && compact_loan() && prefill_host_async() &&
+                        lm.super.tokens>=4096 && pring.packet && pring_ahead.packet;
+        const int target=pring.slots*(pair ? 2 : 1);
         std::vector<int32_t> first;
-        for (int e=0;e<n_expert && int(first.size())<pring.slots;++e)
+        for (int e=0;e<n_expert && int(first.size())<target;++e)
             if (hist[e]>=(predicted?16:1) && slots[e]<0) first.push_back(e);
-        if (int(first.size())!=pring.slots) return;
-        lm.super.first_bank=first;
-        prefill_plan_begin(il,first.data(),int(first.size()),stream);
+        if (int(first.size())<pring.slots) return;
+        if (int(first.size())<target) first.resize(pring.slots);
+        lm.super.early_ids=first;
+        prefill_plan_begin(il,first.data(),int(first.size()),stream,true);
         ++lm.early;
     }
 
@@ -2986,7 +3006,8 @@ struct ExpertSlices {
         prefill_cursor += want.size();
         // The next bank is independent of this batch. Its used event was recorded after its previous
         // scatter/admission, so uploading it can overlap the current batch's three MMQ products.
-        if (prefill_cursor < prefill_plan.size()) prefill_schedule(prefill_cursor, stream);
+        if (prefill_cursor >= prefill_primed && prefill_cursor < prefill_plan.size())
+            prefill_schedule(prefill_cursor, stream);
         return bank;
     }
 
@@ -5073,14 +5094,18 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                  profile.experts.marks.size()/2);
                 }
                 const double copy_ms = profile.h2d.ms();
+                const double gemm_ms = profile.experts.ms(), attention_ms = profile.attention.ms();
+                const double overlap_ms = lm.super.copy_overlap_ms();
                 std::fprintf(stderr, "HY4_FLASH_PREFILL_PROFILE tokens=%d h2d_ms=%.3f h2d_GBs=%.3f "
                              "host_gather_ms=%.3f expert_gemm_ms=%.3f attention_index_ms=%.3f "
                              "loan_refill_ms=%.3f packets=%zu project_absorb_ms=%.3f index_ms=%.3f "
-                             "attention_v_ms=%.3f output_ms=%.3f\n", lm.super.tokens, copy_ms,
+                             "attention_v_ms=%.3f output_ms=%.3f compute_ms=%.3f overlap_ms=%.3f overlap_ratio=%.5f\n",
+                             lm.super.tokens, copy_ms,
                              copy_ms > 0 ? lm.h2d / (copy_ms * 1e6) : 0., profile.gather_ms,
-                             profile.experts.ms(), profile.attention.ms(), profile.refill_ms,
+                             gemm_ms, attention_ms, profile.refill_ms,
                              profile.h2d.marks.size() / 2, profile.project.ms(), profile.index.ms(),
-                             profile.core.ms(), profile.out.ms());
+                             profile.core.ms(), profile.out.ms(), gemm_ms + attention_ms, overlap_ms,
+                             copy_ms>0 ? overlap_ms/copy_ms : 0.);
             }
         }
         scope.completed = true;
@@ -8048,7 +8073,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 auto& block = lm.super;
                 const int at = (int)(lm.state_offset / (n_embd * hc));
                 pending_experts = at + nt < block.tokens;
-                if (!wk.team && pending_experts && at==0 && !slices.complete && block.first_bank.empty()) {
+                if (!wk.team && pending_experts && at==0 && !slices.complete && block.early_ids.empty()) {
                     if (!slices.prefill_ring_open(2*expert_major_width(),n_expert,err)) return false;
                     slices.prefill_first(il,block.histogram(nt,stream),stream,false);
                 }
