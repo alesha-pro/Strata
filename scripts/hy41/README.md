@@ -56,8 +56,11 @@ and add --vision. For a different GPU count choose the matching script.
 
 Each preset reserves 262400 positions for 262144 prompt tokens plus output, Q8 KV and NVMe Engram. Put the files on
 a local SSD supporting O_DIRECT. The Maya table is 63,360,616,160 bytes.
-The change in working RAM depends on cache settings. Use --engram-mode ram
-for a RAM comparison. Use --context 8192 for short tests. Check the EP plan
+The project's Engram tests measured 58.8 GiB less resident host memory than
+fully populated RAM. At 64K they measured 33.475 GiB less than demand-paged
+RAM (S09-3B, 26 December 2026). Your saving depends on the cache and input.
+Leave STRATA_HY4_FLASH_ENGRAM_PREFETCH unset and use --engram-mode ram
+for a demand-paged RAM comparison. Use --context 8192 for short tests. Check the EP plan
 and actual GPU count at startup. A fallback invalidates a multi-GPU comparison.
 
 Maya-S and Maya-XS-8GB each need Engram/ including its BF16 scales. The latter's

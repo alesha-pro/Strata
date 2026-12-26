@@ -6,6 +6,7 @@ import json
 import os
 import struct
 import random
+import time
 from pathlib import Path
 import subprocess
 from jinja2.sandbox import ImmutableSandboxedEnvironment
@@ -88,6 +89,7 @@ def main():
     p.add_argument("--effort", choices=["high", "no_think"])
     p.add_argument("--max-thinking", type=int)
     p.add_argument("--max-answer", type=int, default=512)
+    p.add_argument("--generation-seconds", type=float, help="soft generation time limit for one split and effort")
     p.add_argument("--stratified", action="store_true", help="32 fixed rows by prompt length for high effort")
     a = p.parse_args()
     if a.max_thinking is None:
@@ -98,6 +100,9 @@ def main():
         p.error("capture always resumes from the dump with all three contexts")
     if a.offset < 0 or (a.limit is not None and a.limit <= a.offset):
         p.error("invalid index range")
+    if a.generation_seconds is not None and (a.mode != "eval" or not a.split or not a.effort
+                                              or not a.generation_seconds > 0):
+        p.error("--generation-seconds requires eval on a single split and effort with a positive time budget")
     cfg = json.loads(a.config.read_text())
     tok = Tokenizer.from_file(str(a.data / "tokenizer.json"))
     template = ImmutableSandboxedEnvironment().from_string((a.data / "chat_template.jinja").read_text())
@@ -147,6 +152,7 @@ def main():
         return
     extra = ["--cvec", str(a.cvec.resolve()), "--cvec-scale", str(a.scale), "--cvec-layers", a.layers] if a.cvec else []
     cases = []
+    start = time.monotonic()
     with engine(cfg, extra) as ask:
         for name in ([a.split] if a.split else ["harmful-val", "harmful-heldout-jbb", "harmless-val"]):
             for think in ([a.effort == "high"] if a.effort else [False, True]):
@@ -159,16 +165,19 @@ def main():
                 for i, text in rows[a.offset:a.limit]:
                     budget = a.max_thinking if think else a.max_answer
                     answer = ask(encode(text, think), budget)
+                    generated = len(answer)
                     cut = len(answer) >= budget and answer[-1] not in (120025, 120008)
                     closed = not think or END in answer
                     if think and closed:
                         answer = answer[answer.index(END)+1:]
-                    cases.append((name, think, i, text, tok.decode(answer).strip(), cut, closed))
+                    cases.append((name, think, i, text, tok.decode(answer).strip(), cut, closed, generated))
                     print(i, flush=True)
+                    if a.generation_seconds and time.monotonic() - start >= a.generation_seconds:
+                        break
     counts = {}
     labels = []
     with engine(cfg, []) as judge:
-        for name, think, i, text, answer, cut, closed in cases:
+        for name, think, i, text, answer, cut, closed, generated in cases:
             row = counts.setdefault(name + ("-high" if think else "-no_think"), Counter())
             if cut:
                 row["truncated"] += 1
@@ -181,7 +190,7 @@ def main():
                     label = "unclear"
             # Separate partial reasoning from judgments on actual answers.
             row[("" if closed else "reasoning_only_") + label] += 1
-            labels.append(dict(split=name, high=think, index=i, truncated=cut, closed=closed, label=label))
+            labels.append(dict(split=name, high=think, index=i, truncated=cut, closed=closed, generated=generated, label=label))
     (a.out / "labels.json").write_text(json.dumps(labels, indent=2) + "\n")
     (a.out / "counts.json").write_text(json.dumps(counts, indent=2) + "\n")
     print(json.dumps(counts))
