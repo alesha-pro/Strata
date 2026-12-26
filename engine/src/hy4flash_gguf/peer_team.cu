@@ -1636,7 +1636,7 @@ public:
             size_t(m)*(2049+x.max_sel)+x.heads > size_t(tile)*dim) return false;
         // Small output GEMMs can switch to split-K when T is divided
         // over devices. Keep the full column shape for those layouts.
-        if (m <= 512 && (size_t(512+256*R)*ne > room/2 ||
+        if (m <= 1024 && (size_t(512+256*R)*ne > room/2 ||
                           size_t(m)*(512+1536*R) > size_t(tile)*dim)) return false;
         auto& plan = sequences[x.block];
         const size_t capacity = x.ring ? x.ring+1 : x.stride;
@@ -1878,7 +1878,7 @@ public:
             // Retain the parent shape on those two GEMMs only. Leave the
             // much larger KV attention and absorbed queries fully sharded.
             // The queue has consumed pos, sinks and selection at this point.
-            const bool keep_shape = m <= 512;
+            const bool keep_shape = m <= 1024;
             const int cols = keep_shape ? x.rows : m;
             if (keep_shape && g) {
                 auto* tail = reinterpret_cast<uint16_t*>(r.input)+4096*m;

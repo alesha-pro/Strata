@@ -462,7 +462,7 @@ int main() try {
         layers.back().data[2] = negative.data();
     }
     // A 257-row prompt crosses two tile boundaries in the DMA overlap test.
-    auto team = Team::create(ranks, layers, 0, {}, overlap ? 128 : sequence_parallel() ? 4096 : 2048);
+    auto team = Team::create(ranks, layers, 0, {}, overlap ? 128 : sequence_parallel() ? 8192 : 2048);
     if (sequence_parallel()) team->limit_projection(13824*3072);
     constexpr int m = 257;
     std::vector<float> x(m*dim, 0.5f), rw(m*picks), output(m*dim);
