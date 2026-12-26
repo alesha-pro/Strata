@@ -37,6 +37,135 @@ namespace {
 
 constexpr int kF32 = 0, kQ8_0 = 8;
 constexpr int kThreads = 256;
+#ifdef STRATA_HY41_SM86_MOE
+// Load-time group-32 quantization for DFly2.1 hidden projections only.
+// Fold in the original signed Q8 scale. Try both orientations of [-8,7] and
+// refine by least squares on the integer codes before rounding to half.
+__global__ void pack_q4_k(const signed char* src, unsigned char* codes, half* scales, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, g = i >> 5, l = i & 31;
+    if (g >= count) return;
+    const signed char* p = src + 34 * g;
+    const int x = p[2 + l];
+    int peak = abs(x);
+    for (int s = 16; s; s >>= 1)
+        peak = max(peak, __shfl_xor_sync(0xffffffff, peak, s));
+    float best = -1, step = 0;
+    int code = 0;
+    #pragma unroll
+    for (int sign = -1; sign <= 1; sign += 2) {
+        float d = sign * (max(1, peak) / 8.f);
+        #pragma unroll
+        for (int iter = 0; iter < 3; ++iter) {
+            const int q = max(-8, min(7, __float2int_rn(x / d)));
+            int dot = q * x, norm = q * q;
+            for (int s = 16; s; s >>= 1) {
+                dot += __shfl_xor_sync(0xffffffff, dot, s);
+                norm += __shfl_xor_sync(0xffffffff, norm, s);
+            }
+            if (!norm) break;
+            d = float(dot) / norm;
+            const float score = d * dot; // residual = sum(x*x) - score
+            if (score > best) { best = score; step = d; code = q; }
+        }
+    }
+    const int hi = __shfl_xor_sync(0xffffffff, code + 8, 16);
+    if (l < 16) codes[16 * g + l] = (code + 8) | (hi << 4);
+    if (!l) scales[g] = __float2half_rn(step * __half2float(*reinterpret_cast<const half*>(p)));
+}
+
+struct Q4Upload {
+    signed char* tmp = nullptr;
+    ~Q4Upload() { if (tmp) cudaFree(tmp); }
+    void upload(char* dst, const void* src, std::size_t bytes) {
+        constexpr int tile = 1 << 17;
+        auto check = [](cudaError_t e) {
+            if (e != cudaSuccess) throw std::runtime_error(std::string("DFly Q4 upload: ") + cudaGetErrorString(e));
+        };
+        if (!tmp) check(cudaMalloc(&tmp, tile * 34));
+        const int groups = int(bytes / 34);
+        auto* scales = reinterpret_cast<half*>(dst + 16 * groups);
+        for (int i = 0; i < groups; i += tile) {
+            const int n = std::min(tile, groups - i);
+            check(cudaMemcpy(tmp, static_cast<const char*>(src) + 34 * i, n * 34, cudaMemcpyHostToDevice));
+            pack_q4_k<<<(n + 3) / 4, 128>>>(tmp, reinterpret_cast<unsigned char*>(dst) + 16 * i, scales + i, n);
+            check(cudaGetLastError());
+        }
+        check(cudaStreamSynchronize(nullptr));
+    }
+};
+
+// Convert four unsigned nibbles to four signed bytes without cross-byte
+// carries. Each lane loads one aligned group and shares it across the window.
+__device__ __forceinline__ int signed_q4(unsigned x) {
+    return int(((x & 0x0f0f0f0fu) + 0x78787878u) ^ 0x80808080u);
+}
+
+template<int C>
+__global__ void project_q4_k(const char* w0, const char* w1, const char* x, float* y0, float* y1,
+                             int groups, int rows) {
+    // For wide proposals reuse the same activation vectors for two
+    // neighboring outputs. All schema-2 output widths are even.
+    constexpr int tile = C >= 3 ? 2 : 1;
+    const int row = (blockIdx.x * 4 + threadIdx.x / 32) * tile, lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    const char* w = blockIdx.y ? w1 : w0;
+    const auto* q = reinterpret_cast<const uint4*>(w) + row * groups;
+    const auto* d = reinterpret_cast<const half*>(w + rows * groups * 16) + row * groups;
+    float acc[tile][C] = {};
+    for (int j = lane; j < groups; j += 32) {
+        #pragma unroll
+        for (int m = 0; m < tile; ++m) {
+            const uint4 b = q[j + m * groups];
+            const float dw = __half2float(d[j + m * groups]);
+            const int4 lo = make_int4(signed_q4(b.x), signed_q4(b.y), signed_q4(b.z), signed_q4(b.w));
+            const int4 hi = make_int4(signed_q4(b.x >> 4), signed_q4(b.y >> 4), signed_q4(b.z >> 4), signed_q4(b.w >> 4));
+            #pragma unroll
+            for (int c = 0; c < C; ++c) {
+                const char* a = x + c * 40 * groups;
+                const float da = reinterpret_cast<const float*>(a + groups * 32)[j];
+                const int4 u = reinterpret_cast<const int4*>(a)[2 * j];
+                const int4 v = reinterpret_cast<const int4*>(a)[2 * j + 1];
+                int l = __dp4a(u.x, lo.x, 0), h = __dp4a(v.x, hi.x, 0);
+                l = __dp4a(u.y, lo.y, l); h = __dp4a(v.y, hi.y, h);
+                l = __dp4a(u.z, lo.z, l); h = __dp4a(v.z, hi.z, h);
+                l = __dp4a(u.w, lo.w, l); h = __dp4a(v.w, hi.w, h);
+                acc[m][c] = __fmaf_rn(float(l + h), __fmul_rn(dw, da), acc[m][c]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < tile; ++m) {
+        #pragma unroll
+        for (int j = 16; j; j >>= 1)
+            #pragma unroll
+            for (int c = 0; c < C; ++c)
+                acc[m][c] += __shfl_xor_sync(0xffffffff, acc[m][c], j);
+        if (!lane) {
+            float* y = blockIdx.y ? y1 : y0;
+            #pragma unroll
+            for (int c = 0; c < C; ++c) y[c * rows + row + m] = acc[m][c];
+        }
+    }
+}
+
+void project_q4(int cols, int in, const void* w, const void* x, float* y, int rows, cudaStream_t stream,
+                const void* w1 = nullptr, float* y1 = nullptr) {
+    static_assert(own::act_size(128) == 4 * 40);
+    if (in % 128 || rows % 2) throw std::invalid_argument("invalid DFly Q4 projection shape");
+    const int per = cols >= 3 ? 8 : 4;
+    const dim3 grid((rows + per - 1) / per, w1 ? 2 : 1);
+#define DFLY_Q4_WIDTH(C) case C: project_q4_k<C><<<grid, 128, 0, stream>>>( \
+        static_cast<const char*>(w), static_cast<const char*>(w1), static_cast<const char*>(x), \
+        y, y1, in / 32, rows); break
+    switch (cols) {
+        DFLY_Q4_WIDTH(1); DFLY_Q4_WIDTH(2); DFLY_Q4_WIDTH(3); DFLY_Q4_WIDTH(4);
+        DFLY_Q4_WIDTH(5); DFLY_Q4_WIDTH(6); DFLY_Q4_WIDTH(7);
+        default: throw std::invalid_argument("invalid DFly Q4 width");
+    }
+#undef DFLY_Q4_WIDTH
+}
+#endif
+
 constexpr int kRows = DflyDrafter::kMaxK + 1;   // the widest block this build drafts
 
 unsigned blocks_for(long long n) {
@@ -206,7 +335,7 @@ struct DflyDrafter::Impl {
     Wt glob[G_COUNT];
     bool is_loaded = false, v21 = false;
 #ifdef STRATA_HY41_SM86_MOE
-    bool packed = false;
+    bool packed = false, q4 = false;
     sm86::head::Head head;
     std::array<int, DflyDrafter::kMaxK> exact_ids{};
 #endif
@@ -512,6 +641,17 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
             return false;
         }
         std::map<std::string, std::size_t> offset;
+#ifdef STRATA_HY41_SM86_MOE
+        const char* enable = std::getenv("STRATA_HY41_DFLY_Q8");
+        const char* low = std::getenv("STRATA_HY41_DFLY_Q4");
+        const bool supported = m.v21 && n_embd == 3072 && n_head == 32;
+        m.q4 = supported && low && std::atoi(low) != 0 && kv_lora == 512 && n_rot == 64;
+        m.packed = m.q4 || (supported && enable && std::atoi(enable) != 0);
+        std::size_t saved = 0;
+        const auto compress = [&](const Expect& x) {
+            return m.q4 && x.type == kQ8_0 && x.shape.size() == 2 && x.name != names[G_LC_OUT];
+        };
+#endif
         std::size_t total = 0;
         for (const Expect& x : want) {
             const strata::TensorInfo* t = f.find(x.name);
@@ -533,7 +673,14 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
                 return false;
             }
             offset[x.name] = total;
-            total += ((std::size_t) bytes + 255) & ~(std::size_t) 255;
+            std::size_t stored = bytes;
+#ifdef STRATA_HY41_SM86_MOE
+            if (compress(x)) {
+                stored = (bytes / 34) * 18;
+                saved += bytes - stored;
+            }
+#endif
+            total += (stored + 255) & ~(std::size_t) 255;
         }
         if (cudaMalloc(&m.arena, total) != cudaSuccess) {
             cudaGetLastError();
@@ -543,8 +690,7 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
         }
         m.arena_bytes = total;
 #ifdef STRATA_HY41_SM86_MOE
-        const char* enable = std::getenv("STRATA_HY41_DFLY_Q8");
-        m.packed = m.v21 && n_embd == 3072 && n_head == 32 && enable && std::atoi(enable) != 0;
+        Q4Upload upload;
         std::vector<char> packed;
 #endif
         for (const Expect& x : want) {
@@ -553,6 +699,10 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
             const void* src = f.tensor_data(*t);
 #ifdef STRATA_HY41_SM86_MOE
             // Head-local K/V are 3-D, consumed by the regular grouped kernel.
+            if (compress(x)) {
+                upload.upload(dst, src, tensor_payload_bytes(*t));
+                continue;
+            }
             if (m.packed && t->type == kQ8_0 && t->shape.size() == 2) {
                 sm86::draft::pack(packed, src, tensor_payload_bytes(*t));
                 src = packed.data();
@@ -565,6 +715,9 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
                 return false;
             }
         }
+#ifdef STRATA_HY41_SM86_MOE
+        if (m.q4) std::fprintf(stderr, "DFLY_Q4 group=32 arena_bytes=%zu saved_bytes=%zu\n", total, saved);
+#endif
         for (int i = 0; i < 5; ++i)
             for (int l = 0; l < L_COUNT; ++l) {
                 const std::string n = "blk." + std::to_string(i) + "." + kLayerNames[l] + ".weight";
@@ -958,7 +1111,8 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         // ---- x = E([anchor, MASK ...]); fuse the same projection through each trained gate
         pair(e0, F(G_F_ENORM), graph ? source_hidden : ctx.hidden, F(G_F_HNORM), f_in, f_q8);
 #ifdef STRATA_HY41_SM86_MOE
-        if (packed) sm86::draft::apply<6144>(glob[G_F_EH].p, f_q8, f_delta, n, s);
+        if (q4) project_q4(1, 2 * n, glob[G_F_EH].p, f_q8, f_delta, n, s);
+        else if (packed) sm86::draft::apply<6144>(glob[G_F_EH].p, f_q8, f_delta, n, s);
         else
 #endif
         own::mmvq(glob[G_F_EH].type, glob[G_F_EH].p, f_q8, f_delta, 2 * n, n, 1, s);
@@ -991,6 +1145,28 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
             u_in.packed_draft = packed;
 #endif
             MlaProjected pj{};
+#ifdef STRATA_HY41_SM86_MOE
+            if (q4) {
+                // The validated schema has 16-byte aligned slices. Reuse
+                // the regular MLA workspace, RoPE and latent normalization.
+                pj.q_resid = static_cast<float*>(proj_sc);
+                pj.q = pj.q_resid + w * q_lora;
+                pj.q_pe = pj.q + w * qk * n_head;
+                float* kv = pj.q_pe + w * n_rot * n_head;
+                pj.kv_cmpr = kv + w * (kv_lora + n_rot);
+                pj.k_pe = pj.kv_cmpr + w * kv_lora;
+                void* qr = pj.k_pe + w * n_rot;
+                project_q4(w, n, L[L_Q_A].p, u_q8, pj.q_resid, q_lora, s);
+                own::rms_norm_quantize_act(pj.q_resid, (const float*) L[L_Q_A_NORM].p, pj.q_resid,
+                                           qr, w, q_lora, eps, s);
+                project_q4(w, q_lora, L[L_Q_B].p, qr, pj.q, qk * n_head, s);
+                rope_norm(pj.q, pj.q_pe, n_rot, n_rot, n_head, w, d_pos, rope_base, s, qk, nope);
+                project_q4(w, n, L[L_KV_A].p, u_q8, kv, kv_lora + n_rot, s);
+                gather_slice(kv, pj.kv_cmpr, kv_lora + n_rot, 0, kv_lora, 1, w, s);
+                own::rms_norm_weighted_wide(pj.kv_cmpr, (const float*) L[L_KV_NORM].p, w, kv_lora, eps, s);
+                rope_norm(kv, pj.k_pe, n_rot, n_rot, 1, w, d_pos, rope_base, s, kv_lora + n_rot, kv_lora);
+            } else
+#endif
             mla_project(u, L[L_Q_A].p, L[L_Q_A].type, (const float*) L[L_Q_A_NORM].p, L[L_Q_B].p, L[L_Q_B].type,
                         L[L_KV_A].p, L[L_KV_A].type, (const float*) L[L_KV_NORM].p, n, q_lora, kv_lora, qk, n_rot,
                         n_head, w, d_pos, eps, rope_base, proj_sc, pj, u_in, s);
@@ -1034,6 +1210,17 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                               max_sel, nullptr, 0, false, kv_view.gathered);
             }
             // gate(u) on the head-wide value, wo, then the DRAFTER's post_attention_norm
+#ifdef STRATA_HY41_SM86_MOE
+            if (q4) {
+                const int dim = v_head * n_head;
+                float* attn_gate = static_cast<float*>(out_sc);
+                void* gated = attn_gate + w * dim;
+                project_q4(w, n, L[L_GATE].p, u_q8, attn_gate, dim, s);
+                own::sigmoid_gate_quantize_act(kqv, attn_gate, gated, dim, w, s);
+                project_q4(w, dim, L[L_WO].p, gated, attn_out, n, s);
+                own::rms_norm_weighted_wide(attn_out, (const float*) L[L_POST_NORM].p, w, n, eps, s);
+            } else
+#endif
             mla_output(kqv, u, L[L_GATE].p, L[L_GATE].type, L[L_WO].p, L[L_WO].type, (const float*) L[L_POST_NORM].p, n,
                        v_head * n_head, w, eps, attn_out, out_sc, s, u_in);
 #ifdef STRATA_HY41_SM86_MOE
@@ -1047,7 +1234,8 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                 norm_q8(x, (const float*) L[L_FFN_NORM].p, t, t_q8, w, n);
             }
 #ifdef STRATA_HY41_SM86_MOE
-            if (packed) sm86::draft::window<3072>(w, L[L_FFN_GATE].p, t_q8, gate, n_ff, s, L[L_FFN_UP].p, up);
+            if (q4) project_q4(w, n, L[L_FFN_GATE].p, t_q8, gate, n_ff, s, L[L_FFN_UP].p, up);
+            else if (packed) sm86::draft::window<3072>(w, L[L_FFN_GATE].p, t_q8, gate, n_ff, s, L[L_FFN_UP].p, up);
             else
 #endif
             if (L[L_FFN_GATE].type != L[L_FFN_UP].type ||
@@ -1058,7 +1246,8 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
             }
             own::swiglu_quantize_act(gate, up, ff_q8, n_ff, w, s);
 #ifdef STRATA_HY41_SM86_MOE
-            if (packed) sm86::draft::window<9216>(w, L[L_FFN_DOWN].p, ff_q8, ffn_out, n, s);
+            if (q4) project_q4(w, n_ff, L[L_FFN_DOWN].p, ff_q8, ffn_out, n, s);
+            else if (packed) sm86::draft::window<9216>(w, L[L_FFN_DOWN].p, ff_q8, ffn_out, n, s);
             else
 #endif
             own::mmvq(L[L_FFN_DOWN].type, L[L_FFN_DOWN].p, ff_q8, ffn_out, n_ff, n, w, s);
@@ -1096,7 +1285,8 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
             const float* prev = j == 1 ? e0 : eprev;
             pair(hj, F(G_C_HNORM), prev, F(G_C_ENORM), c_in, c_q8);
 #ifdef STRATA_HY41_SM86_MOE
-            if (packed) sm86::draft::apply<6144>(glob[G_C_GATE].p, c_q8, cg, n_corr, s, glob[G_C_UP].p, cu);
+            if (q4) project_q4(1, 2 * n, glob[G_C_GATE].p, c_q8, cg, n_corr, s, glob[G_C_UP].p, cu);
+            else if (packed) sm86::draft::apply<6144>(glob[G_C_GATE].p, c_q8, cg, n_corr, s, glob[G_C_UP].p, cu);
             else
 #endif
             if (!v21 || !own::mmvq_pair(kQ8_0, glob[G_C_GATE].p, glob[G_C_UP].p, c_q8, cg, cu, 2 * n, n_corr, 1, s)) {
@@ -1109,7 +1299,8 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                 float* rank = h_corr + n;
                 check(cudaMemcpyAsync(h_corr, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "lc hidden");
 #ifdef STRATA_HY41_SM86_MOE
-                if (packed) sm86::draft::apply<3072>(glob[G_C_DOWN].p, cff_q8, rank, kRank, s);
+                if (q4) project_q4(1, n_corr, glob[G_C_DOWN].p, cff_q8, rank, kRank, s);
+                else if (packed) sm86::draft::apply<3072>(glob[G_C_DOWN].p, cff_q8, rank, kRank, s);
                 else
 #endif
                 own::mmvq(kQ8_0, glob[G_C_DOWN].p, cff_q8, rank, n_corr, kRank, 1, s);
