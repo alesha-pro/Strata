@@ -89,6 +89,7 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #include <limits>
 #include <stdexcept>
 #include <mutex>
+#include <numeric>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -2470,6 +2471,15 @@ struct ExpertSlices {
         }
         prefill_issue_cv.notify_all();
     }
+    // Opt in independently of the ordinary MMQ pipeline. In particular
+    // do not change the bank width used by a 9..255-row rollback.
+    static bool compact_loan() {
+        static const bool on = [] {
+            const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_BORROW");
+            return v && std::atoi(v)==2;
+        }();
+        return on;
+    }
     static bool prefill_pipeline_on() {
         if (hy41_split_enabled()) return true;
         static const bool on = [] {
@@ -3951,11 +3961,32 @@ static bool grouped_phase_transition(DenseResidency& res,const Geometry& g,const
     // prompts also need room for the FP16 images, dequantization, dense
     // workspace and a separate FP32 router handle. Under pressure, borrow
     // from the cache before sacrificing the router's GEMM arithmetic.
+    const auto workspace_reserve=size_t(!wk.target_ready ? 384 : g_layer_major ? 128 : 256)<<20;
     const auto try_workspace=[&](size_t span) {
-        const auto reserve=size_t(!wk.target_ready ? 384 : g_layer_major ? 128 : 256)<<20;
-        if (own::device_budget(own::engine_device(),reserve).usable()>=span &&
+        if (own::device_budget(own::engine_device(),workspace_reserve).usable()>=span &&
             cudaMalloc(&wk.prompt_workspace.p,span)!=cudaSuccess) cudaGetLastError();
         return static_cast<char*>(wk.prompt_workspace.p);
+    };
+    // On a SmartCache-only tier no persistent mapping uses these overflow
+    // slots. They may serve as the two DMA banks until the loan is closed.
+    const auto overflow_fits=[&](size_t size) {
+        if (!es.tier.p || es.exclusive || es.tier_capacity<size) return false;
+        for (int p=0;p<es.n_pools;++p)
+            if (es.pools[p].n!=es.pools[p].overflow) return false;
+        return true;
+    };
+    AttentionLoan::Plan shared{};
+    const auto compact_scratch=[&](AttentionLoan::Plan& plan) {
+        // All four temporaries run in order on the trunk. The selection,
+        // Q/KV, gate fork and deferred FFN outputs retain separate storage.
+        // A deferred shared expert is consumed before the next projection.
+        for (auto slot : {Scratch::kEngramSc, Scratch::kAbsorbSc,
+                          Scratch::kIndexerSc, Scratch::kFfnSc}) {
+            if (plan[slot]<=plan[Scratch::kAttnSc]) {
+                shared[slot]=plan[slot];
+                plan[slot]=0;
+            }
+        }
     };
     size_t bytes=0;
     if (phase && !g_layer_major) {
@@ -3965,18 +3996,49 @@ static bool grouped_phase_transition(DenseResidency& res,const Geometry& g,const
         auto plan=prefill_workspace_plan(res.file->gg,g,nt,opt.cache->max_tokens,opt.cache->len,
                                          kGemmT,g.n_experts,false,kGemmT,opt.cache);
         plan[Scratch::kPos]=std::max(plan[Scratch::kPos],size_t(opt.cache->max_tokens)*4);
+        const bool compact=es.compact_loan() && !hy41_split_enabled();
+        if (compact) compact_scratch(plan);
         size_t scratch=0;
         for (auto n:plan) scratch+=(n+255)&~size_t(255);
-        const auto bank=es.prefill_bank_size(32);
-        const auto span=scratch+bank*(es.prefill_pipeline_on() ? 2 : 1);
+        // Ordinary calls clamp the total width to 32. Pipeline mode
+        // divides it into two 16-slot banks, each with its own guard.
+        const int count=es.prefill_pipeline_on() ? 2 : 1;
+        const auto stride=compact ? es.prefill_bank_size(32/count) : es.prefill_bank_size(32);
+        const bool staged=compact && overflow_fits(count*stride);
+        const auto span=scratch+(staged ? 0 : count*stride);
         auto* base=try_workspace(span);
         bytes=base ? 0 : span;
+        AttentionLoan outside;
+        if (!base && compact) {
+            // Keep the largest whole slots that fit above the router
+            // reserve. Only the remaining suffix can displace cache keys.
+            const auto available=own::device_budget(own::engine_device(),workspace_reserve).usable();
+            std::array<int,Scratch::kCount> order;
+            std::iota(order.begin(),order.end(),0);
+            std::sort(order.begin(),order.end(),[&](int a,int b){return plan[a]>plan[b];});
+            for (int i:order) {
+                const auto size=(plan[i]+255)&~size_t(255);
+                if (outside.bytes+size<=available) {
+                    outside.sizes[i]=plan[i];
+                    outside.bytes+=size;
+                }
+            }
+            if (outside.bytes && try_workspace(outside.bytes)) {
+                bytes-=outside.bytes;
+                scratch-=outside.bytes;
+                for (int i:order) if (outside.sizes[i]) plan[i]=0;
+            } else outside={};
+        }
+        if (compact)
+            std::fprintf(stderr,"HY4_FLASH_SHORT_WORK rows=%d span=%zu workspace=%zu overflow=%zu loan=%zu\n",
+                         nt,span,span-bytes,staged ? count*stride : 0,bytes);
         if (bytes>es.smart_capacity) { err="smart cache: short prompt exceeds the arena"; return false; }
         es.smart_cache->lend_prompt(bytes);
         if (!base) base=static_cast<char*>(es.smart_tier.p)+es.smart_capacity-bytes;
         wk.sc.lend(base,scratch,plan);
-        es.prefill_banks=base+scratch;
-        es.prefill_bank_bytes=bank;
+        if (outside.bytes) outside.bind(wk.sc,wk.prompt_workspace.as<float>());
+        es.prefill_banks=staged ? es.tier.p : base+scratch;
+        es.prefill_bank_bytes=stride;
     } else if (phase) {
         auto& gg=res.file->gg;
         auto& lm=*g_layer_major;
@@ -3992,21 +4054,8 @@ static bool grouped_phase_transition(DenseResidency& res,const Geometry& g,const
         }
         plan[Scratch::kPos]=std::max(plan[Scratch::kPos],size_t(opt.cache->max_tokens)*4);
         const AttentionLoan reuse(lm.super,g,*opt.cache,plan);
-        // The indexer finishes before MLA reads the selected IDs. Its
-        // scratch, the Engram projection, absorption and FFN run in order
-        // on the trunk stream. Keep the selected IDs, Q/KV, projected
-        // queries, gate fork and deferred FFN outputs in separate storage.
         const bool compact=es.smart_cache && !wk.team && lm.super.tokens<=512;
-        AttentionLoan::Plan shared{};
-        if (compact) {
-            for (auto slot : {Scratch::kEngramSc, Scratch::kAbsorbSc,
-                              Scratch::kIndexerSc, Scratch::kFfnSc}) {
-                if (plan[slot]<=plan[Scratch::kAttnSc]) {
-                    shared[slot]=plan[slot];
-                    plan[slot]=0;
-                }
-            }
-        }
+        if (compact) compact_scratch(plan);
         size_t scratch=0;
         for (auto n:plan) scratch+=(n+255)&~size_t(255);
         const size_t bank=wk.team ? 0 : es.prefill_bank_size(expert_major_width());
@@ -4015,9 +4064,7 @@ static bool grouped_phase_transition(DenseResidency& res,const Geometry& g,const
         // tile, let the cache refill while the trunk is still computing.
         // A SmartCache tier with only overflow slots has no ordinary
         // resident experts. It can hold both small banks during this pass.
-        bool staged=compact && es.tier_capacity>=2*bank && es.tier.p && !es.exclusive;
-        for (int p=0;staged && p<es.n_pools;++p)
-            staged=es.pools[p].n==es.pools[p].overflow;
+        const bool staged=compact && overflow_fits(2*bank);
         const auto span=work+(staged ? 0 : 2*bank);
         if (lm.super.profile)
             std::fprintf(stderr,"HY4_FLASH_PROMPT_WORK rows=%d span=%zu scratch=%zu banks=%zu attn=%zu index=%zu ffn=%zu\n",
@@ -4059,12 +4106,12 @@ static bool grouped_phase_transition(DenseResidency& res,const Geometry& g,const
         wk.borrowed_layer_bytes=lm.super_bytes;
         lm.super.layout(wk.borrowed_layer);
         reuse.bind(wk.sc,lm.super.parts);
-        for (int i=0;i<Scratch::kCount;++i) if (shared[i]) {
-            wk.sc.buf[i]=Buf::borrowed(wk.sc.buf[Scratch::kAttnSc].p);
-            wk.sc.cap[i]=shared[i];
-        }
     } else if (es.smart_cache) {
         es.smart_cache->lend_prompt(0);
+    }
+    for (int i=0;i<Scratch::kCount;++i) if (shared[i]) {
+        wk.sc.buf[i]=Buf::borrowed(wk.sc.buf[Scratch::kAttnSc].p);
+        wk.sc.cap[i]=shared[i];
     }
     wk.release_short_prompt=false;
     wk.borrow_phase=phase;
