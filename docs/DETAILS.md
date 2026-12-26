@@ -1379,7 +1379,8 @@ Unset the threshold or set it to `0` to disable adaptation. `STRATA_Q4_OPT=0`, a
 or `STRATA_TOPK_OLD`, and an active `STRATA_SELECT_LONG` take precedence. `STRATA_TOPK_SPLIT_TRACE=1` logs graph
 switches and split captures to stderr. The split kernel uses device-wide scratch, so use one verifier at a time per GPU.
 If instantiating a split graph runs out of memory, the verifier releases its split graphs, disables adaptation
-and retries the original graph once. Leave enough free VRAM for the original windows.
+and retries the original graph once. An original window that finds no VRAM frees the split graphs first.
+Leave enough free VRAM for the original windows.
 
 ### The native Q2_0 pack's prompt experts on the fused int8 kernels (`STRATA_PF_FUSED_Q2N=1`, opt-in, sm_80+)
 
