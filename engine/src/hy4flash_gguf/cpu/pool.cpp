@@ -753,7 +753,7 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
         // Zero disables the extension. Bound even an explicit burst budget
         // so this pool will sleep between requests.
         const char* us = std::getenv("STRATA_HY4_CPU_SPIN_US");
-        const long budget = us ? std::strtol(us, nullptr, 10) : 2000;
+        const long budget = us ? std::strtol(us, nullptr, 10) : 0;
         if (budget > spin_before_sleep_.count())
             burst_spin_ = std::chrono::microseconds((std::min)(budget, 20000L));
     }

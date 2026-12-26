@@ -17702,6 +17702,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY4_CPU_SPIN_US",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/cpu/pool.cpp",
+     "line": 755,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Increase the CPU worker spin budget during consecutive decode layers. Zero keeps the original idle policy.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "0f82555bc4",
+   "first_date": "2026-12-26",
+   "last_commit": "0f82555bc4",
+   "last_date": "2026-12-26",
+   "since": null
+  },
+  {
    "name": "STRATA_HY4_EP_SEQ_PAR",
    "backends": [
     "cuda-hip"
@@ -19236,6 +19269,39 @@
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_DFLY_HYBRID",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/dfly_loop.cpp",
+     "line": 304,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Combine early draft alternatives with recent suffix matches in tree verification.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "58db53ff81",
+   "first_date": "2026-12-26",
+   "last_commit": "58db53ff81",
+   "last_date": "2026-12-26",
+   "since": null
   },
   {
    "name": "STRATA_HY4_FLASH_DFLY_LOG",
