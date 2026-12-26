@@ -477,7 +477,7 @@ struct EngramRowProvider::Impl {
         rows.fetch_add((uint64_t) n_rows, std::memory_order_relaxed);
         raw_bytes.fetch_add(bytes, std::memory_order_relaxed);
         if (mode != EngramProviderMode::Direct) {
-            if (!nvme && (n_rows <= 64 || (mode == EngramProviderMode::AsyncRam && n_rows <= 128))) {
+            if (!nvme && n_rows <= 128) {
                 // Decode-sized batch: decode inline so issue returns with the rows complete. Waking a worker costs
                 // more than the decode, and the caller can already launch the layer on the GPU.
                 auto p = std::make_shared<Pending>();
