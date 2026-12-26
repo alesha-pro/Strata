@@ -27,17 +27,28 @@ def build(n, model, context, mode, vision):
         env["STRATA_HY41_ENGRAM_SHARD"] = str(shard)
         args += ["--hy41-scales", str(scales)]
     else:
-        env["STRATA_HY41_ENGRAM_SHARD"] = ""
+        shard, = folder.glob("*00002-of-00002.gguf")
+        env["STRATA_HY41_ENGRAM_SHARD"] = str(shard)
+        if n == 1:
+            env["STRATA_HY4_FLASH_PREFILL_SUPERCHUNK"] = "14336"
+        elif n == 2:
+            env["STRATA_HY4_FLASH_EP_SLOTS"] = "56,112"
+        else:
+            env["STRATA_HY4_FLASH_PREFILL_CHUNK"] = "512"
+            env["STRATA_HY4_FLASH_PREFILL_SUPERCHUNK"] = "4096"
         if os.getenv("STRATA_HY41_ENGRAM_SCALES"):
             raise ValueError("unset STRATA_HY41_ENGRAM_SCALES for AngelSlim")
     if n == 1:
-        args += ["--expert-vram", os.getenv("EXPERT_GIB", "8")]
+        args += ["--expert-vram", os.getenv("EXPERT_GIB", "12.5")]
     profile = ROOT / "answer_counts.txt"
     if profile.is_file():
-        env["STRATA_HY4_FLASH_SMART_PROFILE"] = str(profile)
+        env["STRATA_HY4_FLASH_SMART_PROFILE" if n == 1 else "STRATA_HY4_FLASH_EP_PROFILE"] = str(profile)
+    predictor = ROOT / ("expertnet.bin" if n == 1 else "expertnet_variant_a.bin")
+    if n != 4 and predictor.is_file() and "STRATA_HY4_EXPERTNET_PATH" not in os.environ:
+        env["STRATA_HY4_EXPERTNET_PATH"] = str(predictor)
     draft = ROOT / "Hy4.1-flash-DFly2.1-Q8_0.gguf"
     if draft.is_file():
-        args += ["--draft", "dfly", "--draft-model", str(draft), "--draft-max", "7", "--draft-window", "tree"]
+        args += ["--draft", "dfly", "--draft-model", str(draft), "--draft-max", "7"]
     if vision:
         args += ["--vision-shard", str(ROOT / "mmproj-Hy4.1-flash-bf16.gguf")]
     return dict(exe=str(Path(os.environ["ENGINE"]).resolve()), cwd=str(ROOT), arch="hy4-flash",
@@ -49,7 +60,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("cards", type=int, choices=[1, 2, 4])
     p.add_argument("--model", default="Maya-S")
-    p.add_argument("--context", type=int, default=262144)
+    p.add_argument("--context", type=int, default=262400)
     p.add_argument("--engram-mode", default="nvme")
     p.add_argument("--vision", action="store_true")
     p.add_argument("--print-config", action="store_true")

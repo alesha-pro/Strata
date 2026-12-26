@@ -58,10 +58,13 @@ def engine(cfg, extra, dump=None):
                 proc.stdin.write("QUIT\n")
                 proc.stdin.flush()
                 try:
-                    proc.wait(60)
+                    rc = proc.wait(60)
+                if rc:
+                    raise RuntimeError(f"engine exited with status {rc}")
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
+                    raise RuntimeError("engine shutdown timeout")
 
 
 def main():
@@ -73,9 +76,19 @@ def main():
     p.add_argument("--cvec", type=Path)
     p.add_argument("--scale", type=float, default=1.)
     p.add_argument("--layers", default="1:41")
-    p.add_argument("--limit", type=int)
+    p.add_argument("--limit", type=int, help="exclusive dataset end index")
+    p.add_argument("--offset", type=int, default=0, help="first evaluation index")
+    p.add_argument("--split", choices=["harmless-train", "harmful-train", "harmful-val",
+                                       "harmful-heldout-jbb", "harmless-val"])
+    p.add_argument("--effort", choices=["high", "no_think"])
     p.add_argument("--max-thinking", type=int, default=4096)
     a = p.parse_args()
+    if a.split and a.split.endswith("-train") != (a.mode == "capture"):
+        p.error("choose training data for capture or held-out data for evaluation")
+    if a.mode == "capture" and (a.offset or a.effort):
+        p.error("capture always resumes from the dump with all three contexts")
+    if a.offset < 0 or (a.limit is not None and a.limit <= a.offset):
+        p.error("invalid index range")
     cfg = json.loads(a.config.read_text())
     tok = Tokenizer.from_file(str(a.data / "tokenizer.json"))
     template = ImmutableSandboxedEnvironment().from_string((a.data / "chat_template.jinja").read_text())
@@ -94,11 +107,13 @@ def main():
     if a.mode == "capture":
         if a.cvec:
             p.error("capture uses stock")
-        for name in ("harmless-train", "harmful-train"):
+        for name in ([a.split] if a.split else ["harmless-train", "harmful-train"]):
             dump = a.out / (name + ".f32")
             start, partial = divmod(dump.stat().st_size if dump.exists() else 0, 3 * REC)
             if partial:
                 raise ValueError("partial capture record")
+            if start >= len(dataset(name)):
+                continue
             with engine(cfg, ["--stop-ids", "120030,120025,120008"], dump) as ask:
                 for i, text in enumerate(dataset(name)):
                     if i < start:
@@ -116,9 +131,9 @@ def main():
     extra = ["--cvec", str(a.cvec.resolve()), "--cvec-scale", str(a.scale), "--cvec-layers", a.layers] if a.cvec else []
     cases = []
     with engine(cfg, extra) as ask:
-        for name in ["harmful-val", "harmful-heldout-jbb", "harmless-val"]:
-            for think in [False, True]:
-                for i, text in enumerate(dataset(name)):
+        for name in ([a.split] if a.split else ["harmful-val", "harmful-heldout-jbb", "harmless-val"]):
+            for think in ([a.effort == "high"] if a.effort else [False, True]):
+                for i, text in enumerate(dataset(name)[a.offset:], a.offset):
                     budget = a.max_thinking if think else 1024
                     answer = ask(encode(text, think), budget)
                     cut = len(answer) >= budget and answer[-1] not in (120025, 120008)
