@@ -6716,6 +6716,13 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     const bool transition = own::hc_transition_enabled(n_embd, hc, nt);
     // After the host swaps buffers, next is the old residual. Never defer
     // across Engram, a layer graph boundary or an observer of the state.
+    // The peer team returns combined expert outputs to the primary. Only
+    // this device owns iHC, even with sharded heads and sequence parallelism.
+    auto post_block = [&](const float* y, const float* x, const float* gates, int rows, float* out, Cvec cv) {
+        if (cv.basis) own::hc_post_project(y, x, gates, rows, out, stream, cv);
+        else hc_post(y, x, gates, n_embd, hc, rows, out, stream);
+    };
+    Cvec pending_cv{};
     float* pending_y = nullptr;
     const float* pending_norm = nullptr;
     const float* pending_shared = nullptr;
@@ -6729,10 +6736,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if (fn.type == 0 && own::hc_transition(y, next.as<float>(), post.as<float>(), fn.as<float>(),
                 scale.as<float>(), base.as<float>(), weight.as<float>(), nt, rms_eps, hc_eps, magnitude,
                 state.as<float>(), scratch_hc.as<float>(), mixes.as<float>(), reduced.as<float>(), q8, stream,
-                output_norm, shared))
+                output_norm, shared, pending_cv))
             return true;
         if (output_norm) finish_output(y, shared, output_norm, n_embd, nt, rms_eps, stream);
-        hc_post(y, next.as<float>(), post.as<float>(), n_embd, hc, nt, state.as<float>(), stream);
+        post_block(y, next.as<float>(), post.as<float>(), nt, state.as<float>(), pending_cv);
         return false;
     };
     for (int il = first_layer; il < end_layer; ++il) {
@@ -7604,6 +7611,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // The residual is the state the block RECEIVED - after Engram, where there is one.
         if (defer_attn_norm) {
             pending_y = attn_out.as<float>();
+            pending_cv = {};
             pending_norm = pan.as<float>();
             hc_pre_staged = false;
         } else if (own::fused_glue_enabled() && !partial_attn_graph && hc <= 16 && ((n_embd * hc) % 32) == 0) {
@@ -7723,6 +7731,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                     !opt.teacher_state && (il + 1 < end_layer) &&
                                     g.layers[(std::size_t) (il + 1)].engram_table < 0 &&
                                     hc <= 16 && ((n_embd * hc) % 32) == 0;
+        const Cvec cv = res && res->cvec ? res->cvec[il] : Cvec{};
         bool pending_experts = false;
         if (spec.expert_ordinal < 0) {
             W fg = take(gg, rs, budget, blk(il) + "ffn_gate.weight");
@@ -8163,8 +8172,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                             last ? ffn_out.as<float>() : block.output, block.quant, mc, stream);
                         if (last) break;
                         float* prior = block.state + (std::size_t)t * n_embd * hc;
-                        hc_post(block.output, prior, block.post + (std::size_t)t * hc, n_embd, hc,
-                                rows, block.next, stream);
+                        post_block(block.output, prior, block.post + (std::size_t)t * hc, rows, block.next, cv);
                         if (cudaMemcpyAsync(prior, block.next, 4ull * rows * n_embd * hc,
                                             cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
                             err="expert-major: HC update failed";return false;
@@ -8191,17 +8199,17 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if (pending_experts) { std::swap(state, next); hc_pre_staged = false; }
         else if (stage_next_blk && transition) {
             pending_y = ffn_out.as<float>();
+            pending_cv = cv;
             hc_pre_staged = false;
         } else if (stage_next_blk) {
             float* hc_norm = static_cast<float*>(scratch_hc.p);
             void* hc_q8 = static_cast<void*>(hc_norm + (std::size_t) n_embd * hc * nt);
             own::hc_post_flat_rms_quantize_act(ffn_out.as<float>(), state.as<float>(), post.as<float>(),
                                                n_embd, hc, nt, rms_eps, next.as<float>(),
-                                               hc_norm, hc_q8, stream);
+                                               hc_norm, hc_q8, stream, cv);
             hc_pre_staged = true;
         } else {
-            hc_post(ffn_out.as<float>(), state.as<float>(), post.as<float>(), n_embd, hc, nt, next.as<float>(),
-                    stream);
+            post_block(ffn_out.as<float>(), state.as<float>(), post.as<float>(), nt, next.as<float>(), cv);
             hc_pre_staged = false;
         }
         if (profile::active && !pending_experts) profile::stop(stream);

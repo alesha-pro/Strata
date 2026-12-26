@@ -1,6 +1,7 @@
 // Strata's own device kernels for the Hy4-Flash GGUF engine (clean-room: written from the model's maths and the
 // block-format spec, not from llama.cpp / ggml code). Namespace strata::hy4_flash::own.
 #pragma once
+#include "strata/hy4flash_gguf/cvec.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -67,7 +68,9 @@ void hc_reduce_rms_quantize_act(const float* x, const float* mixes, const float*
 /// 0-ULP bit-identical). Always writes `state_out`; `norm_out` may be nullptr when only `q8_out` is consumed.
 void hc_post_flat_rms_quantize_act(const float* y, const float* residual, const float* post, int hidden, int hc,
                                    int n_tok, float rms_eps, float* state_out, float* norm_out, void* q8_out,
-                                   void* stream);
+                                   void* stream, Cvec cv = {});
+void hc_post_project(const float* y, const float* residual, const float* post, int tokens,
+                     float* state, void* stream, Cvec cv);
 
 /// Fused `attn_kqv *= sigmoid(gate)` + Rule-E Q8_1 quantisation (2 kernels -> 1, 0-ULP bit-identical to
 /// sigmoid_gate_k + quantize_act).

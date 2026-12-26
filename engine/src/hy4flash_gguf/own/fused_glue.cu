@@ -175,10 +175,53 @@ __global__ void hc_reduce_rms_quantize_k(const float* __restrict__ x, const floa
 
 // --------------------------------------------------------------------------- 3. HC Post + Flat RMSNorm + Q8_1
 
+// Exactly 512 threads own one stream. Accumulate the whole projection
+// from the original row, even for rank > 1. No scratch in global memory.
+__device__ __forceinline__ void project(float (&x)[6], Cvec cv, float* partial) {
+    float delta[6] = {};
+    const int i = threadIdx.x;
+    for (int r = 0; r < cv.rank; ++r) {
+        float dot = 0.f, u[6];
+#pragma unroll
+        for (int j = 0; j < 6; ++j) {
+            u[j] = cv.basis[r * 3072 + j * 512 + i];
+            dot = __fmaf_rn(x[j], u[j], dot);
+        }
+#pragma unroll
+        for (int m = 16; m; m >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, m);
+        if (!(i & 31)) partial[i >> 5] = dot;
+        __syncthreads();
+        dot = (i & 31) < 16 ? partial[i & 31] : 0.f;
+#pragma unroll
+        for (int m = 16; m; m >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, m);
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 6; ++j) delta[j] = __fmaf_rn(dot, u[j], delta[j]);
+    }
+#pragma unroll
+    for (int j = 0; j < 6; ++j) x[j] = __fmaf_rn(-cv.scale, delta[j], x[j]);
+}
+
+__global__ __launch_bounds__(512) void post_project_k(const float* y, const float* x, const float* post,
+                                                       float* dst, Cvec cv) {
+    __shared__ float partial[16];
+    int h = blockIdx.x, i = threadIdx.x;
+    float v[6];
+#pragma unroll
+    for (int j = 0; j < 6; ++j) {
+        int d = i + 512 * j;
+        v[j] = x[h * 3072 + d] + y[(h / 4) * 3072 + d] * post[h];
+    }
+    project(v, cv, partial);
+#pragma unroll
+    for (int j = 0; j < 6; ++j) dst[h * 3072 + i + 512 * j] = v[j];
+}
+
+template<bool Project>
 __global__ void hc_post_flat_rms_quantize_k(const float* __restrict__ y, const float* __restrict__ residual,
                                             const float* __restrict__ post, int hidden, int hc, float rms_eps,
                                             float* state_out, float* __restrict__ norm_out,
-                                            char* __restrict__ q8_out, int nb, size_t row_bytes, size_t dsz) {
+                                            char* __restrict__ q8_out, int nb, size_t row_bytes, size_t dsz, Cvec cv) {
     extern __shared__ float s_buf[];
     __shared__ float warp_sum[32];
     __shared__ float s_post[16];
@@ -196,7 +239,23 @@ __global__ void hc_post_flat_rms_quantize_k(const float* __restrict__ y, const f
     float* ntok = norm_out ? (norm_out + static_cast<long long>(t) * hc_width) : nullptr;
 
     float acc = 0.0f;
-    for (int c = static_cast<int>(threadIdx.x); c < hc_width; c += static_cast<int>(blockDim.x)) {
+    if constexpr (Project) {
+        for (int h = 0; h < 4; ++h) {
+            float v[6];
+#pragma unroll
+            for (int j = 0; j < 6; ++j) {
+                int d = threadIdx.x + 512 * j;
+                v[j] = rtok[h * 3072 + d] + ytok[d] * s_post[h];
+            }
+            project(v, cv, warp_sum);
+#pragma unroll
+            for (int j = 0; j < 6; ++j) {
+                int c = h * 3072 + threadIdx.x + j * 512;
+                stok[c] = s_buf[c] = v[j];
+                acc = __fmaf_rn(v[j], v[j], acc);
+            }
+        }
+    } else for (int c = static_cast<int>(threadIdx.x); c < hc_width; c += static_cast<int>(blockDim.x)) {
         const int d = c % hidden;
         const int ih = c / hidden;
         const float val = rtok[c] + ytok[d] * s_post[ih];
@@ -238,13 +297,13 @@ __global__ void __launch_bounds__(256) sigmoid_gate_quantize_k(
 // streams in registers. The first layer and Engram boundaries start with
 // an existing state, so they skip the residual update and input post gates.
 // The two half-CTAs emulate independent 256-thread f32_matvec_k trees.
-template<bool Update, int Mixes = 8>
+template<bool Update, int Mixes = 8, bool Project = false>
 __global__ __launch_bounds__(512) void hc_transition_k(
         const float* y, const float* residual, float* post, const float* fn,
         const float* scale, const float* base, const float* weight,
         float eps, float gate_eps, float magnitude, float* state, float* norm,
         float* mixes, float* reduced, char* q8, size_t pitch,
-        const float* output_norm, const float* shared_expert) {
+        const float* output_norm, const float* shared_expert, Cvec cv) {
     constexpr int D = 3072, N = 4 * D, dots = Mixes / 2;
     extern __shared__ float buf[];
     __shared__ float sums[16], part[Mixes][8], gate[4];
@@ -282,10 +341,18 @@ __global__ __launch_bounds__(512) void hc_transition_k(
             float v = residual[c];
             if constexpr (Update) {
                 v += update[j] * gate[h];
-                state[c] = v;
+                if constexpr (!Project) state[c] = v;
             }
             raw[h][j] = v;
-            acc = __fmaf_rn(v, v, acc);
+            if constexpr (!Project) acc = __fmaf_rn(v, v, acc);
+        }
+        if constexpr (Project) {
+            project(raw[h], cv, sums);
+#pragma unroll
+            for (int j = 0; j < 6; ++j) {
+                state[row + h * D + i + 512 * j] = raw[h][j];
+                acc = __fmaf_rn(raw[h][j], raw[h][j], acc);
+            }
         }
     }
     const float inv = rms_reduce_inv(acc, N, eps, sums);
@@ -356,17 +423,23 @@ void check_launch(const char* what) {
 
 }  // namespace
 
+void hc_post_project(const float* y, const float* residual, const float* post, int tokens,
+                     float* state, void* stream, Cvec cv) {
+    post_project_k<<<tokens * 4, 512, 0, static_cast<cudaStream_t>(stream)>>>(y, residual, post, state, cv);
+    check_launch("hc_post_project");
+}
+
 bool hc_transition(const float* y, const float* residual, float* post, const float* fn,
                    const float* scale, const float* base, const float* weight, int tokens,
                    float eps, float gate_eps, float magnitude, float* state, float* norm,
                    float* mixes, float* reduced, void* q8, void* stream,
-                   const float* output_norm, const float* shared_expert) {
+                   const float* output_norm, const float* shared_expert, Cvec cv) {
     constexpr size_t bytes = 4 * 3072 * sizeof(float);
-    auto kernel = y ? hc_transition_k<true> : (post ? hc_transition_k<false> : hc_transition_k<false, 4>);
+    auto kernel = cv.basis ? hc_transition_k<true, 8, true> : y ? hc_transition_k<true> : (post ? hc_transition_k<false> : hc_transition_k<false, 4>);
     if (!ensure_dynamic_smem(kernel, bytes)) return false;
     kernel<<<tokens, 512, bytes, static_cast<cudaStream_t>(stream)>>>(
         y, residual, post, fn, scale, base, weight, eps, gate_eps, magnitude, state,
-        norm, mixes, reduced, static_cast<char*>(q8), act_size(3072, 1), output_norm, shared_expert);
+        norm, mixes, reduced, static_cast<char*>(q8), act_size(3072, 1), output_norm, shared_expert, cv);
     check_launch("hc_transition");
     return true;
 }
@@ -428,23 +501,24 @@ void hc_reduce_rms_quantize_act(const float* x, const float* mixes, const float*
 
 void hc_post_flat_rms_quantize_act(const float* y, const float* residual, const float* post, int hidden, int hc,
                                    int n_tok, float rms_eps, float* state_out, float* norm_out, void* q8_out,
-                                   void* stream) {
+                                   void* stream, Cvec cv) {
     if (y == nullptr || residual == nullptr || post == nullptr || state_out == nullptr || q8_out == nullptr ||
         stream == nullptr || hidden < 1 || hc < 1 || hc > 16 || ((hidden * hc) % 32) != 0 || n_tok < 1) {
         throw std::invalid_argument("hc_post_flat_rms_quantize_act: invalid arguments");
     }
     const int hc_width = hidden * hc;
     const std::size_t smem = static_cast<std::size_t>(hc_width) * sizeof(float);
-    if (!ensure_dynamic_smem(hc_post_flat_rms_quantize_k, smem)) {
+    auto kernel = cv.basis ? hc_post_flat_rms_quantize_k<true> : hc_post_flat_rms_quantize_k<false>;
+    if (!ensure_dynamic_smem(kernel, smem)) {
         throw std::runtime_error("hc_post_flat_rms_quantize_act: hc_width exceeds shared memory capacity");
     }
     const int nb = hc_width / 32;
     const size_t row_bytes = act_size(hc_width, 1);
     const size_t dsz = row_dsz(hc_width);
-    hc_post_flat_rms_quantize_k<<<static_cast<unsigned>(n_tok), threads_for(hc_width), smem,
+    kernel<<<static_cast<unsigned>(n_tok), threads_for(hc_width), smem,
                                   static_cast<cudaStream_t>(stream)>>>(
         y, residual, post, hidden, hc, rms_eps, state_out, norm_out, static_cast<char*>(q8_out),
-        nb, row_bytes, dsz);
+        nb, row_bytes, dsz, cv);
     check_launch("hc_post_flat_rms_quantize_act");
 }
 

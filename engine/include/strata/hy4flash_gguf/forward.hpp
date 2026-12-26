@@ -1,4 +1,5 @@
 #pragma once
+#include "strata/hy4flash_gguf/cvec.hpp"
 #include "strata/hy4flash_gguf/hooks.hpp"
 #include "strata/hy4flash_gguf/vision.hpp"
 #include <cstdint>
@@ -233,6 +234,7 @@ struct OffloadCounters {
     uint64_t window_layers=0,window_entries=0,window_unique=0;
 };
 struct DenseResidency {
+    const Cvec* cvec = nullptr;  ///< Immutable device views owned by the engine.
     struct Slot;
     /// Keep the model metadata and its backing mapping alive with the residency.
     struct Open;

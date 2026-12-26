@@ -1,4 +1,5 @@
 #pragma once
+#include "strata/hy4flash_gguf/cvec.hpp"
 
 #include "strata/hy4flash_gguf/mat.hpp"
 #include <cstddef>
@@ -18,7 +19,7 @@ bool hc_transition(const float* y, const float* residual, float* post, const flo
                    const float* scale, const float* base, const float* weight, int tokens,
                    float eps, float gate_eps, float magnitude, float* state, float* norm,
                    float* mixes, float* reduced, void* q8, void* stream,
-                   const float* output_norm = nullptr, const float* shared_expert = nullptr);
+                   const float* output_norm = nullptr, const float* shared_expert = nullptr, Cvec cv = {});
 }  // namespace own
 
 /// Scratch one hc_pre needs: the normalised row in F32 plus its Q8_1 form for the matvec.

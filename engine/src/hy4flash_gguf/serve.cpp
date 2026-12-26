@@ -279,6 +279,7 @@ int serve_loop(const ServeState& s) {
 
     const char* trace = std::getenv("STRATA_HY41_TTFT");
     const bool trace_ttft = trace && std::atoi(trace);
+    const char* dump = std::getenv("STRATA_HY4_RESID_DUMP");
     auto in = Lines::start();
     std::string line;
     // Reuse only the cache prefix that matches the next request.
@@ -307,6 +308,19 @@ int serve_loop(const ServeState& s) {
         }
         if (line == "QUIT") return 0;
         if (line == "STOP") continue;   // nothing is running; the main engine ignores it too
+        // RESID takes an arbitrary token prefix, including the target token.
+        // Leave normal GEN calls alone so stock reasoning can be generated in
+        // this same process. Never derive a dump path from request data.
+        const bool capture = line.rfind("RESID ", 0) == 0;
+        if (capture) {
+            if (!dump || !*dump || s.mtp || external || s.g->hidden_dim != 3072 ||
+                s.g->hc_mult != 4 || s.g->layers.size() - s.g->n_mtp_blocks != 42) {
+                std::printf("ERR RESID needs STRATA_HY4_RESID_DUMP and a 42-block Hy4 target\n");
+                std::fflush(stdout);
+                continue;
+            }
+            line = "GEN 1 temperature=0 cache_prompt=0 ckpt=0 dfly_max=0 " + line.substr(6);
+        }
         const bool picture_request = line.rfind("GENI ", 0) == 0;
         if (line.rfind("GEN ", 0) != 0 && !picture_request) {
             // BGEN, VRAM and the rest: refused by name, so the server fails that request instead of
@@ -498,7 +512,32 @@ int serve_loop(const ServeState& s) {
                 const char* exact=std::getenv("STRATA_HY4_FLASH_VERIFY_DECODE_EQUIVALENT");
                 co.decode_equivalent=produced>0 && (exact==nullptr || std::atoi(exact)!=0);
             }
+            struct Record {
+                int layers = 0;
+                std::vector<float> mean;
+            } record;
+            if (capture && want) {
+                if (input.size() != 1) throw std::runtime_error("RESID needs one tail token");
+                co.user = &record;
+                co.on_block = [](int layer, const float* state, void* user) {
+                    auto& rec = *static_cast<Record*>(user);
+                    float x[4][3072];
+                    if (layer != rec.layers || cudaMemcpy(x, state, sizeof(x), cudaMemcpyDeviceToHost) != cudaSuccess)
+                        return false;
+                    for (int i = 0; i < 3072; ++i)
+                        rec.mean.push_back(float((double(x[0][i]) + x[1][i] + x[2][i] + x[3][i]) * .25));
+                    ++rec.layers;
+                    return true;
+                };
+            }
             if(!forward_prefill(*s.gguf,*s.g,*s.pack,input,logits,err,co))throw std::runtime_error(err);
+            if (capture && want) {
+                if (record.layers != 42) throw std::runtime_error("RESID missing layers");
+                auto* file = std::fopen(dump, "ab");
+                if (!file) throw std::runtime_error("cannot open RESID dump");
+                auto wrote = std::fwrite(record.mean.data(), sizeof(float), record.mean.size(), file);
+                if (std::fclose(file) || wrote != record.mean.size()) throw std::runtime_error("RESID write failed");
+            }
             if (offload_stats)
                 (produced ? decode_cost : prompt_cost).record(before, s.fo->dense->offload,
                                                              input.size(), 1, ms_since(cost_start));
@@ -627,7 +666,9 @@ int serve_loop(const ServeState& s) {
         // the prompt, in chunks, with only the tail producing logits
         std::size_t done = reuse;
         while (!failed) {
-            const int rows = peer::prompt_batch(picture ? 0 : peer::canonical_prompt(),chunk,int(ids.size()-done));
+            const int rows = capture ? std::min(chunk, int(ids.size()-done)-1) :
+                peer::prompt_batch(picture ? 0 : peer::canonical_prompt(),chunk,int(ids.size()-done));
+            if (capture && rows == 0) break;
             if (ids.size()-done <= (std::size_t)rows) break;
             if (control()) { finish="cancel"; break; }
             const std::vector<std::int32_t> part(ids.begin() + (long) done,

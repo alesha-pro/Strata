@@ -9950,6 +9950,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                          "stock single-pass (loop_passes=1) unless the request explicitly sets loop_passes "
                          "(also \"loop_direct_t1\": true in the config)")
     launch_args = list(sys.argv[1:] if argv is None else argv)
+    ap.add_argument("--cvec", help="Hy4.1 GGUF projection file")
+    ap.add_argument("--cvec-scale", type=float, help="Hy4.1 projection strength")
+    ap.add_argument("--cvec-layers", help="Hy4.1 inclusive layer range, first:last")
     a = ap.parse_args(launch_args)
     if a.engine == "strata" and (_rt := rttime_limit_note()):   # #3238: say it before the first unexplained -9
         print("[strata] WARNING: " + _rt, flush=True)
@@ -9981,6 +9984,19 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config) if a.config else {}   # Notepad adds a BOM
     split_joined_args(cfg)
     from strata_control import retired
+    if any(x is not None for x in (a.cvec, a.cvec_scale, a.cvec_layers)):
+        if a.engine != "strata" or cfg.get("arch") != "hy4-flash":
+            ap.error("--cvec options require a Hy4 GGUF engine config")
+        opts = []
+        if a.cvec is not None:
+            if not Path(a.cvec).is_file():
+                ap.error("--cvec file missing")
+            opts += ["--cvec", str(Path(a.cvec).resolve())]
+        if a.cvec_scale is not None:
+            opts += ["--cvec-scale", str(a.cvec_scale)]
+        if a.cvec_layers is not None:
+            opts += ["--cvec-layers", a.cvec_layers]
+        cfg["args"] = opts + cfg["args"]  # native flag_value takes the first occurrence
     _ds = retired.config_reason(cfg) if a.config else None
     if _ds:                                             # DeepSeek: this Strata no longer runs it; stop before the engine starts (retired.py)
         print(retired.server_line(_ds), flush=True)

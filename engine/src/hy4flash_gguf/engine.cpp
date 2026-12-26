@@ -1,5 +1,6 @@
 // hy4-flash model loading, inference and verification benchmarks.
 #include "profile.hpp"
+#include "cvec_load.hpp"
 #include "strata/hy4flash_gguf/engine.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
@@ -927,7 +928,47 @@ int run_impl(int argc, char** argv) {
     fo.cache = &cache;
     // Held here, not inside the pass, so it survives from one decode step to the next - which is the whole
     // of what it buys. The first step fills it; every step after reads it.
+    // Allocate once, before any graph can capture these addresses. Declare
+    // the allocation before dense so all graphs are destroyed first.
+    struct Projection {
+        float* data = nullptr;
+        Cvec views[CvecFile::layers]{};
+        ~Projection() { if (data) cudaFree(data); }
+    } projection;
     DenseResidency dense;
+    auto setting = [&](const char* flag, const char* env) {
+        if (!has_flag(argc, argv, flag)) return std::getenv(env);
+        auto* v = flag_value(argc, argv, flag);
+        if (!v || !*v || std::strncmp(v, "--", 2) == 0)
+            throw std::invalid_argument(std::string(flag) + " needs a value");
+        return v;
+    };
+    try {
+        const char* file = setting("--cvec", "STRATA_HY4_CVEC");
+        CvecFile cv(file, setting("--cvec-scale", "STRATA_HY4_CVEC_SCALE"),
+                    setting("--cvec-layers", "STRATA_HY4_CVEC_LAYERS"));
+        if (file && *file && cv.scale != 0) {
+            if (g.hidden_dim != CvecFile::width || g.hc_mult != 4 || n_blocks != CvecFile::layers)
+                throw std::invalid_argument("cvec: expected 42 blocks of 4 x 3072");
+            std::vector<float> data;
+            for (auto& row : cv.rows) data.insert(data.end(), row.begin(), row.end());
+            size_t bytes = data.size() * sizeof(float);
+            if (cudaMalloc((void**)&projection.data, bytes) != cudaSuccess ||
+                cudaMemcpy(projection.data, data.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+                throw std::runtime_error("cvec: GPU upload failed");
+            size_t off = 0;
+            for (int i = 0; i < n_blocks; ++i) {
+                const size_t n = cv.rows[i].size();
+                if (n) projection.views[i] = {projection.data + off, int(n / CvecFile::width), cv.scale};
+                off += n;
+            }
+            dense.cvec = projection.views;
+            std::fprintf(stderr, "HY41_CVEC vectors=%zu scale=%g\n", off / CvecFile::width, cv.scale);
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "hy4_flash: %s\n", e.what());
+        return 2;
+    }
     fo.dense = &dense;
     dense.engram_scales = fo.engram_scales;
     dense.engram_scale_rows = engram_scales.size();
