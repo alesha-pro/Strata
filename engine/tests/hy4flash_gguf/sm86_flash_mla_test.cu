@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Standalone: see sm86_flash_mla.md. Compare partials after a host merge.
+// Standalone: compare raw partials, then check the host merge against FP64.
 #include "sm86_flash_mla.cuh"
 #include <algorithm>
 #include <cmath>
@@ -95,13 +95,21 @@ static void run(int n,int T,bool sparse,bool q8,bool bench,bool tree=false,bool 
     if(paged) {a.page_table=pages.p;a.page_size=16;a.pt_tok=0;}
     a.part=part.p; a.pmd=md.p; a.n_split=S; a.precision=sk::MlaPrecision::kTcFast;
     auto f=[&](){if(!launch(a,nullptr,tree?masks.p:nullptr))throw std::runtime_error("unexpected fallback");};
+    a.tree_mask=tree ? masks.p : nullptr;
+    auto base=[&](){ck(sk::mla_latent_attn_partials(a,nullptr));};
+    base(); part.get(); md.get();
+    auto ref_part=part.h, ref_md=md.h;
+    ck(cudaMemset(part.p,0xff,part.h.size()*sizeof(float)));
+    ck(cudaMemset(md.p,0xff,md.h.size()*sizeof(float)));
+    f(); part.get(); md.get();
+    if (std::memcmp(ref_part.data(),part.h.data(),part.h.size()*sizeof(float)) ||
+        std::memcmp(ref_md.data(),md.h.data(),md.h.size()*sizeof(float)))
+        throw std::runtime_error("non-identical partials or softmax state");
     if(bench) {
-        auto base=[&](){ck(sk::mla_latent_attn_partials(a,nullptr));};
         float b=us(base), c=us(f);
         printf("event n=%d T=%d sparse=%d q8=%d S=%d base_us=%.2f new_us=%.2f\n",n,T,sparse,q8,S,b,c);
         return;
     }
-    f(); part.get(); md.get();
     double worst=0, kl=0;
     for(int t=0;t<T;t+=tree||T==1?1:T-1)for(int h=0;h<H;h+=7) {
         int id=(h*T+t)*S;
@@ -204,7 +212,8 @@ int main(int argc,char**) {
     setenv("STRATA_HY41_FLASH_VERIFY","1",1);
     setenv("STRATA_HY41_FLASH_BMM","3",1);
     if(argc>1) {
-        for(int T:{512,128,16,8,1})for(bool sparse:{false,true})run(32768,T,sparse,true,true);
+        for(int n:{65536,262144})for(int T:{8,512,1024,2048})
+            for(bool sparse:{false,true})run(n,T,sparse,true,true);
         return 0;
     }
     for(int n:{16,129,4096,4136,32768,65536,262144})

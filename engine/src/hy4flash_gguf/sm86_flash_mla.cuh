@@ -84,8 +84,8 @@ template<bool Q8>
 __device__ __forceinline__ void stage(Tile& b, const Args& a, int t, int start, int end,
                                       int live, int qp, int buf, const uint8_t* tree_mask) {
     const int tid = threadIdx.x;
-    const int row = tid >> 4, col = tid & 15;
-    // A half warp reads one slot. The copy wait below also publishes
+    const int row = tid >> 5, col = tid & 31;
+    // Each warp reads one slot. The copy wait below also publishes
     // validity to the score warps without a separate block barrier.
     int slot;
     {
@@ -123,12 +123,12 @@ __device__ __forceinline__ void stage(Tile& b, const Args& a, int t, int start, 
 
     constexpr int width = Q8 ? 336 : 576;
     half* dst = b.data + buf * 16 * width;
-    // Sixteen lanes per row. An invalid key never forms an out-of-range address.
+    // An invalid key never forms an out-of-range address.
     const int r = max(slot, 0);
     const char* lat = static_cast<const char*>(a.lat) + (long long)r * (Q8 ? 544 : 1024);
 #pragma unroll
-    for (int j = 0; j < (Q8 ? 2 : 4); ++j) {
-        int k = (16*j + col) * 8;
+    for (int j = 0; j < (Q8 ? 1 : 2); ++j) {
+        int k = (32*j + col) * 8;
         copy16(dst + row * width + (Q8 ? k : sw(row,k)), lat + k * 2, slot >= 0);
     }
     if (Q8 && col < 2) copy16(dst + row * width + 256 + col*8, lat + 512 + 16*col, slot >= 0);
@@ -140,15 +140,15 @@ __device__ __forceinline__ void stage(Tile& b, const Args& a, int t, int start, 
 }
 
 __device__ __forceinline__ void expand(half* dst, const half* src) {
-    int r = threadIdx.x >> 4, lane = threadIdx.x & 15;
+    int r = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const half* in = src + 336*r;
     half* out = dst + 576*r;
     // Expand eight adjacent Q8 values per lane. Inject the biased byte into the
     // mantissa of 1024, then subtract 1152 to recover an exact signed half.
 
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int k = 128*i + 8*lane;
+    for (int i = 0; i < 2; ++i) {
+        const int k = 256*i + 8*lane;
         half2 scale = __half2half2(in[256+k/32]);
         auto bytes = *reinterpret_cast<const uint2*>(in+k/2);
         uint4 vals;
@@ -171,7 +171,7 @@ __device__ __forceinline__ void expand(half* dst, const half* src) {
 }
 
 template<bool Q8>
-__global__ __launch_bounds__(256,1) void partial(Args a, const uint8_t* tree_mask, int unit) {
+__global__ __launch_bounds__(512,1) void partial(Args a, const uint8_t* tree_mask, int unit) {
 #if __CUDA_ARCH__ >= 800
     extern __shared__ __align__(16) unsigned char space[];
     Tile& b = *reinterpret_cast<Tile*>(space);
@@ -188,24 +188,22 @@ __global__ __launch_bounds__(256,1) void partial(Args a, const uint8_t* tree_mas
 
     // Match tc-fast exactly: four ordered 144-wide partial sums per score,
     // 16 keys per online update, and the same round-robin split units.
-    Frag q[2][9];
-    const int kg = w & 3, kr = 8*(w>>2);
+    // Eight warps share a panel of 16 heads. The two panels reuse the
+    // same dequantized keys, but each warp keeps just one Q and V fragment set.
+    const int panel = 16*(w >> 3), kg = w & 3, kr = 8*((w >> 2) & 1);
+    const int head = h0 + panel + g;
+    Frag q[9];
 #pragma unroll
     for (int k = 0; k < 9; ++k) {
         int c = kg*144 + k*16 + u;
-#pragma unroll
-        for (int m=0;m<2;++m) {
-            int h = h0 + 16*m + g;
-            const float* p = c < 512 ? a.q_abs + h*a.qa_head + t*a.qa_tok + c :
-                                       a.q_rope + h*a.qr_head + t*a.qr_tok + (c-512);
-            int stride = c < 512 ? a.qa_head : a.qr_head;
-            q[m][k] = {pair(p),pair(p+8*stride),pair(p+8),pair(p+8*stride+8)};
-        }
+        const float* p = c < 512 ? a.q_abs + head*a.qa_head + t*a.qa_tok + c :
+                                   a.q_rope + head*a.qr_head + t*a.qr_tok + (c-512);
+        int stride = c < 512 ? a.qa_head : a.qr_head;
+        q[k] = {pair(p),pair(p+8*stride),pair(p+8),pair(p+8*stride+8)};
     }
-    Acc v[2][8] = {};
-    float mx[2], den[2] = {};
-#pragma unroll
-    for (int i=0;i<2;++i) mx[i] = -INFINITY;
+    Acc v[8] = {};
+    float mx = -INFINITY, den = 0.f;
+    const int h = threadIdx.x >> 4;
     int buf = 0;
     for (int j = begin; j < end; buf ^= 1) {
         j += 16;
@@ -218,84 +216,62 @@ __global__ __launch_bounds__(256,1) void partial(Args a, const uint8_t* tree_mas
             expand(kv,b.data+buf*16*336);
             __syncthreads();
         }
-        Acc dot[2] = {};
+        Acc dot = {};
         int r = kr + g;
 #pragma unroll
         for (int k=0;k<9;++k) {
             int c = kg*144 + k*16 + u;
             unsigned x = *reinterpret_cast<unsigned*>(kv + r*576 + sw(r,c));
             unsigned y = *reinterpret_cast<unsigned*>(kv + r*576 + sw(r,c+8));
-#pragma unroll
-            for (int m=0;m<2;++m) mma(dot[m],q[m][k],x,y);
+            mma(dot,q[k],x,y);
         }
-#pragma unroll
-        for (int m=0;m<2;++m) {
-            float* p = &b.score[kg][16*m+g][kr+u];
-            *reinterpret_cast<float2*>(p) = {dot[m].x,dot[m].y};
-            *reinterpret_cast<float2*>(p+8*16) = {dot[m].z,dot[m].w};
-        }
+        float* dst = &b.score[kg][panel+g][kr+u];
+        *reinterpret_cast<float2*>(dst) = {dot.x,dot.y};
+        *reinterpret_cast<float2*>(dst+8*16) = {dot.z,dot.w};
         __syncthreads();
+
         const int key = l&15;
-        bool valid = b.slot[buf][key] >= 0;
+        float x = b.slot[buf][key] >= 0 ?
+            (b.score[0][h][key]+b.score[1][h][key]+b.score[2][h][key]+b.score[3][h][key])*a.scale :
+            -INFINITY;
+        float m = x;
 #pragma unroll
-        for (int i=0;i<2;++i) {
-            int h = i*16+(threadIdx.x>>4);
-            float x = valid ? (b.score[0][h][key]+b.score[1][h][key]+
-                               b.score[2][h][key]+b.score[3][h][key])*a.scale : -INFINITY;
-            float m = x;
+        for (int d=8;d;d>>=1) m = fmaxf(m,__shfl_xor_sync(0xffffffff,m,d));
+        m = fmaxf(mx,m);
+        float alpha = mx == -INFINITY ? 0.f : expf(mx-m);
+        float p = x == -INFINITY ? 0.f : expf(x-m);
+        b.prob[h][key] = __float2half(p);
+        if (!key) b.alpha[h] = alpha;
 #pragma unroll
-            for (int d=8;d;d>>=1) m = fmaxf(m,__shfl_xor_sync(0xffffffff,m,d));
-            m = fmaxf(mx[i],m);
-            float alpha = mx[i] == -INFINITY ? 0.f : expf(mx[i]-m);
-            float p = x == -INFINITY ? 0.f : expf(x-m);
-            b.prob[h][key] = __float2half(p);
-            if (!key) b.alpha[h] = alpha;
-#pragma unroll
-            for (int d=8;d;d>>=1) p += __shfl_xor_sync(0xffffffff,p,d);
-            den[i] = den[i]*alpha + p;
-            mx[i] = m;
-        }
+        for (int d=8;d;d>>=1) p += __shfl_xor_sync(0xffffffff,p,d);
+        den = den*alpha + p;
+        mx = m;
         __syncthreads();
-#pragma unroll
-        for (int m=0;m<2;++m) {
-            float ax=b.alpha[16*m+g], az=b.alpha[16*m+g+8];
-#pragma unroll
-            for (int i=0;i<8;++i) {
-                Acc& z=v[m][i];
-                z.x*=ax; z.y*=ax; z.z*=az; z.w*=az;
-            }
-        }
-        {
-            Frag p[2];
-#pragma unroll
-            for (int m=0;m<2;++m) p[m]=load(&b.prob[16*m+(l&15)][(l/16)*8]);
-#pragma unroll
-            for (int i=0;i<4;++i) {
-                int row=l&15;
-                Frag f=load<true>(kv+row*576+sw(row,w*64+16*i+(l/16)*8));
-#pragma unroll
-                for (int m=0;m<2;++m) {
-                    mma(v[m][2*i],p[m],f.x,f.y);
-                    mma(v[m][2*i+1],p[m],f.z,f.w);
-                }
-            }
-        }
-    }
-#pragma unroll
-    for (int i=0;i<2;++i) {
-        long long idx=((long long)(h0+i*16+(threadIdx.x>>4))*a.n_tok+t)*a.n_split+split;
-        if (!(l&15)) *reinterpret_cast<float2*>(a.pmd+2*idx) = {mx[i],den[i]};
-    }
-#pragma unroll
-    for (int m=0;m<2;++m) {
-        long long idx=((long long)(h0+16*m+g)*a.n_tok+t)*a.n_split+split;
+
+        float ax=b.alpha[panel+g], az=b.alpha[panel+g+8];
 #pragma unroll
         for (int i=0;i<8;++i) {
-            float* dst = a.part+512*idx+w*64+8*i+u;
-            Acc z=v[m][i];
-            *reinterpret_cast<float2*>(dst)={z.x,z.y};
-            *reinterpret_cast<float2*>(dst+8LL*a.n_tok*a.n_split*512)={z.z,z.w};
+            Acc& z=v[i];
+            z.x*=ax; z.y*=ax; z.z*=az; z.w*=az;
         }
+        Frag prob=load(&b.prob[panel+(l&15)][(l/16)*8]);
+#pragma unroll
+        for (int i=0;i<4;++i) {
+            int row=l&15;
+            Frag f=load<true>(kv+row*576+sw(row,(w&7)*64+16*i+(l/16)*8));
+            mma(v[2*i],prob,f.x,f.y);
+            mma(v[2*i+1],prob,f.z,f.w);
+        }
+    }
+    long long md=((long long)(h0+h)*a.n_tok+t)*a.n_split+split;
+    if (!(l&15)) *reinterpret_cast<float2*>(a.pmd+2*md) = {mx,den};
+    long long idx=((long long)head*a.n_tok+t)*a.n_split+split;
+#pragma unroll
+    for (int i=0;i<8;++i) {
+        float* dst = a.part+512*idx+(w&7)*64+8*i+u;
+        Acc z=v[i];
+        *reinterpret_cast<float2*>(dst)={z.x,z.y};
+        *reinterpret_cast<float2*>(dst+8LL*a.n_tok*a.n_split*512)={z.z,z.w};
     }
 #endif
 }
@@ -332,7 +308,7 @@ inline bool launch(const Args& a, cudaStream_t stream, const uint8_t* tree_mask 
     auto fn = a.type == Cache::kQ8_0 ? partial<true> : partial<false>;
     if (cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,sizeof(Tile)) != cudaSuccess)
         throw std::runtime_error("Hy4 Flash MLA shared memory configuration failed");
-    fn<<<dim3(a.n_tok,a.n_head/32,a.n_split),256,sizeof(Tile),stream>>>(a,tree_mask,unit);
+    fn<<<dim3(a.n_tok,a.n_head/32,a.n_split),512,sizeof(Tile),stream>>>(a,tree_mask,unit);
     return true;
 }
 } // namespace strata::hy4_flash::flash86
