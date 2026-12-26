@@ -8220,6 +8220,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     }();
     if (token_capturing) {
         cudaGraph_t graph = nullptr;
+        if (wk.team && verify_capturing) wk.team->capture_status(stream);
         const cudaError_t ended = cudaStreamEndCapture(stream, &graph);
         const auto capture_end = std::chrono::steady_clock::now();
         token_capture_guard.active = false;
@@ -8433,7 +8434,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // rather than find the sequence half extended.
     if (wk.team && (!collecting_experts() || (g_layer_major->layer+1==n_blocks &&
         g_layer_major->state_offset+size_t(nt)*n_embd*hc==g_layer_major->state_bytes/sizeof(float)))) {
-        const auto s = wk.team->finish(verify_replay ? nt : 0);
+        const auto s = wk.team->finish(verify_replay ? nt : 0, verify_replay);
         if (time_replay)
             std::fprintf(stderr, "HY4_FLASH_EP_REPLAY pos=%d rows=%d device_ms=%.4f\n",
                          base_pos, nt, replay_ms);

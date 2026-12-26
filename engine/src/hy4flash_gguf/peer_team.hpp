@@ -83,8 +83,10 @@ public:
     virtual bool plan_sequence(const SequenceShape& shape) = 0;
     virtual void sequence(const AttentionTile& tile, const SequenceOutput& output, void* stream) = 0;
     virtual void index(const IndexTile& tile, void* stream) = 0;
-    // Count the rows of a resident whole-pass replay, which bypasses moe().
-    virtual Stats finish(int replay_rows = 0) = 0;
+    // Capture after the last join. Read status only after synchronizing the
+    // replay stream. Standalone callers keep the full per-rank drain.
+    virtual void capture_status(void* stream) = 0;
+    virtual Stats finish(int replay_rows = 0, bool captured_status = false) = 0;
 };
 
 }  // namespace strata::hy4_flash::peer

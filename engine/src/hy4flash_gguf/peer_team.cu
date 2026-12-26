@@ -202,6 +202,12 @@ __global__ void put_rows(float* dst, const float* src, int offset, int cols, int
 // existing graph fork after this launch orders the remote MMVQ readers,
 // including the first replay after a prompt of a different width.
 template<int R> struct ProjectionInputs { uint4* remote[R-1]; };
+template<int R> struct RankErrors { const unsigned* words[R]; };
+template<int R>
+__global__ void collect_status(RankErrors<R> ranks, unsigned* host) {
+    const unsigned i = threadIdx.x;
+    if (i < R) host[i] = *ranks.words[i];
+}
 // A query broadcast has room for its per-row and per-head metadata
 // behind the latent. Keep these small, heavily reread arrays local to
 // each shard, including when a captured verifier changes position.
@@ -294,6 +300,7 @@ template<int R> class Group final : public Team {
     // A smaller exchange may start while the previous split is retiring.
     // Keep packet banks and replay epochs independent across the layouts.
     Mailbox<R> box[R]{}, small_box[R]{};
+    unsigned *status_host{}, *status_dev{};
     int reported_heads = 0;
     std::pair<unsigned*, size_t> visible_slots{};
     bool reported_wo = false;
@@ -1274,6 +1281,11 @@ public:
         }
         const bool fallback = !std::all_of(layers.begin(), layers.end(), use_sm86);
         for (int g = 0; g < R; ++g) init_rank(g, stage[g], fallback);
+        if (!pool) {
+            select(0);
+            status_host = a[0].template alloc<unsigned>(R,true,true);
+            check(cudaHostGetDevicePointer(&status_dev,status_host,0),"EP replay status");
+        }
         const auto* parallel = std::getenv("STRATA_HY4_FLASH_EP_UPLOAD");
         if (parallel && std::atoi(parallel) && (std::accumulate(caps.begin(), caps.end(), 0) == experts ||
                                                 (ordered && std::atoi(parallel) == 2))) {
@@ -1897,7 +1909,25 @@ public:
         return true;
     }
 
-    Stats finish(int replay_rows) override {
+    void capture_status(void* stream) override {
+        if (!status_dev) return;
+        RankErrors<R> sources{};
+        for (int g=0; g<R; ++g) sources.words[g] = box[g].error;
+        collect_status<<<1,32,0,static_cast<cudaStream_t>(stream)>>>(sources,status_dev);
+        check(cudaPeekAtLastError(),"EP collect status");
+    }
+
+    Stats finish(int replay_rows, bool captured_status = false) override {
+        // The primary graph already waited for every producer and the
+        // caller waited for that graph. Keep all error bits, without R
+        // additional context switches and blocking one-word DMA calls.
+        if (captured_status && replay_rows && status_host) {
+            for (int g=0; g<R; ++g)
+                if (status_host[g]) throw std::runtime_error("EP collective failed on rank " +
+                    std::to_string(g) + ", bits " + std::to_string(status_host[g]));
+            stats.gpu_picks += replay_rows * picks * long(blocks.size());
+            return stats;
+        }
         Restore restore;
         for (int g = 0; g < R; ++g) {
             select(g);

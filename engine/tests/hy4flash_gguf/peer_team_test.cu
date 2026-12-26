@@ -429,6 +429,7 @@ int main() try {
         cudaGraphExec_t exec;
         check(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "EP capture");
         team->moe(1, dx, di, dr, dy, 8, s);
+        team->capture_status(s);
         check(cudaStreamEndCapture(s, &graph), "EP end");
         check(cudaGraphInstantiate(&exec, graph, 0), "EP instantiate");
         check(cudaGraphDestroy(graph), "EP graph destroy");
@@ -439,7 +440,7 @@ int main() try {
             check(cudaGraphLaunch(exec, s), "EP whole pass");
             check(cudaMemcpyAsync(output.data(), dy, bytes, cudaMemcpyDeviceToHost, s), "EP output");
             check(cudaStreamSynchronize(s), "EP whole pass sync");
-            const auto counts = team->finish(i ? 8 : 0);
+            const auto counts = team->finish(i ? 8 : 0,i != 0);
             if (counts.gpu_picks != stats.gpu_picks + (i+1)*8*picks || counts.cpu_picks)
                 throw std::runtime_error("EP replay counters");
             for (int j = 0; j < 8*dim; ++j)
