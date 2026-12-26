@@ -1729,7 +1729,7 @@ public:
         Restore restore;
         const auto& plan = sequences.at(x.block);
         if (!plan.ready || !x.qb || (!out.prepared && !x.latent) || x.pq || x.slots || x.n_kv < x.rows ||
-            x.n_kv > x.stride || x.rows%R || x.n_sel > x.max_sel || !out.hidden ||
+            (!x.ring && x.n_kv > x.stride) || x.rows%R || x.n_sel > x.max_sel || !out.hidden ||
             !out.gate || !out.wo || !out.result || (x.window && !x.ring))
             throw std::invalid_argument("EP sequence layout");
         const int h = x.heads, m = x.rows/R, ne = h*m;
