@@ -676,6 +676,19 @@ void test_large_scatter(const std::string& dir) {
         for (size_t i = 0; i < count; ++i)
             reverse_ok &= std::memcmp(expected.data()+i*width, out.data()+(ids.size()-1-i)*width, width) == 0;
         CHECK(reverse_ok);
+
+        // Fresh cache for a verify-sized batch. Exercise the eight-slot
+        // worker window, including a partial refill and non-page-aligned
+        // rows, and compare with the explicit pread cap.
+        p.close();
+        CHECK(p.open({desc}, width, opts, err));
+        if (!p.is_open()) break;
+        constexpr size_t window = 127;
+        std::fill(out.begin(), out.end(), 0);
+        CHECK(p.gather_raw(ids.data(), window, width, 43, out.data(), err));
+        CHECK(p.direct_stats()->reads == window);
+        CHECK(p.direct_stats()->bytes == 2 * window * 4096);
+        CHECK(std::equal(expected.begin(), expected.begin() + window * width, out.begin()));
     }
     std::remove(path.c_str());
 }

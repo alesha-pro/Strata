@@ -98,12 +98,12 @@ class EngramNvme {
             std::memcpy(dst + size_t(i) * stride + (from - at), buf + (from - lo), to - from);
         }
     }
-    bool batch_enabled = false;
+    bool batch_enabled = false, trace = false;
 #ifdef STRATA_ENGRAM_NATIVE_AIO
     // Linux native AIO needs no library. Small requests still use pread, as
     // does any unsubmitted suffix if the kernel cannot accept a full batch.
     struct Queue {
-        static constexpr int depth = 32;
+        static constexpr int depth = 64;
         struct alignas(page) Buffer { uint8_t bytes[page * burst]; };
         std::unique_ptr<Buffer[]> buffers;
         aio_context_t ctx = 0;
@@ -117,8 +117,8 @@ class EngramNvme {
         }
     };
     // Each worker maintains a rolling window over the sorted, coalesced
-    // page list. Refill after half a window instead of waiting for the
-    // longest read of every group. A slot belongs to the kernel until
+    // page list. Small verify reads share the list in groups of eight, so
+    // one worker cannot monopolize a table. A slot belongs to the kernel until
     // its completion is reaped, even on partial submission or error.
     void pump(Queue& q) {
         iocb cb[Queue::depth]{};
@@ -126,7 +126,8 @@ class EngramNvme {
         io_event events[Queue::depth];
         unsigned slots[Queue::depth];
         for (unsigned i = 0; i < Queue::depth; ++i) slots[i] = i;
-        size_t idle = Queue::depth;
+        const size_t window = reads.size() < 1024 ? 8 : Queue::depth;
+        size_t idle = window;
         bool exhausted = false;
         for (;;) {
             if (!exhausted && !failure.load(std::memory_order_relaxed)) {
@@ -150,10 +151,10 @@ class EngramNvme {
                     for (size_t i = sent; i < n; ++i)
                         execute(reads[first+i], q.buffers[slots[idle-1-i]].bytes);
                     idle -= sent;
-                    if (!sent && idle == Queue::depth) continue;
+                    if (!sent && idle == window) continue;
                 }
             }
-            const size_t busy = Queue::depth - idle;
+            const size_t busy = window - idle;
             if (!busy) return;
             const long count = ::syscall(SYS_io_getevents, q.ctx, std::min<size_t>(16, busy), busy, events, nullptr);
             if (count < 0 && errno == EINTR) continue;
@@ -194,7 +195,7 @@ class EngramNvme {
                     continue;
                 }
 #ifdef STRATA_ENGRAM_NATIVE_AIO
-                if (batch_enabled && reads.size() >= 1024 && q.init()) {
+                if (batch_enabled && reads.size() >= 48 && q.init()) {
                     pump(q);
                     break;
                 }
@@ -238,6 +239,8 @@ public:
             err = "Invalid or truncated Engram NVMe range";
             return false;
         }
+        const char* stats = std::getenv("STRATA_HY4_FLASH_ENGRAM_STATS");
+        trace = stats && std::atoi(stats);
         offset = d.offset;
         stride = d.row_bytes;
         rows = d.n_rows;
@@ -306,6 +309,7 @@ public:
         stats_.bytes += pages * page;
         failure = 0;
 
+        const auto started = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (reads.size() == 1) {
             alignas(page) uint8_t buffer[page * burst];
             execute(reads.front(), buffer);
@@ -321,6 +325,10 @@ public:
             err = "Engram NVMe read failed: " + std::string(std::strerror(failure.load()));
             return false;
         }
+        if (trace && reads.size() >= 1024)
+            std::fprintf(stderr, "HY41_ENGRAM_IO pages=%zu bytes=%zu reads=%zu read_ms=%.6f\n",
+                         size_t(pages), size_t(pages * page), reads.size(),
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-started).count());
         if (parts.size() > 8192) {
             // Partition by set. Each set has exactly one writer in this phase.
             // Keep the original order within a set, even for duplicate rows.
