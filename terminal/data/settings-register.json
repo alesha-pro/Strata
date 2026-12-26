@@ -16809,6 +16809,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY41_BATCH_WIDE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/serve_slots.inc",
+     "line": 251,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Allow up to 16 independent decode rows with fully resident peer experts and tensor parallelism off.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "160a4a1229",
+   "first_date": "2026-12-26",
+   "last_commit": "160a4a1229",
+   "last_date": "2026-12-26",
+   "since": null
+  },
+  {
    "name": "STRATA_HY41_COMPACT_MLA",
    "backends": [
     "cuda-hip"
@@ -17573,6 +17606,39 @@
    "since": null
   },
   {
+   "name": "STRATA_HY41_SESSION_DEVICE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/conversation_cache.cpp",
+     "line": 195,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Keep saved session images on the device when the cache budget permits.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "8acb74bff8",
+   "first_date": "2026-12-26",
+   "last_commit": "8acb74bff8",
+   "last_date": "2026-12-26",
+   "since": null
+  },
+  {
    "name": "STRATA_HY41_SESSION_SLOTS",
    "backends": [
     "cuda-hip"
@@ -17639,6 +17705,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY41_SLOT_TIMING",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/serve_slots.inc",
+     "line": 259,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Record elapsed CUDA time for each batch of resident decode slots.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "160a4a1229",
+   "first_date": "2026-12-26",
+   "last_commit": "160a4a1229",
+   "last_date": "2026-12-26",
+   "since": null
+  },
+  {
    "name": "STRATA_HY41_TP_HEAD",
    "backends": [
     "cuda-hip"
@@ -17700,6 +17799,45 @@
    "note": "Write teacher-forced top-16 selections and normalized FP16 router inputs to an empty directory.",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY41_TTFT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/serve.cpp",
+     "line": 280,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/conversation_cache.cpp",
+     "line": 222,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Trace token request latency through the session lookup and first emitted token.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "8acb74bff8",
+   "first_date": "2026-12-26",
+   "last_commit": "8acb74bff8",
+   "last_date": "2026-12-26",
+   "since": null
   },
   {
    "name": "STRATA_HY4_CPU_SPIN_US",
