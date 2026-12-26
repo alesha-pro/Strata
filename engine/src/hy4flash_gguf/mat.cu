@@ -6,6 +6,7 @@
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #ifdef STRATA_HY41_SM86_MOE
 #include "own/dfly_q8.cuh"
+#include "pgemm/sm86_window.cuh"
 #endif
 #include "pgemm/dense_gemm.hpp"
 #include "pgemm/prompt_gemm.hpp"
@@ -530,6 +531,16 @@ void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int6
             case 8192: return sm86::draft::window<8192>(T, w, x.q8, y, n_out, stream);
             default: throw std::invalid_argument("invalid DFly2.1 packed width");
         }
+    }
+    // Compact MLA already joins QA and KVA. Reuse their activation
+    // layout for QB, the gate and WO without crossing the GEMM cutoff.
+    if (T >= 1 && T <= 8 && T <= gemm_t() && x.q8 && compact_projections(T) &&
+        (site == kSiteAttnGate || site == kSiteWO || site == kSiteQB) &&
+        (ggml_type == 12 || ggml_type == 14) &&
+        (n_in == 1024 || n_in == 3072 || n_in == 8192 || n_in == 16384) &&
+        (n_out == 3072 || n_out == 8192 || n_out == 16384) &&
+        !(reinterpret_cast<uintptr_t>(w) % 16) && !(reinterpret_cast<uintptr_t>(x.q8) % 16)) {
+        return sm86::window::apply(ggml_type, w, x.q8, y, int(n_in), int(n_out), T, stream);
     }
 #endif
     if (decode_equivalent && T>1 && T<=8 && ggml_type!=30 && ggml_type!=0) {
