@@ -378,6 +378,22 @@ int main() try {
         }
         check(cudaGraphExecDestroy(exec), "EP exec destroy");
         std::puts("resident whole-pass replay T=8 passed");
+        for (int rows : {9,10,15,16}) {
+            std::vector<float> independent(rows*dim);
+            team->moe(1,dx,di,dr,dy,8,s);
+            team->moe(1,dx+8*dim,di+8*picks,dr+8*picks,dy+8*dim,rows-8,s);
+            check(cudaMemcpyAsync(independent.data(),dy,rows*dim*4,cudaMemcpyDeviceToHost,s),"EP separate windows");
+            check(cudaMemsetAsync(dy,0xff,rows*dim*4,s),"EP poison ragged");
+            {
+                Team::RaggedPass batch(team.get(),rows);
+                team->moe(1,dx,di,dr,dy,rows,s);
+            }
+            check(cudaMemcpyAsync(output.data(),dy,rows*dim*4,cudaMemcpyDeviceToHost,s),"EP ragged");
+            check(cudaStreamSynchronize(s),"EP ragged join");
+            if (std::memcmp(output.data(),independent.data(),rows*dim*4))
+                throw std::runtime_error("ragged peer windows changed output");
+        }
+        std::puts("resident ragged T=9,10,15,16 exact");
         const auto* root = std::getenv("STRATA_HY4_FLASH_EP_ROOT");
         if (root && (std::atoi(root) >= 2 && std::atoi(root) <= 4) && !(ordered && std::atoi(ordered))) {
             for (int rows : {7,5,1,4,6,3,2,8}) {

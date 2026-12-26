@@ -30,15 +30,19 @@ constexpr int prompt_boundary(int shared, int pool, int tile) {
 }
 
 // Mode 3 runs complete bulk tiles, followed by independent groups of
-// four verifier columns. The source and target must agree on whether
+// four verifier columns, paired when a full eight-row verify fits.
+// The source and target must agree on whether
 // each reused row was part of a bulk tile or of the exact tail.
 constexpr int prompt_batch(int mode, int chunk, int remaining) {
-    return mode == 3 && chunk > 4 && (remaining < chunk || chunk%4) ? 4 : chunk;
+    if (mode != 3 || chunk <= 4 || (remaining >= chunk && chunk%4 == 0)) return chunk;
+    return chunk >= 512 && chunk%4 == 0 && remaining >= 8 ? 8 : 4;
 }
 constexpr int prompt_passes(int mode, int chunk, int remaining) {
     const int full = mode == 3 && chunk%4 ? 0 : remaining/chunk;
     const int tail = remaining-full*chunk;
     const int width = prompt_batch(mode,chunk,tail);
+    if (mode == 3 && width == 8 && chunk >= 512)
+        return full + tail/8 + (tail%8+3)/4;
     return full + (tail+width-1)/width;
 }
 constexpr int saved_rows(int prompt, int written, int chunk) {

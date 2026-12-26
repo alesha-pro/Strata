@@ -44,7 +44,24 @@ struct Stats {
 };
 
 class Team {
+    int ragged_rows_ = 0;
+protected:
+    bool ragged_window(int rows) const { return rows == ragged_rows_; }
 public:
+    // A layer's MoE callback receives a row count but carries no slot
+    // metadata. Only an explicitly bound decode pass can opt into splitting.
+    class RaggedPass {
+        Team* team;
+        int previous;
+    public:
+        RaggedPass(Team* t, int rows) : team(t && rows > 8 && rows <= 16 ? t : nullptr),
+            previous(team ? team->ragged_rows_ : 0) {
+            if (team) team->ragged_rows_ = rows;
+        }
+        ~RaggedPass() { if (team) team->ragged_rows_ = previous; }
+        RaggedPass(const RaggedPass&) = delete;
+        RaggedPass& operator=(const RaggedPass&) = delete;
+    };
     // Set up once per model. No CUDA work on the default path.
     static std::unique_ptr<Team> create(int ranks, const std::vector<Layer>& layers, size_t primary_budget,
                                         std::array<size_t,4> dense_bytes = {}, int chunk = 2048,

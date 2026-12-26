@@ -5069,6 +5069,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         return false;
     }
     const int nt = (int) tokens.size();
+    peer::Team::RaggedPass ragged_peers(opt.ragged ? wk.team.get() : nullptr, nt);
     profile::Pass profile_pass(nt);
     if (nt <= 0) {
         err = "forward_prefill: no tokens";
@@ -5700,11 +5701,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                         po.scales_host = opt.engram_scales;
                         po.scales_rows = (uint64_t) g.engram_total_rows;
                     }
-                    static const bool prefetch_off = [] {
-                        const char* v = std::getenv("STRATA_HY4_FLASH_ENGRAM_PREFETCH");
-                        return v != nullptr && std::atoi(v) == 0;
-                    }();
-                    po.prefetch = (pm == EngramProviderMode::Ram || pm == EngramProviderMode::AsyncRam) && !prefetch_off;
+                    // A resident EP pass reads just the routed rows. Populating
+                    // the entire mapped table here stalls the first short turn.
+                    const char* prefetch = std::getenv("STRATA_HY4_FLASH_ENGRAM_PREFETCH");
+                    po.prefetch = (pm == EngramProviderMode::Ram || pm == EngramProviderMode::AsyncRam) &&
+                                  (prefetch ? std::atoi(prefetch) != 0 : !wk.team);
                     std::unique_ptr<EngramRowProvider> p(new EngramRowProvider);
                     if (!p->open({tf}, head_dim, po, e)) {
                         e = "EngramRowProvider: " + e;
@@ -8558,7 +8559,8 @@ bool forward_prefill(const std::string& gguf_path, const Geometry& g, const std:
         };
         bool ok;
         if (opt.dense && opt.dense->peer_ranks && opt.cache && !opt.exact_columns &&
-            peer::canonical_prompt() >= 2 && tokens.size() > 1 && tokens.size() <= 4 &&
+            peer::canonical_prompt() >= 2 && tokens.size() > 1 &&
+            tokens.size() <= (peer::canonical_prompt() == 3 ? 8u : 4u) &&
             !opt.picture && !opt.teacher_state && !opt.host_reference) {
             auto canonical = opt;
             canonical.exact_columns = true;

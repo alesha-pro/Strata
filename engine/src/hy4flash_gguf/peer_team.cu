@@ -1316,6 +1316,13 @@ public:
 
     void moe(int block, const float* x, const int32_t* ids, const float* weights, float* latent,
              int rows, void* stream, const float* hidden) override {
+        // Keep the posted packet, live-slot bookkeeping and CPU fallbacks
+        // within their original bounds. No per-rank state is widened.
+        if (rows > 8 && ragged_window(rows)) {
+            moe(block,x,ids,weights,latent,8,stream,nullptr);
+            moe(block,x+8*dim,ids+8*picks,weights+8*picks,latent+8*dim,rows-8,stream,nullptr);
+            return;
+        }
         Restore restore;
         auto& b = blocks.at(block);
         // A normal forward pass drains once at its end. Standalone layer
