@@ -7,13 +7,51 @@ struct TreeProposal {
     float confidence;
 };
 
+// The graph owns no capture-row pointer. Refresh this descriptor on each
+// replay, including the first proposal after parking or rollback.
+struct DraftSource {
+    int base;
+    const float* hidden;
+    const int32_t* sel[5];
+};
+
+struct DraftHost {
+    DraftSource source;
+    TreeProposal proposal[7];
+    TreeCommit verdict;
+    int stop[32];
+};
+
 struct TreeScratch {
+    DraftSource source;
     DflyTree tree;
     TreeProposal proposal[7];
     PickPart parts[8 * 64];
     int pred[8], stop[32];
     TreeCommit verdict;
 };
+
+__global__ void prepare_draft_k(const DraftSource* src, int* pos, int* pq, int heads, int rows,
+                                float* hidden, int n, int* sel, int count, int stride) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < rows) {
+        pos[i] = src->base + i;
+        pq[i] = src->base + i + 1;
+    }
+    if (i < rows * heads) pq[rows + i] = i / rows;
+    if (i < n) hidden[i] = src->hidden[i];
+    if (i < 5 * count) {
+        const int layer = i / count, j = i % count;
+        sel[layer * stride + j] = src->sel[layer][j];
+    }
+}
+
+__global__ void linear_packet_k(const int* ids, const float* confidence, const uint32_t* flags,
+                                int blocks, TreeProposal* out) {
+    const int j = blockIdx.x;
+    const bool bad = __any_sync(0xffffffff, threadIdx.x < blocks && flags[j * blocks + threadIdx.x]);
+    if (!threadIdx.x) out[j] = {{}, bad ? -1 : ids[j], confidence[j]};
+}
 
 __global__ void alternatives_k(const float* logits, const int* best, int vocab, const float* confidence,
                                const uint32_t* flags, int blocks, TreeProposal* out) {

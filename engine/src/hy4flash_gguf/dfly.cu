@@ -51,6 +51,18 @@ __global__ void gate_add_k(float* x, const float* d, const float* g, int n) {
         x[i] = __fadd_rn(x[i], __fmul_rn(d[i], g[i]));
 }
 
+// One grid initializes every schema-2 slot. Avoid a chain of small copy
+// nodes and retain the two-rounding gate arithmetic of gate_add_k.
+__global__ void init_slots_k(float* x, const float* anchor, const float* mask, const float* delta,
+                             const float* g0, const float* g1, const float* g2, int n) {
+    const int j = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float h = j ? mask[i] : anchor[i];
+    const float* gate = j == 0 ? g0 : j == 1 ? g1 : g2;
+    x[j * n + i] = j < 3 ? __fadd_rn(h, __fmul_rn(delta[i], gate[i])) : h;
+}
+
 __global__ void iota_k(int32_t* p, int n) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) p[i] = i;
 }
@@ -222,7 +234,12 @@ struct DflyDrafter::Impl {
         cudaGraphExec_t exec = nullptr;
         int selections = -1;
     };
-    ProposalGraph graphs[kRows][2]{};
+    // Separate linear and tree packets. A dense draft within the recent
+    // ring must not capture mapped host reads for a 256K reservation.
+    ProposalGraph graphs[kRows][3][2]{};
+    DraftHost* host = nullptr;
+    cudaEvent_t committed = nullptr;
+    int prepared_anchor = -1;
     float* source_hidden = nullptr;
     int32_t* source_sel = nullptr;
     bool pq_ok = false;                           // the attention takes every query in one call a stage
@@ -249,7 +266,7 @@ struct DflyDrafter::Impl {
     ~Impl() { release_binding(); if (arena) cudaFree(arena); }
 
     void invalidate_graphs() {
-        for (auto& pair : graphs) for (auto& g : pair) {
+        for (auto& widths : graphs) for (auto& pair : widths) for (auto& g : pair) {
             if (g.exec) cudaGraphExecDestroy(g.exec);
             g = {};
         }
@@ -259,6 +276,9 @@ struct DflyDrafter::Impl {
         head_screen.release();
         if (stream) { cudaStreamSynchronize(stream); cudaStreamDestroy(stream); stream = nullptr; }
         invalidate_graphs();
+        if (host) { cudaFreeHost(host); host = nullptr; }
+        if (committed) { cudaEventDestroy(committed); committed = nullptr; }
+        prepared_anchor = -1;
         if (scratch) { cudaFree(scratch); scratch = nullptr; }
 #ifdef STRATA_HY41_SM86_MOE
         head = {};
@@ -682,6 +702,9 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         return false;
     }
     try {
+        if (m.v21 && (cudaMallocHost(&m.host, sizeof(DraftHost)) != cudaSuccess ||
+                      cudaEventCreateWithFlags(&m.committed, cudaEventDisableTiming) != cudaSuccess))
+            throw std::runtime_error("cannot allocate the DFly mailbox");
         iota_k<<<blocks_for(m.max_tokens), kThreads, 0, m.stream>>>(m.d_kv_pos, m.max_tokens);
         if (cudaMemsetAsync(m.arg_sc, 0, (std::size_t) kernels::argmax_rows_scratch_bytes(1), m.stream) != cudaSuccess)
             throw std::runtime_error("the argmax scratch did not clear");
@@ -772,7 +795,8 @@ bool DflyDrafter::commit_tree(const float* logits, int excluded, const std::vect
     const int selected = cap.engaged ? int(cap.sel.size()) : 0;
     for (int i = 0; i < selected; ++i) ip.sel[i] = (int32_t*)cap.sel[i];
 
-    if (n_stop && cudaMemcpyAsync(s->stop, stop->data(), n_stop * sizeof(int32_t),
+    if (n_stop) std::copy_n(stop->data(), n_stop, p_->host->stop);
+    if (n_stop && cudaMemcpyAsync(s->stop, p_->host->stop, n_stop * sizeof(int32_t),
                                   cudaMemcpyHostToDevice, stream) != cudaSuccess) {
         err = "dfly tree: stop upload failed";
         return false;
@@ -781,12 +805,27 @@ bool DflyDrafter::commit_tree(const float* logits, int excluded, const std::vect
     tree_walk_k<<<1, 1, 0, stream>>>(s, n_stop);
     tree_kv_k<<<cache.n_blocks, 256, 0, stream>>>(s, kv);
     tree_index_k<<<idx.n_layers + 1 + selected, 256, 0, stream>>>(s, ip);
-    const cudaError_t copy = cudaMemcpyAsync(&verdict, &s->verdict, sizeof(verdict), cudaMemcpyDeviceToHost, stream);
-    if (cudaStreamSynchronize(stream) != cudaSuccess || copy != cudaSuccess || cudaGetLastError() != cudaSuccess ||
-        verdict.stop < 0 || verdict.accepted < 0 || verdict.accepted >= n || !(verdict.path & 1)) {
+    // The host needs the verdict to emit tokens and handle cancellation.
+    // Keep all mutable KV/index writes before the fence. Only immutable E
+    // and private draft scratch are touched by the overlapped work after it.
+    const auto copy = cudaMemcpyAsync(&p_->host->verdict, &s->verdict, sizeof(verdict), cudaMemcpyDeviceToHost, stream);
+    const auto fence = cudaEventRecord(p_->committed, stream);
+    row_by_id_k<<<blocks_for(p_->emb_row_bytes), kThreads, 0, stream>>>(
+        (const uint8_t*)p_->tw.token_embd, p_->emb_row_bytes, &s->verdict.bonus, p_->vocab, p_->emb_row);
+    own::dequant_f32(p_->tw.token_embd_type, p_->emb_row, 0, 1, p_->n_embd, p_->e0, stream);
+    p_->prepared_anchor = -1;
+    if (copy != cudaSuccess || fence != cudaSuccess || cudaEventSynchronize(p_->committed) != cudaSuccess ||
+        cudaGetLastError() != cudaSuccess) {
+        cudaStreamSynchronize(stream);
+        err = "dfly tree: device commit failed";
+        return false;
+    }
+    verdict = p_->host->verdict;
+    if (verdict.stop < 0 || verdict.accepted < 0 || verdict.accepted >= n || !(verdict.path & 1)) {
         err = "dfly tree: device commit failed or nonfinite target row";
         return false;
     }
+    p_->prepared_anchor = verdict.bonus;
     cap.n_rows = verdict.accepted + 1;
     cap.win_rows = base % idx.kpool + cap.n_rows;
     cache.len = idx.valid_pos = base + cap.n_rows;
@@ -881,48 +920,58 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
 
     // A non-sticky error left by an earlier, unrelated call must not be read as this round's failure below.
     (void) cudaGetLastError();
-    for (int j = 0; j < w; ++j) host_pos[(std::size_t) j] = a + j;
-    check(cudaMemcpyAsync(d_pos, host_pos.data(), (std::size_t) w * 4, cudaMemcpyHostToDevice, s), "positions");
-    // Each query's key count (its own position + 1) and the group -> head map, for the one-call attention.
-    MlaPerQuery pq{};
-    if (pq_ok) {
-        for (int j = 0; j < w; ++j) host_pq[(std::size_t) j] = a + j + 1;
-        for (int x = 0; x < n_head * w; ++x) host_pq[(std::size_t) (w + x)] = x / w;
-        check(cudaMemcpyAsync(d_pq, host_pq.data(), (std::size_t) (w + n_head * w) * 4, cudaMemcpyHostToDevice, s),
-              "per-query counts");
-        pq.n_kv = d_pq;
-        pq.head_of = d_pq + w;
-    }
-
-    // Copy the changing capture row before launching the graph. Neither the
-    // selected row nor its owner is stable across a rollback or a new turn.
     const char* option = std::getenv("STRATA_HY4_FLASH_DFLY_PROPOSAL_GRAPH");
     const bool graph = v21 && option && std::atoi(option) != 0;
     if (graph && !pq_ok) throw std::runtime_error("DFly proposal graph needs per-query attention");
     const int selections = ctx.engaged ? ctx.n_sel : 0;
-    if (graph) {
-        check(cudaMemcpyAsync(source_hidden, ctx.hidden, n * sizeof(float), cudaMemcpyDeviceToDevice, s), "hidden");
-        if (ctx.engaged) for (int i = 0; i < 5; ++i)
-            check(cudaMemcpyAsync(source_sel + i * max_sel, ctx.sel[i], selections * sizeof(int32_t),
-                                  cudaMemcpyDeviceToDevice, s), "selection");
+    const bool recent = !ctx.engaged && a + w <= cache->dsa_recent_slots;
+    MlaPerQuery pq{};
+    if (pq_ok) {
+        pq.n_kv = d_pq;
+        pq.head_of = d_pq + w;
     }
-    own::dequant_f32(tw.token_embd_type, tw.token_embd, anchor, 1, n, e0, s);
+    if (graph) {
+        host->source.base = a;
+        host->source.hidden = ctx.hidden;
+        std::copy_n(ctx.sel.data(), 5, host->source.sel);
+    } else {
+        for (int j = 0; j < w; ++j) host_pos[j] = a + j;
+        check(cudaMemcpyAsync(d_pos, host_pos.data(), w * 4, cudaMemcpyHostToDevice, s), "positions");
+        if (pq_ok) {
+            for (int j = 0; j < w; ++j) host_pq[j] = a + j + 1;
+            for (int x = 0; x < n_head * w; ++x) host_pq[w + x] = x / w;
+            check(cudaMemcpyAsync(d_pq, host_pq.data(), (w + n_head * w) * 4, cudaMemcpyHostToDevice, s),
+                  "per-query counts");
+        }
+    }
+    if (prepared_anchor != anchor)
+        own::dequant_f32(tw.token_embd_type, tw.token_embd, anchor, 1, n, e0, s);
+    prepared_anchor = -1;
     auto enqueue = [&] {
+        if (graph) {
+            check(cudaMemcpyAsync(&tree_scratch->source, &host->source, sizeof(DraftSource),
+                                  cudaMemcpyHostToDevice, s), "proposal source");
+            const int extent = std::max({n, w * n_head, 5 * selections});
+            prepare_draft_k<<<blocks_for(extent), kThreads, 0, s>>>(
+                &tree_scratch->source, d_pos, d_pq, n_head, w, source_hidden, n, source_sel, selections, max_sel);
+        }
         // ---- x = E([anchor, MASK ...]); fuse the same projection through each trained gate
-        check(cudaMemcpyAsync(x, e0, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "embedding");
-        for (int j = 1; j < w; ++j)
-            check(cudaMemcpyAsync(x + (std::size_t) j * n, emask, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s),
-                  "mask embedding");
         pair(e0, F(G_F_ENORM), graph ? source_hidden : ctx.hidden, F(G_F_HNORM), f_in, f_q8);
 #ifdef STRATA_HY41_SM86_MOE
         if (packed) sm86::draft::apply<6144>(glob[G_F_EH].p, f_q8, f_delta, n, s);
         else
 #endif
         own::mmvq(glob[G_F_EH].type, glob[G_F_EH].p, f_q8, f_delta, 2 * n, n, 1, s);
-        gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x, f_delta, F(G_F_GATE), n);
-
-        if (v21 && w > 1) gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x + n, f_delta, F(G_GATE1), n);
-        if (v21 && w > 2) gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x + 2 * n, f_delta, F(G_GATE2), n);
+        if (v21) {
+            init_slots_k<<<dim3(blocks_for(n), w), kThreads, 0, s>>>(
+                x, e0, emask, f_delta, F(G_F_GATE), F(G_GATE1), F(G_GATE2), n);
+        } else {
+            check(cudaMemcpyAsync(x, e0, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "embedding");
+            for (int j = 1; j < w; ++j)
+                check(cudaMemcpyAsync(x + (std::size_t) j * n, emask, (std::size_t) n * 4,
+                                      cudaMemcpyDeviceToDevice, s), "mask embedding");
+            gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x, f_delta, F(G_F_GATE), n);
+        }
 
         // ---- five layers
         const float kq_scale = 1.0f / std::sqrt((float) qk);
@@ -954,7 +1003,8 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
             KvAttnView kv_view{};
             // A captured graph must not freeze the first request's context length.
             // d_pq holds absolute end positions, refreshed on every replay.
-            const int end = graph ? max_tokens : a + w;
+            const int end = graph ? (recent ? std::min(max_tokens, cache->dsa_recent_slots) : max_tokens)
+                                  : a + w;
             const int32_t* live_end = graph ? d_pq + w - 1 : nullptr;
             if (!kv_cache_prepare_attn(*cache, blk, w, end, live_end,
                                        ctx.engaged ? d_sel : nullptr, width, kv_view, e, s))
@@ -1104,6 +1154,16 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                 own::dequant_f32(tw.token_embd_type, emb_row, 0, 1, n, eprev, s);
             }
         }
+        if (tree_on)
+            alternatives_k<<<k, 256, 0, s>>>(logits, d_ids, vocab, conf, d_flags, kernels::kNonfiniteBlocks,
+                                              tree_scratch->proposal);
+        else if (graph) {
+            static_assert(kernels::kNonfiniteBlocks <= 32);
+            linear_packet_k<<<k, 32, 0, s>>>(d_ids, conf, d_flags, kernels::kNonfiniteBlocks, tree_scratch->proposal);
+        }
+        if (tree_on || graph)
+            check(cudaMemcpyAsync(host->proposal, tree_scratch->proposal, k * sizeof(TreeProposal),
+                                  cudaMemcpyDeviceToHost, s), "proposal copy");
     };
     profile::Pass profile_pass(k);
     const char* proposal_mode = "eager";
@@ -1111,7 +1171,7 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
     if (!graph) {
         enqueue();
     } else {
-        auto& entry = graphs[k][ctx.engaged ? 1 : 0];
+        auto& entry = graphs[k][ctx.engaged ? 1 : recent ? 2 : 0][tree_on];
         proposal_mode = "replay";
         if (!entry.exec || entry.selections != selections) {
             proposal_mode = "capture_launch";
@@ -1142,13 +1202,7 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
     if (head.shadow)
         check(cudaMemcpyAsync(exact_ids.data(), head.reference, k * sizeof(int), cudaMemcpyDeviceToHost, s), "audit copy");
 #endif
-    TreeProposal packet[DflyDrafter::kMaxK];
-    if (tree_on) {
-        alternatives_k<<<k, 256, 0, s>>>(logits, d_ids, vocab, conf, d_flags, kernels::kNonfiniteBlocks,
-                                            tree_scratch->proposal);
-        check(cudaMemcpyAsync(packet, tree_scratch->proposal, k * sizeof(TreeProposal),
-                              cudaMemcpyDeviceToHost, s), "proposal copy");
-    } else {
+    if (!tree_on && !graph) {
         check(cudaMemcpyAsync(host_ids.data(), d_ids, (std::size_t) k * 4, cudaMemcpyDeviceToHost, s), "draft copy");
         check(cudaMemcpyAsync(host_flags.data(), d_flags, (std::size_t) k * kernels::kNonfiniteBlocks * 4,
                               cudaMemcpyDeviceToHost, s), "flag copy");
@@ -1158,7 +1212,8 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         err = "dfly propose: the device failed at the end of the round";
         return DflyResult::restart_worker;
     }
-    if (tree_on) {
+    if (tree_on || graph) {
+        const auto* packet = host->proposal;
         for (int i = 0; i < k; ++i) {
             host_ids[i] = packet[i].id;
             host_alt[i] = packet[i].alt;
@@ -1174,7 +1229,7 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
 #endif
     for (int j = 1; j <= k; ++j) {
         bool bad = host_ids[(std::size_t) (j - 1)] < 0 || host_ids[(std::size_t) (j - 1)] >= vocab;
-        for (int b = 0; !tree_on && b < kernels::kNonfiniteBlocks; ++b)
+        for (int b = 0; !tree_on && !graph && b < kernels::kNonfiniteBlocks; ++b)
             bad = bad || host_flags[(std::size_t) (j - 1) * kernels::kNonfiniteBlocks + b] != 0;
         if (bad) {
             err = "dfly propose: slot " + std::to_string(j) + " has non-finite logits";
