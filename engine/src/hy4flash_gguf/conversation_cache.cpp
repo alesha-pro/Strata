@@ -227,8 +227,17 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
                               const std::vector<int32_t>& prompt, bool keep_turn) {
     const int group = std::max(1, s.g->idx_key_dim > 0 ? s.g->idx_kpool : 1);
     const int tile = peer::canonical_prompt() ? prefill_chunk_max() : group;
-    auto aligned = [group, tile](int n) { return peer::prompt_boundary(n, group, tile); };
     const int available = std::min(int(live.size()), s.cache->len);
+    auto aligned = [&](int n) {
+        if (peer::canonical_prompt() == 3)
+            return peer::reusable_rows(n,available,available,group,tile);
+        return peer::prompt_boundary(n, group, tile);
+    };
+    auto compatible = [&](int shared, int source) {
+        if (peer::canonical_prompt() == 3)
+            return peer::reusable_rows(shared,source,int(prompt.size()),group,tile);
+        return aligned(shared);
+    };
     const int common = shared_prefix(live, prompt, available);
     const int last = int(prompt.size()) - 1; // replay last prompt token for logits
     // The verifier may have written rejected rows past the committed end.
@@ -237,7 +246,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
     if (!available) first_reusable_ = 0;
     else if (s.cache->swa_ring_cap)
         first_reusable_ = std::max(first_reusable_, written - s.cache->swa_ring_cap + s.cache->swa_window);
-    int best = aligned(std::min(common, last));
+    int best = compatible(std::min(common, last),available);
     if (best < first_reusable_) best = 0;
     auto resume_live = [&] {
         if (!best) first_reusable_ = 0;
@@ -260,7 +269,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
         for (auto& slot : pool.slots) {
             if (!lru || slot.ids.empty() || (!lru->ids.empty() && slot.age < lru->age)) lru = &slot;
             if (slot.ids.empty() || (best >= 64 && hash != slot.hash)) continue;
-            const int n = aligned(shared_prefix(slot.ids, prompt, last));
+            const int n = compatible(shared_prefix(slot.ids, prompt, last), int(slot.ids.size()));
             if (n > best && n >= slot.first) {
                 best = n;
                 donor = &slot;
@@ -332,7 +341,9 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
         checked(cudaStreamSynchronize(pool.save));
         checked(cudaStreamSynchronize(pool.stream));
         if (!donor && !slot.ids.empty()) ++evictions_;
-        slot.ids.assign(live.begin(), live.begin() + (capture ? valid : 0));
+        // A hybrid tail is reusable only through its last complete group.
+        const int saved = peer::canonical_prompt() == 3 ? capture : (capture ? valid : 0);
+        slot.ids.assign(live.begin(), live.begin() + saved);
         slot.hash = Pinned::key(slot.ids);
         slot.first = first_reusable_;
         slot.age = ++pool.age;
@@ -353,7 +364,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
 
     auto donor = entries_.end();
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-        const int n = aligned(shared_prefix(it->ids, prompt, last));
+        const int n = compatible(shared_prefix(it->ids, prompt, last),int(it->ids.size()));
         if (n < it->first_reusable) continue;
         if (n > best) {
             best = n;

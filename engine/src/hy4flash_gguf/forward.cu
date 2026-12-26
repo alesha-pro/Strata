@@ -3770,13 +3770,13 @@ int prefill_compute_chunk() {
     if(g_auto_chunk>0)return g_auto_chunk;
     const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_CHUNK");
     const int rows = v && std::atoi(v) > 0 ? std::atoi(v) : ((expert_major_on() || smart::enabled()) ? 2048 : 512);
-    return peer::canonical_prompt() ? std::min(rows, peer::canonical_rows(peer::canonical_prompt())) : rows;
+    return peer::fixed_tiles() ? std::min(rows, peer::canonical_rows(peer::canonical_prompt())) : rows;
 }
 
 int prefill_chunk_max() {
     if(auto_chunk_on())return auto_chunk_cap();
     const int chunk=prefill_compute_chunk();
-    if(!layer_major_on() || peer::canonical_prompt())return chunk;
+    if(!layer_major_on() || peer::fixed_tiles())return chunk;
     const char* v=std::getenv("STRATA_HY4_FLASH_PREFILL_SUPERCHUNK");
     const int cap=v?std::atoi(v):(expert_major_on()?32768:8192);
     if (expert_major_on()) return std::min(65536, std::max(chunk, cap));
@@ -4502,7 +4502,7 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
         work += mat_ctx_plan_bytes(ct, widest, elems);
         std::fprintf(stderr, "HY4_FLASH_EP_WORKSPACE chunk=%d context=%d bytes=%zu\n", ct, ctx, work);
         try {
-            const int expert_rows = expert_major_on() && !peer::canonical_prompt() ?
+            const int expert_rows = expert_major_on() && !peer::fixed_tiles() ?
                 std::min(ctx, prefill_chunk_max()) : ct;
             auto team = peer::Team::create(ranks, layers, opt.expert_vram_bytes, reserve, expert_rows, work);
             const auto stats = team->finish();
@@ -8544,7 +8544,7 @@ bool forward_prefill(const std::string& gguf_path, const Geometry& g, const std:
         };
         bool ok;
         if (opt.dense && opt.dense->peer_ranks && opt.cache && !opt.exact_columns &&
-            peer::canonical_prompt() == 2 && tokens.size() > 1 && tokens.size() <= 4 &&
+            peer::canonical_prompt() >= 2 && tokens.size() > 1 && tokens.size() <= 4 &&
             !opt.picture && !opt.teacher_state && !opt.host_reference) {
             auto canonical = opt;
             canonical.exact_columns = true;

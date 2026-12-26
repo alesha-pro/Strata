@@ -1,5 +1,6 @@
 // src/hy4flash_gguf/dfly_loop.cpp - the one Dfly request loop. See include/strata/hy4flash_gguf/dfly_loop.hpp.
 #include "strata/hy4flash_gguf/dfly_loop.hpp"
+#include "peer_prompt.hpp"
 
 #include "strata/hy4flash_gguf/dfly_suffix.hpp"
 #include "strata/hy4flash_gguf/geometry.hpp"
@@ -206,9 +207,11 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     ForwardOptions prompt_options=fo;
     const int chunk=prefill_prompt_chunk(g,prompt_options,N-reuse);
     int done = reuse;
-    while (N - done > chunk) {
+    while (done < N) {
+        const int rows = peer::prompt_batch(peer::canonical_prompt(),chunk,N-done);
+        if (N-done <= rows) break;
         if (req.should_stop && req.should_stop()) return DflyFinish::cancel;   // the cache holds [0, done)
-        const std::vector<int32_t> part(prompt.begin() + done, prompt.begin() + done + chunk);
+        const std::vector<int32_t> part(prompt.begin() + done, prompt.begin() + done + rows);
         ForwardOptions co = prompt_options;
         co.history = &history;
         co.want_logits = false;
@@ -216,7 +219,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         co.dfly = nullptr;
         co.exact_columns = false;
         if (!forward_prefill(gguf, g, pack, part, lg, err, co)) return fail("dfly: prompt chunk at " + std::to_string(done) + ": " + err);
-        done += chunk;
+        done += rows;
         if (req.on_prompt_chunk) req.on_prompt_chunk(done, N);
     }
     if (req.should_stop && req.should_stop()) return DflyFinish::cancel;   // before any output, as the plain loops

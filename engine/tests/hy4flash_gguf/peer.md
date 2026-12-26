@@ -168,6 +168,12 @@ to zero to return to ordinary EP.
 - STRATA_HY4_FLASH_EP_CANONICAL=1 caps tiles at 128 and permits reuse only
   through a complete prompt tile. Mode 2 caps tiles at four, uses the
   verifier's per-query visibility and permits reuse of generated rows.
+  Mode 3 runs complete prefill chunks (superchunks for expert-major
+  prompts) at the configured width and processes the remaining tokens
+  in groups of four. Generated rows from that tail can be reused until
+  a new prompt would turn the tail into a full chunk. At that boundary
+  the server recomputes the changed chunk from its first token. Short
+  prompts and a long final remainder can take substantially longer.
   These are correctness diagnostics. Check both the restored token count and
   the complete output against a fresh request with identical input IDs.
 

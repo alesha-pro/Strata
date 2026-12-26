@@ -556,7 +556,8 @@ int serve_loop(const ServeState& s) {
                                      cost.total_ms / (cost.eager + cost.captures + cost.replays));
                 }
                 const auto fresh = ids.size() - reuse;
-                prompt_cost.record(before_prompt, before_decode, fresh, (fresh+chunk-1)/chunk, st.prefill_ms);
+                prompt_cost.record(before_prompt, before_decode, fresh,
+                                   peer::prompt_passes(peer::canonical_prompt(),chunk,int(fresh)), st.prefill_ms);
                 const auto steps = st.rounds + st.ar_steps;
                 decode_cost.record(before_decode, s.fo->dense->offload, steps + st.offered, steps, st.verify_ms);
             }
@@ -585,14 +586,16 @@ int serve_loop(const ServeState& s) {
 
         // the prompt, in chunks, with only the tail producing logits
         std::size_t done = reuse;
-        while (!failed && ids.size() - done > (std::size_t) chunk) {
+        while (!failed) {
+            const int rows = peer::prompt_batch(picture ? 0 : peer::canonical_prompt(),chunk,int(ids.size()-done));
+            if (ids.size()-done <= (std::size_t)rows) break;
             if (control()) { finish="cancel"; break; }
             const std::vector<std::int32_t> part(ids.begin() + (long) done,
-                                                 ids.begin() + (long) done + chunk);
+                                                 ids.begin() + (long) done + rows);
             std::vector<float> ignored;
             run_target(part,ignored,false,true);
             catchup(part,(int)done);
-            done += (std::size_t) chunk;
+            done += (std::size_t) rows;
             // Keep the server informed while long prompts are still in prefill.
             const double elapsed_ms = ms_since(t_prompt);
             std::printf("PP %zu %zu %.0f %.1f\n", done, ids.size(), elapsed_ms,
@@ -777,6 +780,8 @@ int serve_loop(const ServeState& s) {
             // The draft verifier may have used a different precision and
             // reduction tree for generated tokens. Never park those as prompt KV.
             if (peer::canonical_prompt() == 1) history.resize(std::min(history.size(), ids.size()));
+            if (peer::canonical_prompt() == 3)
+                history.resize(peer::saved_rows(int(ids.size()),int(history.size()),chunk));
             conversations.finish(sampler.state());
             cached = std::move(history);
         } else {

@@ -17,6 +17,35 @@ int main() {
     static_assert(prompt_boundary(4096, 4, 128) == 4096);
     static_assert(prompt_boundary(4115, 4, 127) == 0);
     static_assert(prompt_boundary(199, 4, 4) == 196);
+    static_assert(prompt_passes(3,4096,262144) == 64);
+    static_assert(prompt_passes(3,4096,4101) == 3);
+    static_assert(prompt_passes(3,4096,4096) == 1);
+    static_assert(prompt_passes(3,4096,0) == 0);
+    static_assert(prompt_passes(3,133,141) == 36);
+    static_assert(prompt_passes(0,4096,4101) == 2);
+    static_assert(saved_rows(4100,8200,4096) == 8191);
+    static_assert(saved_rows(8200,4192,4096) == 4096);
+    static_assert(reusable_rows(184,184,262,4,4096) == 184);
+    static_assert(reusable_rows(184,184,4200,4,4096) == 0);
+    static_assert(reusable_rows(4190,4224,4200,4,4096) == 4188);
+    static_assert(reusable_rows(4190,8224,4200,4,4096) == 4096);
+    static_assert(reusable_rows(4190,4224,8200,4,4096) == 4096);
+    static_assert(reusable_rows(4095,4096,4096,4,4096) == 0);
+    // Every accepted prefix ends on a full group and has the same
+    // per-row layout as fresh computation, in both rewind directions.
+    for (int chunk : {4,8,16,64,128}) {
+        for (int saved=0; saved<=260; saved+=4) {
+            for (int prompt=1; prompt<=260; ++prompt) {
+                for (int shared=0; shared<=std::min(saved,prompt-1); shared+=3) {
+                    int n = reusable_rows(shared,saved,prompt,4,chunk);
+                    assert(n%4==0 && n<=shared);
+                    assert(n%chunk==0 || (n/chunk==prompt/chunk && n/chunk==saved/chunk));
+                    assert(prompt_passes(3,chunk,prompt-n)+prompt_passes(3,chunk,n)==
+                           prompt_passes(3,chunk,prompt));
+                }
+            }
+        }
+    }
     const auto exact = fit(4,100,{12800,12800,12800,12800});
     for (auto slots : exact) assert(slots == 128);
     const auto shifted = fit(4,100,{8000,15000,15000,15000});
