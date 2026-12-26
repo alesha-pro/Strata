@@ -241,7 +241,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     }
     const bool automatic = req.window == DflyWindow::automatic;
     const char* ewma = std::getenv("STRATA_HY41_DFLY_EWMA");
-    const bool live = automatic && (!ewma || std::atoi(ewma));
+    const bool live = automatic && ewma && std::atoi(ewma);
     const char* trace = std::getenv("STRATA_HY41_DFLY_PHASES");
     const bool phases = trace && std::atoi(trace);
     const bool tree = req.window == DflyWindow::tree || automatic;
