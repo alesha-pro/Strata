@@ -85,6 +85,9 @@ public:
                          float* out, int in, int cols, int rows, void* stream) = 0;
     virtual bool project_prompt(int block, int type, const void* weight, const uint16_t* input,
                                 float* output, int in, int cols, int rows, void* stream) = 0;
+    // Called outside capture. An interrupted verification sequence must
+    // reload its KV prefix, even at a previously captured position.
+    virtual void verifier_prefix(bool active, int base, void* stream) = 0;
     virtual void attend(const AttentionTile& tile, void* stream) = 0;
     virtual bool plan_sequence(const SequenceShape& shape) = 0;
     virtual void project_sequence(const SequenceInput& input, void* stream) = 0;

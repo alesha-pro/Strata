@@ -6506,6 +6506,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     const bool segment_replay = segment && std::all_of(verify_entry->attention.begin(), verify_entry->attention.end(),
                                                        [](cudaGraphExec_t layer) { return layer != nullptr; });
     DenseResidency::Work::VerifyGraph* whole_entry = persistent_entry ? persistent_entry : segmented ? nullptr : verify_entry;
+    if (wk.team && (peer::attention_mode() & 16))
+        wk.team->verifier_prefix(verify_path && !tree_mask && !opt.picture && !opt.ragged,
+                                  base_pos,stream);
     const bool verify_replay = whole_entry && whole_entry->exec;
     const bool verify_capturing = whole_entry && whole_entry->warm && !verify_replay;
     const bool token_replay = (token_path && pass_graph != nullptr) || verify_replay;
@@ -8626,7 +8629,10 @@ void forward_exchange_indexer(DenseResidency& dense, std::unique_ptr<IndexerCach
 void forward_session_changed(DenseResidency& dense) {
     if (!dense.work) return;
     auto& w = *dense.work;
-    if (w.team) w.team->invalidate_prefix();
+    if (w.team) {
+        w.team->invalidate_prefix();
+        w.team->verifier_prefix(false,0,nullptr);
+    }
     w.invalidate_token_graph();
     w.invalidate_window_graphs();
     w.invalidate_verify_graphs();

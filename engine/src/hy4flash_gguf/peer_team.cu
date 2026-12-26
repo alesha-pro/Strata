@@ -303,6 +303,11 @@ template<int R> class Group final : public Team {
     Mailbox<R> box[R]{}, small_box[R]{};
     unsigned *status_host{}, *status_dev{};
     int reported_heads = 0;
+    static constexpr int mirror_layers = 128;
+    int* mirror_cursors = nullptr;
+    int previous_base = -1;
+    bool mirror_active = false;
+    std::map<int,bool> mirror_plan;
     std::pair<unsigned*, size_t> visible_slots{};
     bool reported_wo = false;
     struct SequenceLayout {
@@ -1563,14 +1568,18 @@ public:
             plan.matrix += plan.bytes[i];
         }
         Restore restore;
-        const size_t need = plan.matrix + capacity*(x.ring ? 672 : 676);
+        const size_t kv_bytes = capacity*(x.ring ? 672 : 676);
+        const size_t need = plan.matrix + kv_bytes;
         for (int g = R-1; g >= 0; --g) {
             auto& r = a[g];
             select(g);
             size_t free,total;
             check(cudaMemGetInfo(&free,&total),"EP sequence budget");
             const size_t gemm = r.wo ? 0 : (32ull<<20) + (room < 3072*16384 ? (96ull<<20) : 0);
-            if (free < (g ? need : 0) + gemm + (g ? sequence_reserve[g] : (64ull<<20))) {
+            const auto found = r.replica.find(x.block);
+            const auto* old = found == r.replica.end() ? nullptr : &found->second;
+            if (old && old->cache && old->capacity != capacity) return false;
+            if (free < (g ? (old && old->cache ? plan.matrix : need) : 0) + gemm + (g ? sequence_reserve[g] : (64ull<<20))) {
                 std::fprintf(stderr,"HY4_FLASH_EP_SEQ skip block=%d rank=%d free=%zu replica=%zu\n",
                              x.block,g,free,need);
                 return false;
@@ -1582,8 +1591,8 @@ public:
             prepare_gemm(r);
             if (g) {
                 auto& v = r.replica[x.block];
-                v.weights = r.template alloc<char>(need);
-                v.cache = v.weights+plan.matrix;
+                v.weights = r.template alloc<char>(v.cache ? plan.matrix : need);
+                if (!v.cache) v.cache = v.weights+plan.matrix;
                 v.capacity = capacity;
             }
         }
@@ -1614,7 +1623,7 @@ public:
             const auto* pos = x.positions+begin;
             if (g) {
                 auto& v = r.replica.at(x.block);
-                char* ptr = v.cache;
+                char* ptr = v.weights+plan.matrix;
                 for (int i=3; i>=0; --i) {
                     ptr -= plan.bytes[5+i];
                     if (!v.latent_loaded)
@@ -1777,6 +1786,53 @@ public:
         join(main);
     }
 
+    void verifier_prefix(bool active, int base, void* stream) override {
+        mirror_active = active && (attention_mode() & 16);
+        if (!mirror_active) {
+            previous_base = -1;
+            return;
+        }
+        constexpr size_t count = mirror_layers*kMirrorCtas;
+        if (!mirror_cursors) mirror_cursors = a[0].template alloc<int>(count);
+        if (previous_base < 0 || base < previous_base || !base)
+            check(cudaMemsetAsync(mirror_cursors,0,count*sizeof(int),static_cast<cudaStream_t>(stream)),
+                  "EP refresh verifier prefix");
+        previous_base = base;
+    }
+
+    bool mirror(const AttentionTile& x) {
+        if (!mirror_active || x.rows>window || !x.linear || x.slots || x.block<0 ||
+            x.block>=mirror_layers || (!x.ring && (x.window || !x.kv_pos)) ||
+            (x.ring && (!x.window || x.ring+1<x.rows+x.window-1))) return false;
+        const size_t cap = x.ring ? x.ring+1 : x.stride;
+        auto [it,first] = mirror_plan.emplace(x.block,false);
+        if (!first) return it->second && a[1].replica.at(x.block).capacity == cap;
+        const size_t bytes = cap*(x.ring ? 672 : 676);
+        // Warm-up only. A declined layer still uses the selected-key or
+        // sliding-window scatter and never allocates during capture.
+        for (int g=1; g<R; ++g) {
+            const auto& v = a[g].replica[x.block];
+            if (v.cache) {
+                if (v.capacity != cap) return false;
+                continue;
+            }
+            select(g);
+            size_t free,total;
+            check(cudaMemGetInfo(&free,&total),"EP verifier budget");
+            if (free < bytes+sequence_reserve[g]) return false;
+        }
+        for (int g=1; g<R; ++g) {
+            auto& v = a[g].replica[x.block];
+            if (!v.cache) {
+                select(g);
+                v.cache = a[g].template alloc<char>(bytes);
+                v.capacity = cap;
+            }
+        }
+        std::fprintf(stderr,"HY4_FLASH_EP_MIRROR block=%d cap=%zu bytes=%zu\n",x.block,cap,bytes);
+        return it->second = true;
+    }
+
     void attend(const AttentionTile& x, void* stream) override {
         Restore restore;
         const auto main = static_cast<cudaStream_t>(stream);
@@ -1793,7 +1849,8 @@ public:
             (!x.ring && m > window && (x.n_kv < m || x.n_kv > x.stride)))
             throw std::invalid_argument("EP head geometry");
         const size_t absorbed = size_t(ne)*512*4;
-        const bool stage_keys = (attention_mode() & 8) && m <= window && !x.ring && !x.slots &&
+        const bool cached = mirror(x);
+        const bool stage_keys = !cached && (attention_mode() & 8) && m <= window && !x.ring && !x.slots &&
             !x.window && x.kv_pos && (!x.sel || (x.n_sel > 0 && x.max_sel >= x.n_sel));
         const size_t scratch = std::max(mla_absorb_scratch_bytes(192,m,h),
             mla_attention_scratch_bytes(512,256,h,m,x.stride,x.max_sel,x.pq != nullptr,x.window,x.heads));
@@ -1831,14 +1888,14 @@ public:
                                               0,qb,r.stream), "EP query weights");
                 }
             }
-            const size_t rows = x.ring ? x.ring+1 : m > window || stage_keys ? x.stride : 0;
+            const size_t rows = cached ? 0 : x.ring ? x.ring+1 : m > window || stage_keys ? x.stride : 0;
             const size_t bytes = rows * (x.ring ? 672 : 672 + sizeof(int32_t));
             if (bytes > r.head_kv.second) {
                 if (x.resident_rows) throw std::invalid_argument("EP missing peer KV prefix");
                 r.head_kv.first = r.template alloc<char>(bytes);
                 r.head_kv.second = bytes;
             }
-            packets.ring[g] = r.head_kv.first;
+            packets.ring[g] = cached ? r.replica.at(x.block).cache : r.head_kv.first;
             auto& w = r.head_weights[x.block];
             if (!w) {
                 w = r.template alloc<char>((kb+vb)*h);
@@ -1863,7 +1920,17 @@ public:
             scatter_queries<R><<<(vectors+255)/256,256,0,main>>>(packets,
                 reinterpret_cast<const float4*>(x.query),reinterpret_cast<const float4*>(x.rope),x.heads,m);
         }
-        if (x.ring) {
+        const int selection_offset = latent_words+2*m+ne+h;
+        const int cells = cached && x.sel && x.n_sel>0 && x.n_sel<=(tile*dim-selection_offset)/m ?
+                          x.n_sel*m : 0;
+        if (cached) {
+            if (cells) for (int g=1; g<R; ++g)
+                packets.selections[g] = reinterpret_cast<int32_t*>(a[g].input+selection_offset);
+            append_visible<R><<<kMirrorCtas,256,0,main>>>(packets,
+                static_cast<const uint4*>(x.lat),static_cast<const uint4*>(x.pe),x.pos,
+                m,x.ring ? x.ring+1 : x.stride,x.ring,x.window,
+                mirror_cursors+x.block*kMirrorCtas,x.sel,cells);
+        } else if (x.ring) {
             scatter_window<R><<<((m+x.window-1)*42+255)/256,256,0,main>>>(packets,
                 static_cast<const uint4*>(x.lat), static_cast<const uint4*>(x.pe), x.pos,x.window,m,x.ring);
         } else if (stage_keys) {
@@ -1922,10 +1989,12 @@ public:
             const void* lat = x.lat;
             const void* pe = x.pe;
             const int32_t* positions = x.kv_pos;
-            if (g && (x.ring || m > window || stage_keys)) {
+            if (g && (cached || x.ring || m > window || stage_keys)) {
                 char* to = packets.ring[g];
                 char* rot = to + size_t(x.ring ? x.ring+1 : x.stride)*544;
-                if (!x.ring && !stage_keys) {
+                if (!x.ring && cached)
+                    positions = reinterpret_cast<const int32_t*>(rot+size_t(x.stride)*128);
+                if (!x.ring && !stage_keys && !cached) {
                     const size_t first = x.resident_rows, count = x.n_kv - first;
                     auto append = [&](char* dst, const void* src, size_t width, const char* label) {
                         check(cudaMemcpyPeerAsync(dst + first*width,g,
@@ -1946,7 +2015,7 @@ public:
             }
             mla_attention(qa, packets.rope[g], lat, pe, kKvQ8, sinks, v, x.vt,
                           512,64,256,h,m,x.n_kv,pos,positions,x.window,1.0f/16.0f,y,sc,s,
-                          x.stride,pq ? nullptr : length,x.sel,x.n_sel,x.max_sel,
+                          x.stride,pq ? nullptr : length,g && cells ? packets.selections[g] : x.sel,x.n_sel,x.max_sel,
                           pq,x.ring,x.linear,x.slots,nullptr,x.heads);
             gather_heads<<<(ne*64+255)/256,256,0,s>>>(reinterpret_cast<float4*>(x.result),
                 reinterpret_cast<const float4*>(y),g,R,h*64,ne*64);

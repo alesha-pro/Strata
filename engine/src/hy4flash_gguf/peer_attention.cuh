@@ -26,6 +26,7 @@ struct HeadPackets {
     float* q[R];
     float* rope[R];
     char* ring[R];
+    int32_t* selections[R];
 };
 
 template<int R>
@@ -59,6 +60,46 @@ static __global__ void scatter_window(HeadPackets<R> packet, const uint4* lat, c
     const int dest = off + (j < lat4 ? 0 : (mask + 1)*lat4);
     #pragma unroll
     for (int g = 1; g < R; ++g) reinterpret_cast<uint4*>(packet.ring[g])[dest] = data;
+}
+
+// Each CTA owns the same stripes on every launch, including graph
+// replay. Its cursor is the start of the last speculative window. Reload
+// from there so that rejected proposals are always replaced. A rewind
+// beyond that window, or a reset prefix, refreshes every visible row.
+constexpr int kMirrorCtas = 32;
+template<int R>
+static __global__ void append_visible(HeadPackets<R> packet, const uint4* lat, const uint4* pe,
+                                       const int32_t* pos, int rows, int stride, int ring, int window,
+                                       int* cursors, const int32_t* sel, int cells) {
+    __shared__ int begin, end;
+    if (!threadIdx.x) {
+        const int base = pos[0], old = cursors[blockIdx.x];
+        begin = max(ring ? max(0,base-window+1) : 0,old > base ? 0 : old);
+        end = base+rows;
+        cursors[blockIdx.x] = base;
+    }
+    __syncthreads();
+    const int id = int(blockIdx.x*blockDim.x+threadIdx.x);
+    const int step = int(gridDim.x*blockDim.x);
+    for (int i=id; i<cells; i+=step) {
+        const int slot = sel[i];
+        #pragma unroll
+        for (int g=1; g<R; ++g) packet.selections[g][i] = slot;
+    }
+    for (int i=id; i<42*(end-begin); i+=step) {
+        const int t = begin+i/42;
+        const int slot = ring ? t&ring : t;
+        const int j = i%42;
+        const int offset = j<34 ? slot*34+j : slot*8+j-34;
+        const uint4 value = j<34 ? lat[offset] : pe[offset];
+        const int dest = offset + (j<34 ? 0 : stride*34);
+        #pragma unroll
+        for (int g=1; g<R; ++g) {
+            reinterpret_cast<uint4*>(packet.ring[g])[dest] = value;
+            if (!ring && !j)
+                reinterpret_cast<int32_t*>(packet.ring[g]+size_t(stride)*672)[t] = t;
+        }
+    }
 }
 
 // A direct read of a sparse key on another device is repeated for every
