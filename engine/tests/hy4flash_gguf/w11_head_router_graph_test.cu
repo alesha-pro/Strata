@@ -27,6 +27,7 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -263,10 +264,12 @@ void test_sharded_head(cudaStream_t s, int ranks) {
     constexpr int D = 3072, V = 120832, type = own::kTypeQ6_K;
     std::mt19937 rng(113);
     std::uniform_real_distribution<float> dist(-1.f, 1.f);
-    std::vector<float> tile(256 * D), x(8 * D);
+    constexpr int rows = own::ShardedHead::kMaxRows;
+    static_assert(rows >= 16);
+    std::vector<float> tile(256 * D), x(rows * D);
     for (float& v : x) v = dist(rng);
-    DevBuf w(own::mmvq_weight_bytes(type, D, V)), input(x.size() * 4), q(own::act_size(D, 8));
-    DevBuf reference(8 * V * 4), result(8 * V * 4);
+    DevBuf w(own::mmvq_weight_bytes(type, D, V)), input(x.size() * 4), q(own::act_size(D, rows));
+    DevBuf reference(rows * V * 4), result(rows * V * 4);
     // Different tiles on each rank. Repeat the tile to force tied winners.
     for (int g = 0; g < ranks; ++g) {
         for (float& v : tile) v = dist(rng);
@@ -276,13 +279,21 @@ void test_sharded_head(cudaStream_t s, int ranks) {
     }
     own::ShardedHead head;
     REQUIRE(head.prepare(ranks, w.p, type, D, V, s), "TP head initialization");
-    for (int m : {1, 4, 8}) {
+    bool rejected = false;
+    try {
+        head.run(q.p, result.as<float>(), rows + 1, 1, s);
+    } catch (const std::logic_error&) { rejected = true; }
+    REQUIRE(rejected, "TP head accepted more rows than allocated");
+    for (int m = 1; m <= rows; ++m) {
         for (int k : {0, 1, 2}) {
             cudaGraph_t graph{};
             cudaGraphExec_t exec{};
             CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
             head.run(q.p, result.as<float>(), m, k, s);
             CK(cudaStreamEndCapture(s, &graph));
+            size_t nodes = 0;
+            CK(cudaGraphGetNodes(graph, nullptr, &nodes));
+            REQUIRE(nodes == size_t(1 + 2 * ranks), "TP graph M=%d K=%d nodes=%zu", m, k, nodes);
             CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
             CK(cudaGraphDestroy(graph));
             for (int pass : {0, 1}) {
@@ -291,7 +302,12 @@ void test_sharded_head(cudaStream_t s, int ranks) {
                 if (!pass) input.put(x);
                 else CK(cudaMemsetAsync(input.p, 0, input.n, s));
                 own::quantize_act(input.as<float>(), q.p, D, m, s);
-                own::mmvq(type, w.p, q.p, reference.as<float>(), D, V, m, s);
+                // Use separate, short dense calls to catch incorrect second-tile
+                // offsets even if the sharded and dense kernels share code.
+                for (int row = 0; row < m; row += 8) {
+                    own::mmvq(type, w.p, q.as<char>() + row * own::act_size(D, 1),
+                               reference.as<float>() + row * V, D, V, std::min(8, m - row), s);
+                }
                 CK(cudaMemsetAsync(result.p, 0xff, result.n, s));
                 CK(cudaGraphLaunch(exec, s));
                 CK(cudaStreamSynchronize(s));
@@ -320,18 +336,19 @@ void test_sharded_head(cudaStream_t s, int ranks) {
                         }
                     }
                 }
-                if (!pass) {
+                if (!pass && (m == 1 || m == 4 || m == 8 || m == 16)) {
                     const double base = bench_ms(s, 3, 19, [&] {
                         own::mmvq(type, w.p, q.p, reference.as<float>(), D, V, m, s);
                     });
                     const double tp = bench_ms(s, 3, 19, [&] { CK(cudaGraphLaunch(exec, s)); });
-                    std::printf("Q6_K TP head ranks=%d M=%d K=%d dense_ms=%.4f graph_ms=%.4f\n",
-                                ranks, m, k, base, tp);
+                    std::printf("Q6_K TP head ranks=%d M=%d K=%d dense_ms=%.4f graph_ms=%.4f nodes=%zu\n",
+                                ranks, m, k, base, tp, nodes);
                 }
             }
             CK(cudaGraphExecDestroy(exec));
         }
     }
+    std::printf("  PASS TP full logits and sparse sampler M=1..%d with %d ranks\n", rows, ranks);
 }
 
 // Exercise both ring destinations at a prefix, a wrap and a rewind using

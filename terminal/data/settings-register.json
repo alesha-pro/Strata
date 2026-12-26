@@ -17761,7 +17761,7 @@
    "doc_mentions": [],
    "status": "research",
    "owner": "hy4-flash",
-   "note": "Split quantized vocabulary rows across 2 or 4 EP ranks for 1 to 8 logits rows. Use 1 for rank-local candidates or 2 for direct full logits with STRATA_HY4_FLASH_TP=2. Default off.",
+   "note": "Split quantized vocabulary rows across 2 or 4 EP ranks. Mode 1 handles 1 to 16 rows and returns full logits or greedy candidates. Mode 2 handles 1 to 8 rows and writes full logits directly with STRATA_HY4_FLASH_TP=2. Default off.",
    "retire_after": "",
    "retired_in": ""
   },

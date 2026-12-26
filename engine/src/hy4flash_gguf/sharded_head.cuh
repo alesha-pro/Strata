@@ -163,11 +163,11 @@ bool ShardedHead::prepare(int ranks, const void* weights, int type, int input, i
     for (int g = 0; g < ranks; ++g) {
         head_check(cudaSetDevice(g), "initialization device");
         auto& r = h->rank[g];
-        head_check(cudaMalloc(&r.scores, size_t(8) * width * sizeof(float)), "shard scores");
+        head_check(cudaMalloc(&r.scores, size_t(kMaxRows) * width * sizeof(float)), "shard scores");
         if (!g) continue;
         head_check(cudaStreamCreateWithFlags(&r.stream, cudaStreamNonBlocking), "shard stream");
         head_check(cudaEventCreateWithFlags(&r.done, cudaEventDisableTiming), "done event");
-        head_check(cudaMalloc(&r.image, act_size(input, 8)), "shard activations");
+        head_check(cudaMalloc(&r.image, act_size(input, kMaxRows)), "shard activations");
         head_check(cudaMalloc(&r.weight, bytes), "shard weights");
         head_check(cudaStreamWaitEvent(r.stream, h->ready, 0), "weight dependency");
         head_check(cudaMemcpyPeerAsync(r.weight, g, static_cast<const char*>(weights) + g * bytes, 0,
@@ -181,7 +181,7 @@ bool ShardedHead::prepare(int ranks, const void* weights, int type, int input, i
 }
 
 void ShardedHead::run(const void* q8, float* logits, int rows, int candidates, void* stream) {
-    if (!impl || !q8 || !logits || rows < 1 || rows > 8) throw std::logic_error("invalid TP head call");
+    if (!impl || !q8 || !logits || rows < 1 || rows > kMaxRows) throw std::logic_error("invalid TP head call");
     HeadDeviceGuard guard;
     auto& h = *impl;
     auto main = static_cast<cudaStream_t>(stream);

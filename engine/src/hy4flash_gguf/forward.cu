@@ -4610,10 +4610,11 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
         if (own::ShardedHead::mode()) {
             const auto* t = file.info("output.weight");
             if (t && own::mmvq_supported(int(t->type)) && g.vocab_size % (4 * ranks) == 0) {
-                const size_t scores = size_t(g.vocab_size / ranks) * 8 * sizeof(float);
+                const int rows = own::ShardedHead::mode() == 1 ? own::ShardedHead::kMaxRows : 8;
+                const size_t scores = size_t(g.vocab_size / ranks) * rows * sizeof(float);
                 reserve[0] += scores;
                 for (int r = 1; r < ranks; ++r)
-                    reserve[r] += scores + tensor_payload_bytes(*t) / ranks + own::act_size(g.hidden_dim, 8);
+                    reserve[r] += scores + tensor_payload_bytes(*t) / ranks + own::act_size(g.hidden_dim, rows);
             }
         }
         // Dense tensors are uploaded lazily. Account for the prompt's high
@@ -6434,7 +6435,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     own::ShardedHead* active_tp = nullptr;
     peer::Team* tp_team = nullptr;
     if (wk.team && res && head_slot && own::ShardedHead::mode() && !teacher_fp32 &&
-        opt.want_logits && logit_rows > 0 && logit_rows <= 8) {
+        opt.want_logits && logit_rows > 0 &&
+        logit_rows <= (own::ShardedHead::mode() == 1 ? own::ShardedHead::kMaxRows : 8)) {
         W full = take(gg, head_slot, budget, "output.weight");
         if (full.p && !full.own.p && own::ShardedHead::mode() == 2 &&
             n_embd == 3072 && vocab == 120832 && own::mmvq_supported(full.type))

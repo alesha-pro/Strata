@@ -11,6 +11,8 @@ class ShardedHead {
     struct Impl;
     std::unique_ptr<Impl> impl;
 public:
+    // One MMVQ grid can process two eight-column tiles per rank.
+    static constexpr int kMaxRows = 16;
     ShardedHead();
     ~ShardedHead();
     static int mode();
