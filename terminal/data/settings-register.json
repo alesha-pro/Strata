@@ -17468,6 +17468,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY41_ROUTER_FIRST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 2996,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Run routing before shared expert work for one to eight tokens.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "5d5a7f280a",
+   "first_date": "2026-12-26",
+   "last_commit": "5d5a7f280a",
+   "last_date": "2026-12-26",
+   "since": null
+  },
+  {
+   "name": "STRATA_HY41_ROUTER_TILE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/own/router.cu",
+     "line": 430,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Compute the Hy4 router in tiles while preserving the original reduction order.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "5d5a7f280a",
+   "first_date": "2026-12-26",
+   "last_commit": "5d5a7f280a",
+   "last_date": "2026-12-26",
+   "since": null
+  },
+  {
    "name": "STRATA_HY41_SAMPLED_TOPK",
    "backends": [
     "cuda-hip"
