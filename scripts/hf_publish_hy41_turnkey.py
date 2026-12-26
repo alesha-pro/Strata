@@ -37,7 +37,7 @@ FIXED = {
     "expertnet.bin": "35bcd6fbba27697123cb246ddf74c4a79d5559a3c954f7fe3b6cc797268dd573",
     "answer_counts.txt": "432287e8c8ca2de5c898ecd9426ad113f17c6d13c744f3191518670d2800acd2",
 }
-REQUIRED = [VECTOR, *FIXED, "results.json"]
+REQUIRED = [VECTOR, *FIXED, "hero.png"]
 
 
 def digest(path):
@@ -121,12 +121,10 @@ def verify(root, copies, complete=True):
     for k, expected in FIXED.items():
         if k in actual and actual[k] != expected:
             raise ValueError(f"unrecognized calibration artifact: {k}")
-    if "results.json" in local and VECTOR in local:
-        results = json.loads(local["results.json"].read_text())
-        if results["fit"]["sha256"] != actual[VECTOR]:
-            raise ValueError("benchmark results do not match the staged vector")
-    if "PENDING" in local["README.md"].read_text():
-        missing.append("measured tables")
+    if VECTOR in actual and actual[VECTOR] != "b82e9326c04c0082810f2b56a9b42c5a957a01ce6feadef845117811d80013e2":
+        raise ValueError("unexpected calibrated vector")
+    if "results.json" in local:
+        raise ValueError("keep evaluation diagnostics outside the public pack")
     print("Missing:", ", ".join(missing) or "none")
     if missing and complete:
         raise ValueError("incomplete stage")

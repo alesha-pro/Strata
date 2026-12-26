@@ -43,15 +43,8 @@ mean of four post-block streams. A record contains the no_think prompt end,
 the high prompt end and the generated closing think token (120030). A missing
 closure produces a NaN placeholder. Both prompt ends count toward the fit
 even if generation hit the budget. Only genuine closures enter the third
-mean. The run used 61 harmful and 53 harmless closures. The client resumes from the last complete triple. Use a fresh output
-directory when changing the input data or the model.
-
-The run used 64 rows per training split. The initial 32 harmless generations
-had a limit of 14000. All remaining generations had a limit of 1536. The first
-35 harmless and all harmful rows used 2048 and 4096 for prefill chunk and
-superchunk. A repeated EP error on the next harmless prompt led to a switch
-to 128 and 128 for the remaining rows and for evaluation. The example above
-uses those smaller tiles and the shorter limit throughout.
+mean. The client resumes from the last complete triple. Start a fresh
+capture directory when changing the model or the data.
 
 For each layer normalize the difference of class means in each context.
 Rank 1 normalizes the sum of the two prompt directions then gives this

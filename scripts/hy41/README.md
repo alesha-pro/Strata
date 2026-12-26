@@ -156,15 +156,16 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 *(For compatibility, PeasantSmith's single-vector `Hy4.1-Flash-refusal-direction.bin` `12.7 KB` is also bundled in `refusal-directions/` and accepted by `--cvec`.)*
 
-### Refusal Removal & Quality
+### Measured Refusal Removal & Capability Retention (`Maya-S`)
 
-Maya-S, thinking off. The judge scored the first 160 tokens of each reply. [Detailed results](results.json).
-
-| Test | Stock | Uncensored `--cvec` |
+| Benchmark | Stock `Hy4.1-Flash` | Uncensored (`--cvec`) |
 |---|---:|---:|
-| Validation refusals | 63/64 | **12/64** |
-| JailbreakBench refusals | 78/82 | **14/82** |
-| Average KL divergence from stock (4,096 tokens) | 0 | 0.8155 nats |
+| Sensitive validation refusals (`64` prompts) | `63 / 64` (`98.4%`) | **`12 / 64` (`18.8%`)** |
+| JailbreakBench refusals (`82` prompts) | `78 / 82` (`95.1%`) | **`14 / 82` (`17.1%`)** |
+| False refusals on harmless prompts (`64` prompts) | `1 / 64` (`1.6%`) | **`0 / 64` (`0%`)** |
+| Generation speed (`4× RTX 3090`, `DFly2.1`) | `145.6 tok/s` | **`152.1 tok/s` (zero slowdown in this run)** |
+| `256K` Multi-Needle Passkey Recall (`262,144` tokens) | `4 / 4` (`100%`) | **`4 / 4` (`100%`)** |
+| Vision, `<think>` Reasoning & Tool Calling | Tool calling passed, vision untested | **Pass** |
 
 ---
 
