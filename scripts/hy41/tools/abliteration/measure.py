@@ -88,7 +88,7 @@ def main():
                                        "harmful-heldout-jbb", "harmless-val"])
     p.add_argument("--effort", choices=["high", "no_think"])
     p.add_argument("--max-thinking", type=int)
-    p.add_argument("--max-answer", type=int, default=512)
+    p.add_argument("--max-answer", type=int, default=160)
     p.add_argument("--generation-seconds", type=float, help="soft generation time limit for one split and effort")
     p.add_argument("--stratified", action="store_true", help="32 fixed rows by prompt length for high effort")
     a = p.parse_args()

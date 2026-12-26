@@ -74,7 +74,7 @@ done
 The rank screen uses the first eight validation rows. Repeat with the chosen
 rank at --scale 0.85, 1 and 1.05 for both --layers 1:41 and 2:40. These
 eight rows overlap the full validation table. JBB is held out. For the full
-runs use --max-answer 512 --max-thinking 2048 --stratified. The non-thinking
+runs use --max-answer 160 --max-thinking 2048 --stratified. The non-thinking
 evaluation uses every row. High effort sorts each split by tokenized prompt
 length, then draws eight rows from each quartile with Python Random(760).
 For shorter leases use --split, --effort, --offset and --limit together and
@@ -86,7 +86,7 @@ run_eval() {
     dest=$1
     shift
     python3 tools/abliteration/measure.py eval stock.json data "$dest" \
-        --max-answer 512 --max-thinking 2048 --stratified "$@"
+        --max-answer 160 --max-thinking 2048 --stratified "$@"
 }
 run_eval stock
 run_eval maya --cvec refusal-directions/Hy4.1-Flash-refusal-direction.bin
