@@ -558,6 +558,27 @@ void test_tree_and_pages(const std::string& dir) {
     providers[2].reset_stats();
     check_rows({40, 40, 8192, 41, 0});
     CHECK(stats && stats->reads == 0 && stats->cache_hits == 5);
+    // Overlap two complete prefill requests. The first one's split row is
+    // repeated across worker slices. Consume the tickets out of FIFO order.
+    for (auto& p : providers) {
+        p.reset_stats();
+        std::vector<int64_t> a(512*16, 40), b(2048*16);
+        for (int i = 0; i < int(b.size()); ++i) b[i] = (73*i % 521)-1;
+        std::vector<float> x(a.size()*width), y(b.size()*width), oracle(y.size());
+        const auto ta = p.issue(a.data(), int(a.size()), width, x.data());
+        const auto tb = p.issue(b.data(), int(b.size()), width, y.data());
+        CHECK(ta.serial && tb.serial && ta.serial != tb.serial);
+        CHECK(p.collect(tb, err));
+        CHECK(p.collect(ta, err));
+        reference_rows(data, width, a.data(), int(a.size()), oracle.data());
+        CHECK(same_bits(x.data(), oracle.data(), x.size()));
+        reference_rows(data, width, b.data(), int(b.size()), oracle.data());
+        CHECK(same_bits(y.data(), oracle.data(), y.size()));
+        if (const auto* s = p.direct_stats()) {
+            CHECK(s->requests == a.size()+b.size());
+            CHECK(s->dedup_rows >= a.size()-1 + b.size()-521);
+        }
+    }
     std::vector<int64_t> random_ids(17011);
     for (auto& id : random_ids) id = int64_t(next_u64() % 8200) - 3;
     check_rows(random_ids);
