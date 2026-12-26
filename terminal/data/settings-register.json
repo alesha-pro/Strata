@@ -17282,8 +17282,8 @@
    ],
    "reads": [
     {
-     "file": "engine/src/hy4flash_gguf/forward.cu",
-     "line": 5987,
+     "file": "engine/src/hy4flash_gguf/ihc.cu",
+     "line": 230,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20364,8 +20364,14 @@
    ],
    "reads": [
     {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 4649,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 1187,
+     "line": 1331,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23114,8 +23120,14 @@
    ],
    "reads": [
     {
+     "file": "engine/src/hy4flash_gguf/serve_slots.inc",
+     "line": 252,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/hy4flash_gguf/peer_team.cu",
-     "line": 1071,
+     "line": 1303,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
