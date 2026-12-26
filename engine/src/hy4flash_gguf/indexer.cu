@@ -832,38 +832,49 @@ __device__ __forceinline__ void select_row(const float* sc, int* out, int n_keep
     const int shift = s_shift;
     const uint32_t cut = s_cut;
 
-    __shared__ int ab[kSelectBlock], eq[kSelectBlock];
-    __shared__ int cnt_s;
     const int span = (nv + kSelectBlock - 1) / kSelectBlock;
     const int jlo = (int) threadIdx.x * span;
     const int jhi = min(nv, jlo + span);
-    {
-        int na = 0, ne = 0;
-        for (int j = jlo; j < jhi; ++j) {
-            const uint32_t k = key(sc[j]) >> shift;
-            if (k > cut) ++na;
-            else if (k == cut) ++ne;
-        }
+    int na = 0, ne = 0;
+    for (int j = jlo; j < jhi; ++j) {
+        const uint32_t k = key(sc[j]) >> shift;
+        na += k > cut;
+        ne += k == cut;
+    }
+    int above, equal, need_eq;
+    if constexpr (Sample) {
+        // The radix search already leaves the number of ties to take in
+        // s_rem. Scan contiguous ranges in order, preserving the index tie break.
+        __shared__ int2 sums[kSelectBlock / 32];
+        int2 prior = flash86::block_prefix<kSelectBlock>(na, ne, sums);
+        above = prior.x;
+        equal = prior.y;
+        need_eq = s_rem;
+    } else {
+        __shared__ int cnt_s;
+        __shared__ int ab[kSelectBlock], eq[kSelectBlock];
         ab[threadIdx.x] = na;
         eq[threadIdx.x] = ne;
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        int sa = 0, se = 0;
-        for (int i = 0; i < kSelectBlock; ++i) {
-            const int na = ab[i], ne = eq[i];
-            ab[i] = sa;
-            eq[i] = se;
-            sa += na;
-            se += ne;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            int sa = 0, se = 0;
+            for (int i = 0; i < kSelectBlock; ++i) {
+                const int n = ab[i], m = eq[i];
+                ab[i] = sa;
+                eq[i] = se;
+                sa += n;
+                se += m;
+            }
+            cnt_s = sa;
         }
-        cnt_s = sa;
+        __syncthreads();
+        above = ab[threadIdx.x];
+        equal = eq[threadIdx.x];
+        need_eq = keep - cnt_s;
     }
-    __syncthreads();
     {
-        const int need_eq = keep - cnt_s;
-        int at = ab[threadIdx.x] + min(eq[threadIdx.x], need_eq > 0 ? need_eq : 0);
-        int erank = eq[threadIdx.x];
+        int at = above + min(equal, need_eq);
+        int erank = equal;
         for (int j = jlo; j < jhi; ++j) {
             const uint32_t k = key(sc[j]) >> shift;
             bool take = false;
@@ -934,7 +945,7 @@ void select_rows(const float* scores, int* cells, int stride, int n_sel, int kp,
         const char* p = std::getenv("STRATA_HY41_SAMPLED_TOPK");
         return p && std::atoi(p) != 0;
     }();
-    auto fn = sample && stride >= 12288 && own::compute_major() >= 8
+    auto fn = sample && (stride >= 12288 || tokens <= 8) && own::compute_major() >= 8
             ? select_radix_k<true> : select_radix_k<false>;
     fn<<<tokens, kSelectBlock, 0, stream>>>(scores, cells, stride, n_sel, kp, top, positions, tail);
 }

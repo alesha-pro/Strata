@@ -17,6 +17,23 @@ __device__ __forceinline__ int prefix(int n) {
     return n;
 }
 
+// Exclusive offsets for the two ordered streams. Keep the counts separate
+// so a row with 65536 equal keys cannot overflow a packed 16-bit field.
+template<int Threads>
+__device__ __forceinline__ int2 block_prefix(int above, int equal, int2* sums) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    int a = prefix(above), e = prefix(equal);
+    if (lane == 31) sums[w] = {a,e};
+    __syncthreads();
+    if (!w) {
+        int2 v = lane < Threads / 32 ? sums[lane] : make_int2(0,0);
+        int2 prior = {prefix(v.x) - v.x, prefix(v.y) - v.y};
+        if (lane < Threads / 32) sums[lane] = prior;
+    }
+    __syncthreads();
+    return {sums[w].x + a - above, sums[w].y + e - equal};
+}
+
 struct Selection {
     union {
         unsigned candidates[2048];
