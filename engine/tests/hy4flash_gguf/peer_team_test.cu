@@ -109,7 +109,7 @@ static void check_index(Team& team, int m, int live, int fmt, cudaStream_t s) {
 static void check_heads(Team& team, int heads, int window, cudaStream_t stream) {
     // Compare a contiguous primary result to the peer slices with real Q8
     // layouts, nonuniform values, per-query visibility and unequal sinks.
-    const int stride = window ? (sequence_parallel() ? 1024 : 256) : 2048;
+    const int stride = sequence_parallel() ? 4096 : window ? 256 : 2048;
     std::mt19937 gen(9217 + heads);
     auto scalar = [&] { return (int(gen()%256)-128)/256.f; };
     auto matrix = [&](int in, int out) {
@@ -257,11 +257,14 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
         for (void* p : std::vector<void*>{dq,dr,qa,out,sc,at,ends,map}) check(cudaFree(p), "free");
     }
     if (mirror) team.verifier_prefix(false,0,nullptr);
-    if (sequence_parallel()) {
-        constexpr int m = 512;
+    if (sequence_parallel()) for (int m : {512,2048}) {
+        // The first shape preserves parent GEMM dimensions. The second runs
+        // the native local dimensions on both two and four ranks. Treat the
+        // independently generated weights as different immutable layers.
+        const int layer = heads + int(m > 512);
         const int width = heads*256, ring = window ? stride-1 : 0;
         const int cells = window ? 0 : 64;
-        if (!team.plan_sequence({heads,heads,m,stride,ring,window,cells,8,8,8,8,8,8,8}))
+        if (!team.plan_sequence({layer,heads,m,stride,ring,window,cells,8,8,8,8,8,8,8}))
             throw std::runtime_error("sequence plan declined");
         std::string err;
         auto* mc = mat_ctx(m,width,3072*width,stream,err);
@@ -288,7 +291,7 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
             // Independent QA, normalization, compressed keys and rotary rows
             // must match the primary implementation before scoring any query.
             KvCache cache;
-            if (!kv_cache_init(cache,heads+1,512,64,stride,kKvQ8,err)) throw std::runtime_error(err);
+            if (!kv_cache_init(cache,layer+1,512,64,stride,kKvQ8,err)) throw std::runtime_error(err);
             mat_pass_begin(mc);
             auto in = mat_stage(mc,src,q8,3072,m,stream);
             auto* proj = gpu<char>(mla_project_scratch_bytes(3072,1024,512,256,64,heads,m));
@@ -301,7 +304,7 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
                         1e-6f,10000.f,proj,expected,in,stream);
             if (!kv_cache_append(cache,0,0,expected.kv_cmpr,expected.k_pe,m,err,stream))
                 throw std::runtime_error(err);
-            team.project_sequence({heads,m,0,8,8,in.f16,gate,kva,src,src+1024,kp,1e-6f,10000.f,
+            team.project_sequence({layer,m,0,8,8,in.f16,gate,kva,src,src+1024,kp,1e-6f,10000.f,
                                    &cache,residual,packed},stream);
             auto compare = [&](const void* a,const void* b,size_t bytes,const char* label) {
                 std::vector<char> ref(bytes), got(bytes);
@@ -312,14 +315,14 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
             };
             compare(expected.q_resid,residual,m*4096,"sequence QA residual");
             compare(expected.q_resid_q8,packed,own::act_size(1024,m),"sequence QA packed");
-            compare(cache.kv_cmpr[0],cache.kv_cmpr[heads],m*544,"sequence compressed KV");
-            compare(cache.k_pe[0],cache.k_pe[heads],m*128,"sequence rotary KV");
+            compare(cache.kv_cmpr[0],cache.kv_cmpr[layer],m*544,"sequence compressed KV");
+            compare(cache.k_pe[0],cache.k_pe[layer],m*128,"sequence rotary KV");
             for (void* p : std::vector<void*>{proj,residual,packed}) check(cudaFree(p),"free latent");
             std::puts("sequence QA, Q8 residual, compressed and rotary KV exact");
         }
         bool exact = true;
         for (int pass=0; pass<3; ++pass) {
-            const int base = pass == 2 && !ring ? m : pass*m, live = base+m;
+            const int base = pass == 2 ? (ring ? stride : m) : pass*m, live = base+m;
             std::iota(pos.begin(),pos.end(),base);
             check(cudaMemcpyAsync(at,pos.data(),m*4,cudaMemcpyHostToDevice,stream),"query offsets");
             if (pass == 2 && !ring) {
@@ -345,7 +348,7 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
             mla_output(y,src,gate,8,wo,8,src,3072,width,m,1e-6f,out,sc,stream,input,nullptr,nullptr,0,true);
             check(cudaMemcpyAsync(ref.data(),out,ref.size()*4,cudaMemcpyDeviceToHost,stream),"sequence reference");
             check(cudaMemsetAsync(out,0xff,got.size()*4,stream),"sequence poison");
-            team.sequence({heads,heads,m,live,stride,window,ring,q,qr,ds,k,v,dl,dp,8,8,at,kp,nullptr,
+            team.sequence({layer,heads,m,live,stride,window,ring,q,qr,ds,k,v,dl,dp,8,8,at,kp,nullptr,
                            sel,cells,cells,true,false,nullptr,y,0,qb,latent.f16,8,10000.f},
                           {input.f16,gate,wo,8,8,out,false,raw},stream);
             check(cudaMemcpyAsync(got.data(),out,got.size()*4,cudaMemcpyDeviceToHost,stream),"sequence result");
@@ -358,10 +361,10 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
             std::vector<float> ref_y(m*width), got_y(m*width);
             check(cudaMemcpy(ref_y.data(),q,m*width*4,cudaMemcpyDeviceToHost),"raw reference");
             check(cudaMemcpy(got_y.data(),raw,m*width*4,cudaMemcpyDeviceToHost),"raw shard result");
-            const bool same = ref_y == got_y;
+            const bool same = !std::memcmp(ref_y.data(),got_y.data(),ref_y.size()*sizeof(float));
             std::printf("sequence heads=%d rows=%d window=%d pass=%d before_gate=%d max_abs=%g\n",
                         heads,m,window,pass,int(same),delta);
-            exact = exact && same && delta == 0;
+            exact = exact && same && !std::memcmp(ref.data(),got.data(),ref.size()*sizeof(float));
         }
         mat_ctx_release();
         for (void* p : std::vector<void*>{gate,wo,src,q8,q,qr,qa,y,raw,out,sc,at,sel})
@@ -426,7 +429,7 @@ int main() try {
         layers.back().data[2] = negative.data();
     }
     // A 257-row prompt crosses two tile boundaries in the DMA overlap test.
-    auto team = Team::create(ranks, layers, 0, {}, overlap ? 128 : 2048);
+    auto team = Team::create(ranks, layers, 0, {}, overlap ? 128 : sequence_parallel() ? 4096 : 2048);
     constexpr int m = 257;
     std::vector<float> x(m*dim, 0.5f), rw(m*picks), output(m*dim);
     std::vector<int32_t> ids(m*picks);
