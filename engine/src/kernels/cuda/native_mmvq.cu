@@ -25,6 +25,7 @@
 
 #include "strata/kernels/native_mmvq.hpp"
 #include "w2_3090.cuh"
+#include "strata/kernels/dense_bigblk.hpp"
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -4169,6 +4170,12 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
             return;
         }
     }
+    // STRATA_DENSE_BIGBLK=1: the same bytes in blocks that all fit on the card at once
+    if (g_multi_exact && dense_bigblk_takes(ggml_type, n_in, n_out, ncols) && dense_bigblk_mmvq(ggml_type, weights, x_q8_1, y, n_out, ncols, stream)) {
+        launch_check();
+        strata::dispatch::kernel(strata::dispatch::kDense, 32, ggml_type, n_in, n_out, ncols);
+        return;
+    }
     // more columns than one launch takes: ceil(ncols / MAX_NCOLS) passes over the same weights.  Every column of a
     // multi-column pass is bitwise the single-column result (bench/micro/native_mmvq_multi.cpp), so the split changes no
     // arithmetic.  Column j starts at activation block j * (n_in / Q8K) and writes y + j * n_out.  (Never reached by a
@@ -4689,7 +4696,7 @@ bool il_arch_ok() {
 }
 }  // namespace
 
-bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
+bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out, int n_in) {
     if (ncols < 1 || ncols > 8 || !g_multi_exact || !il_arch_ok()) return false;
     // When coalesced INT8 Tensor Core dense GEMM covers this shape (T >= min_t, n_out >= 1024), decline native_mmvq_il
     // so callers skip the redundant q8_1_interleave launch and dispatch straight into dense_i8_tc_mmvq via native_mmvq.
@@ -4697,13 +4704,14 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
         return false;
     }
+    if (g_tune_rows == 0 && dense_bigblk_takes(ggml_type, n_in, n_out, ncols)) return false;   // native_mmvq runs it
     return (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out)) != 0 &&
            (ggml_type == 23 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 11);
 }
 
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
                     int n_out, int ncols, void* stream) {
-    if (!native_mmvq_il_supported(ggml_type, ncols, n_out)) {
+    if (!native_mmvq_il_supported(ggml_type, ncols, n_out, n_in)) {
         native_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
         return;
     }
@@ -4734,7 +4742,7 @@ void native_quantize_q8_1_il(const float*, void*, void*, int, int, void*) {
 void native_q8_1_interleave(const void*, void*, int, int, void*) {
     throw std::invalid_argument("native_q8_1_interleave is CUDA only");
 }
-bool native_mmvq_il_supported(int, int, int) { return false; }
+bool native_mmvq_il_supported(int, int, int, int) { return false; }
 int native_mmvq_il_rows_for(int, int, int, int) { return 0; }
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void*, float* y, int n_in, int n_out,
                     int ncols, void* stream) {

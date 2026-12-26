@@ -1366,6 +1366,16 @@ Options that change answers stay separate: `STRATA_SELECT_SIMT=1|2`, `STRATA_PA_
 (Q2_0 pack, 7.5 card only), `STRATA_PF_FUSED_Q2N=1` (the native Q2_0 pack's prompt experts on sm_80+, below) and
 `STRATA_BF16_TC=1` with `STRATA_XN_F16`.
 
+### The dense projections in blocks that all fit on the card at once (`STRATA_DENSE_BIGBLK=1`, opt-in, sm_86 with 64 SMs or more)
+
+For a Qwen4 (`q4_lite`) pack, `STRATA_DENSE_BIGBLK=1` runs the 2048 -> 4096 / 8192 projections (`attn_qkv`, `attn_gate`, `attn_q`) and the
+4096 -> 2048 ones (`ssm_out`, `attn_output`) of up to 8 tokens with 128 and 64 blocks, so every block runs in the first wave. A block
+stages the activations once for all its rows. It takes IQ4_XS, Q4_K and Q5_K weights, and Q6_K for the 4096 -> 2048 shape. A single token
+stays on the usual kernels where they are faster (4096 -> 2048, and Q5_K 2048 -> 4096). The outputs are the same bytes
+(`dense_bigblk_parity`). On an RTX 3080 20 GB (68 SMs), the only card measured, a call of 2 to 8 tokens takes up to 63% less time.
+Other cards, types and shapes keep their usual kernels. The kernels add about 1 MB of code to VRAM on sm_86, also with
+the switch off. Unset it or set it to `0` to go back.
+
 ### The native Q2_0 pack's prompt experts on the fused int8 kernels (`STRATA_PF_FUSED_Q2N=1`, opt-in, sm_80+)
 
 A PC whose CPU lacks the AVX-512 set that setup looks for gets the native Q2_0 pack. On a CUDA card of sm_80 or newer its

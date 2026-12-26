@@ -5954,6 +5954,50 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DENSE_BIGBLK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dense_bigblk.cu",
+     "line": 767,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/kernels/dense_bigblk_parity.cpp",
+     "line": 29
+    },
+    {
+     "file": "engine/src/kernels/dense_bigblk_parity.cpp",
+     "line": 31
+    },
+    {
+     "file": "engine/src/kernels/dense_bigblk_parity.cpp",
+     "line": 32
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1369",
+    "docs/DETAILS.md:1371"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "The dense projections of a 2048-wide model in blocks that all fit on an sm_86 card with 64 SMs or more at once; the same bytes as the default kernels.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DENSE_F32",
    "backends": [
     "cuda"
