@@ -6517,8 +6517,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     struct TokenCaptureGuard {
         cudaStream_t stream;
         bool active = false;
+        peer::Team* ranks = nullptr;
         ~TokenCaptureGuard() {
             if (active) {
+                if (ranks) ranks->cancel_steps();
                 cudaGraph_t abandoned = nullptr;
                 cudaStreamEndCapture(stream, &abandoned);
                 if (abandoned) cudaGraphDestroy(abandoned);
@@ -6535,6 +6537,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         if (profile::active) profile::recording();
         token_capture_guard.active = true;
+        if (verify_capturing && wk.team && res->peer_full) {
+            token_capture_guard.ranks = wk.team.get();
+            wk.team->capture_steps(stream);
+        }
     }
     // The requested epoch is read BEFORE launch, never inferred from a temporarily idle worker.
     int window_last=-1;uint32_t window_epoch=0;

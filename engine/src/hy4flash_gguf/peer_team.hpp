@@ -95,6 +95,8 @@ public:
     virtual void index(const IndexTile& tile, void* stream) = 0;
     // Capture after the last join. Read status only after synchronizing the
     // replay stream. Standalone callers keep the full per-rank drain.
+    virtual void capture_steps(void* stream) = 0;
+    virtual void cancel_steps() noexcept = 0;
     virtual void capture_status(void* stream) = 0;
     virtual Stats finish(int replay_rows = 0, bool captured_status = false) = 0;
 };

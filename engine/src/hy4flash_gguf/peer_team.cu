@@ -339,6 +339,8 @@ template<int R> class Group final : public Team {
     bool packed_dma = false;
     int striped_dma = 0;
     Stripes<R> stripes{};
+    Steps<R> steps{};
+    bool stepping = false;
     bool graph_return = false;
     bool compact_fold = false;
 #ifdef STRATA_HY41_SM86_MOE
@@ -849,6 +851,19 @@ template<int R> class Group final : public Team {
     }
 
     void fork(cudaStream_t main, bool packet = false) {
+        if (stepping) {
+            if (packet) throw std::logic_error("EP prompt in verifier capture");
+            step_primary<R,true><<<1,32,0,main>>>(steps,box[0].error);
+            check(cudaEventRecord(a[0].ready, main),"EP trunk ready");
+            check(cudaStreamWaitEvent(a[0].stream,a[0].ready,0),"EP local wait");
+            for (int g=1; g<R; ++g) {
+                select(g);
+                step_peer<R,true><<<1,1,0,a[g].stream>>>(steps,g,box[g].error);
+                check(cudaPeekAtLastError(),"EP peer wait");
+            }
+            select(0);
+            return;
+        }
         check(cudaEventRecord(a[0].ready, main), "publish inputs");
         for (int g = 0; g < R; ++g) {
             select(g);
@@ -857,6 +872,19 @@ template<int R> class Group final : public Team {
         }
     }
     void join(cudaStream_t main, bool packet = false) {
+        if (stepping) {
+            for (int g=R-1; g>0; --g) {
+                select(g);
+                step_peer<R,false><<<1,1,0,a[g].stream>>>(steps,g,box[g].error);
+                check(cudaPeekAtLastError(),"EP peer signal");
+            }
+            select(0);
+            check(cudaEventRecord(a[0].done,a[0].stream),"EP local done");
+            check(cudaStreamWaitEvent(main,a[0].done,0),"EP trunk wait");
+            step_primary<R,false><<<1,32,0,main>>>(steps,box[0].error);
+            check(cudaPeekAtLastError(),"EP step complete");
+            return;
+        }
         for (int g = 0; g < R; ++g) {
             select(g);
             auto s = packet && a[g].peer_copy ? a[g].peer_copy : a[g].stream;
@@ -1243,6 +1271,13 @@ public:
             scratch[g] = a[g].template alloc<Word>(1);
         }
         if (!connect(R, scratch)) throw MeshUnavailable();
+        if (graph_return && (attention_mode() & 32)) {
+            for (int g=0; g<R; ++g) {
+                select(g);
+                steps.local[g] = a[g].template alloc<StepWord>(R);
+                check(cudaMemset(steps.local[g],0,R*sizeof(StepWord)),"EP clear steps");
+            }
+        }
         std::fprintf(stderr, "HY4_FLASH_EP_PROBE pairs=%d dma=8 posted=8 passed\n", R*(R-1));
         const char* flag = std::getenv("STRATA_HY4_FLASH_TP");
         tp = !flag || std::string(flag) != "0";
@@ -2128,7 +2163,21 @@ public:
         return true;
     }
 
+    void cancel_steps() noexcept override { stepping = false; }
+
+    void capture_steps(void* stream) override {
+        if (!steps.local[0]) return;
+        select(0);
+        fork(static_cast<cudaStream_t>(stream));
+        select(0);
+        stepping = true;
+    }
+
     void capture_status(void* stream) override {
+        if (stepping) {
+            stepping = false;
+            join(static_cast<cudaStream_t>(stream));
+        }
         if (!status_dev) return;
         RankErrors<R> sources{};
         for (int g=0; g<R; ++g) sources.words[g] = box[g].error;

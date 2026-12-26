@@ -494,7 +494,10 @@ int main() try {
         cudaGraph_t graph;
         cudaGraphExec_t exec;
         check(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "EP capture");
-        team->moe(1, dx, di, dr, dy, 8, s);
+        team->capture_steps(s);
+        const int steps = (attention_mode() & 32) ? 5 : 1;
+        for (int j=0; j<steps; ++j)
+            team->moe(1, dx, di, dr, dy, 8, s);
         team->capture_status(s);
         check(cudaStreamEndCapture(s, &graph), "EP end");
         check(cudaGraphInstantiate(&exec, graph, 0), "EP instantiate");
@@ -507,7 +510,7 @@ int main() try {
             check(cudaMemcpyAsync(output.data(), dy, bytes, cudaMemcpyDeviceToHost, s), "EP output");
             check(cudaStreamSynchronize(s), "EP whole pass sync");
             const auto counts = team->finish(i ? 8 : 0,i != 0);
-            if (counts.gpu_picks != stats.gpu_picks + (i+1)*8*picks || counts.cpu_picks)
+            if (counts.gpu_picks != stats.gpu_picks + (steps+i)*8*picks || counts.cpu_picks)
                 throw std::runtime_error("EP replay counters");
             for (int j = 0; j < 8*dim; ++j)
                 if (output[j] != (i == 1 ? 0.f : eager[j]))

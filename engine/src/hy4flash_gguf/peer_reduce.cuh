@@ -59,6 +59,54 @@ inline bool connect(int ranks, Word* const* scratch) {
     return true;
 }
 
+// Optional stream handshakes inside one resident verifier graph. Only
+// CUDA events at the entrance and exit cross devices. Each participant
+// polls its own memory and stores a single aligned word on its peer.
+// There is one outstanding step. No peer can publish the next result
+// until the primary has consumed the current one and released its input.
+struct alignas(128) StepWord { Word value; };
+template<int R> struct Steps {
+    StepWord* local[R];  // [0] sequence, [1..R-1] ready or complete
+};
+
+static __device__ __forceinline__ void wait_step(StepWord* local, Word step, unsigned* error) {
+    if (*reinterpret_cast<volatile unsigned*>(error)) return;
+    const auto start = clock64();
+    while (*reinterpret_cast<volatile Word*>(&local->value) != step) {
+        if (clock64()-start > 500000000ULL) { atomicOr(error,8u); return; }
+    }
+    __threadfence_system();
+}
+
+template<int R, bool Start>
+static __global__ void step_primary(Steps<R> steps, unsigned* error) {
+    __shared__ Word tag;
+    if (!threadIdx.x) {
+        if constexpr (Start) ++steps.local[0][0].value;
+        tag = steps.local[0][0].value;
+    }
+    __syncthreads();
+    const int g = threadIdx.x+1;
+    if (g >= R) return;
+    if constexpr (Start) {
+        __threadfence_system();
+        *reinterpret_cast<volatile Word*>(&steps.local[g][1].value) = tag;
+    } else wait_step(&steps.local[0][g],tag,error);
+}
+
+template<int R, bool Start>
+static __global__ void step_peer(Steps<R> steps, int g, unsigned* error) {
+    if (threadIdx.x) return;
+    auto& tag = steps.local[g][0].value;
+    if constexpr (Start) {
+        ++tag;
+        wait_step(&steps.local[g][1],tag,error);
+    } else {
+        __threadfence_system();
+        *reinterpret_cast<volatile Word*>(&steps.local[0][g].value) = tag;
+    }
+}
+
 constexpr int threads = 256;
 constexpr int max_pairs = 9 * 3072 / 2;
 constexpr int max_blocks = (max_pairs + threads - 1) / threads;
