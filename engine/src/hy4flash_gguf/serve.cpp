@@ -18,6 +18,7 @@
 #include <stdexcept>
 
 #include <atomic>
+#include <charconv>
 #include <iostream>
 #include <chrono>
 #include <cmath>
@@ -79,7 +80,7 @@ private:
             while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
             {
                 std::lock_guard<std::mutex> lk(m_);
-                q_.push_back(line);
+                q_.push_back(std::move(line));
             }
             cv_.notify_one();
         }
@@ -133,12 +134,18 @@ bool parse_gen(const std::string& line, int& max_new, SamplerConfig& sc, bool& k
     }
     ids.clear();
     const std::string& last = f.back();
-    for (std::size_t i = 0; i < last.size();) {
-        const std::size_t c = last.find(',', i);
-        const std::string t = last.substr(i, c == std::string::npos ? std::string::npos : c - i);
-        if (!t.empty()) ids.push_back((std::int32_t) std::strtol(t.c_str(), nullptr, 10));
-        if (c == std::string::npos) break;
-        i = c + 1;
+    ids.reserve(last.size() / 4 + 1);
+    const char* end = last.data() + last.size();
+    for (const char* p = last.data(); p != end;) {
+        if (*p == ',') { ++p; continue; }
+        int32_t token;
+        auto parsed = std::from_chars(p, end, token);
+        if (parsed.ec != std::errc{} || (parsed.ptr != end && *parsed.ptr != ',')) {
+            err = "invalid token ID";
+            return false;
+        }
+        ids.push_back(token);
+        p = parsed.ptr;
     }
     if (ids.empty()) { err = "GEN had no ids"; return false; }
     if (sc.top_p <= 0.0f) sc.top_p = 1.0f;   // the server omits it rather than sending 0
@@ -227,9 +234,9 @@ int serve_loop(const ServeState& s) {
     const char* batch = std::getenv("STRATA_HY41_BATCH_SLOTS");
     char* end = nullptr;
     const long count = batch && *batch ? std::strtol(batch, &end, 10) : 0;
-    if ((end && *end) || count < 0 || count > 16 ||
+    if ((end && *end) || count < 0 || count > 32 ||
         (count && (s.mtp || external || gpu_sampling || (slots && *slots > '1')))) {
-        std::printf("ERR batch slots require 1..16 target or DFly slots with host sampling and no snapshots\n");
+        std::printf("ERR batch slots require 1..32 target or DFly slots with host sampling and no snapshots\n");
         std::fflush(stdout);
         return 2;
     }
@@ -251,6 +258,8 @@ int serve_loop(const ServeState& s) {
     std::printf("READY %d stop\n", s.max_context);
     std::fflush(stdout);
 
+    const char* trace = std::getenv("STRATA_HY41_TTFT");
+    const bool trace_ttft = trace && std::atoi(trace);
     auto in = Lines::start();
     std::string line;
     // Reuse only the cache prefix that matches the next request.
@@ -288,6 +297,7 @@ int serve_loop(const ServeState& s) {
             continue;
         }
 
+        const auto received = std::chrono::steady_clock::now();
         int max_new = 1;
         SamplerConfig sc = s.sampler;
         std::vector<std::int32_t> ids;
@@ -348,6 +358,7 @@ int serve_loop(const ServeState& s) {
         SpecDrafter* const proposer_hook = picture ? nullptr : external;
 
         // ---- CONTINUE FROM THE LONGEST SHARED PREFIX.
+        const auto lookup = std::chrono::steady_clock::now();
         std::size_t reuse = 0;
         const std::vector<std::int32_t> no_stops;
         const auto& stop_tokens = ignore_eos ? no_stops : s.stop_tokens;
@@ -360,6 +371,7 @@ int serve_loop(const ServeState& s) {
                 return 2;
             }
         }
+        const auto resumed = std::chrono::steady_clock::now();
         s.cache->len = (int) reuse;
         if (reuse > 0) {
             std::printf("RESUME %zu\n", reuse);
@@ -370,7 +382,7 @@ int serve_loop(const ServeState& s) {
         DflySuffix mtp_lookup(mtp_suffix && request_mtp);
         mtp_lookup.index(ids, (int) ids.size() + max_new);
         long mtp_copies = 0;
-        std::vector<std::int32_t> step = ids;
+        std::vector<std::int32_t> step;
         if (ignore_eos) sc.excluded_token = s.g->eos_token_id;
         Sampler sampler(sc);
         // RNG continuity is explicit. Ordinary requests always use their own seed.
@@ -390,6 +402,14 @@ int serve_loop(const ServeState& s) {
         const float* device_logits=nullptr;
         const auto t_prompt = std::chrono::steady_clock::now();
         double prompt_ms = 0.0;
+        auto first_token = [&] {
+            if (!trace_ttft) return;
+            auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b-a).count(); };
+            std::fprintf(stderr, "HY41_TTFT prompt=%zu reuse=%zu parse_ms=%.3f resume_ms=%.3f "
+                                 "setup_ms=%.3f tail_prefill_ms=%.3f first_decode_ms=%.3f engine_ms=%.3f\n",
+                         ids.size(), reuse, ms(received,lookup), ms(lookup,resumed), ms(resumed,t_prompt),
+                         prompt_ms, ms_since(t_prompt)-prompt_ms, ms_since(received));
+        };
         const char* finish = "length";
         int produced = 0;
         bool failed = false;
@@ -500,6 +520,7 @@ int serve_loop(const ServeState& s) {
                 }
                 std::printf("T %d\n", (int) id);
                 std::fflush(stdout);
+                if (!produced) first_token();
                 ++produced;
                 history.push_back(id);
                 return true;
@@ -715,6 +736,7 @@ int serve_loop(const ServeState& s) {
             }
             std::printf("T %d\n", (int) id);
             std::fflush(stdout);
+            if (!produced) first_token();
             ++produced;
             ++committed;
             history.push_back((std::int32_t) id);

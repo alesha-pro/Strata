@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -24,6 +25,7 @@ void checked(cudaError_t status) {
 
 int shared_prefix(const std::vector<int32_t>& ids, const std::vector<int32_t>& prompt, int limit) {
     const int end = std::min({int(ids.size()), int(prompt.size()), limit});
+    if (end && !std::memcmp(ids.data(), prompt.data(), size_t(end) * sizeof(int32_t))) return end;
     return int(std::mismatch(ids.begin(), ids.begin() + end, prompt.begin()).first - ids.begin());
 }
 
@@ -120,23 +122,31 @@ void set_position(KvCache& kv, IndexerCache* idx, int position) {
 // Each parked slot owns its mapped DSA backing. A single spare pinned device
 // image lets an incoming slot and the live session trade places without eviction.
 struct ConversationCache::Pinned {
-    struct Free { void operator()(unsigned char* ptr) const { cudaFreeHost(ptr); } };
+    struct Free {
+        bool device;
+        explicit Free(bool on_device) : device(on_device) {}
+        void operator()(unsigned char* ptr) const {
+            if (device) cudaFree(ptr);
+            else cudaFreeHost(ptr);
+        }
+    };
     using Buffer = std::unique_ptr<unsigned char, Free>;
-    struct Map { Buffer host; void* alias = nullptr; };
+    struct Map { Buffer host{nullptr, Free{false}}; void* alias = nullptr; };
     struct Slot {
         std::vector<int32_t> ids;
         int first = 0;
         uint64_t age = 0, hash = 0, rng = 0;
         bool rng_complete = false;
-        Buffer image;
+        Buffer image{nullptr, Free{false}};
         std::vector<Map> backing;
     };
     std::vector<Slot> slots;
-    Buffer spare;
+    Buffer spare{nullptr, Free{false}};
     cudaStream_t stream = nullptr, save = nullptr;
-    cudaEvent_t saved = nullptr;
+    cudaEvent_t saved = nullptr, begin_restore = nullptr, end_restore = nullptr;
     uint64_t age = 0;
-    size_t capacity = 0;
+    size_t capacity = 0, scratch = 0;
+    bool resident = false;
     ~Pinned() {
         if (save) {
             cudaStreamSynchronize(save);
@@ -147,12 +157,20 @@ struct ConversationCache::Pinned {
             cudaStreamDestroy(stream);
         }
         if (saved) cudaEventDestroy(saved);
+        if (begin_restore) cudaEventDestroy(begin_restore);
+        if (end_restore) cudaEventDestroy(end_restore);
     }
 
     static Buffer allocate(size_t bytes, unsigned flags = cudaHostAllocDefault) {
         void* p = nullptr;
         checked(cudaHostAlloc(&p, bytes, flags));
-        return Buffer(static_cast<unsigned char*>(p));
+        return Buffer(static_cast<unsigned char*>(p), Free{false});
+    }
+
+    static Buffer allocate_device(size_t bytes) {
+        void* p = nullptr;
+        checked(cudaMalloc(&p, bytes));
+        return Buffer(static_cast<unsigned char*>(p), Free{true});
     }
 
     // Filter obvious misses only. A hit always needs an exact ID comparison.
@@ -174,27 +192,42 @@ void ConversationCache::reserve(const ServeState& s, int slots) {
     std::vector<Region> regions;
     append_regions(regions, kv, nullptr, group);
     const size_t groups = kv.max_tokens / group;
-    size_t mapped = 0, device = 0;
+    const char* mode = std::getenv("STRATA_HY41_SESSION_DEVICE");
+    const bool resident = mode && std::atoi(mode);
+    size_t mapped = 0, device = 0, scratch = 0;
     for (const auto& r : regions) {
         if (r.host_backed) mapped += r.bytes_per_group / group * kv.max_tokens;
         else device += region_park_bytes(r, groups);
+        scratch = std::max(scratch, region_park_bytes(r, groups));
     }
     if (s.g->idx_key_dim > 0)
         for (const auto& l : s.g->layers)
             if (l.attention != Attention::Sliding)
                 device += groups * indexer_pool_row_bytes(s.g->idx_key_dim, indexer_format_default());
-    const size_t total = device * slots + (slots - 1) * (mapped + sizeof(int32_t) * kv.max_tokens);
+    if (resident && mapped)
+        throw std::invalid_argument("SESSION_DEVICE requires DSA_TIERED=0");
+    if (s.g->idx_key_dim > 0)
+        scratch = std::max(scratch, groups * indexer_pool_row_bytes(s.g->idx_key_dim, indexer_format_default()));
+    const size_t total = (resident ? 0 : device * slots) +
+                         (slots - 1) * (mapped + sizeof(int32_t) * kv.max_tokens);
     if (!device || !strata::core::conversation_memory_admit(strata::core::available_host_bytes(), total, 0))
         throw std::runtime_error("insufficient host RAM for pinned session pool");
     auto pool = std::make_unique<Pinned>();
     pool->capacity = device;
+    pool->scratch = scratch;
+    pool->resident = resident;
     checked(cudaStreamCreateWithFlags(&pool->stream, cudaStreamNonBlocking));
     checked(cudaStreamCreateWithFlags(&pool->save, cudaStreamNonBlocking));
     checked(cudaEventCreateWithFlags(&pool->saved, cudaEventDisableTiming));
-    pool->spare = Pinned::allocate(device);
+    const char* trace = std::getenv("STRATA_HY41_TTFT");
+    if (trace && std::atoi(trace)) {
+        checked(cudaEventCreate(&pool->begin_restore));
+        checked(cudaEventCreate(&pool->end_restore));
+    }
+    pool->spare = resident ? Pinned::allocate_device(scratch) : Pinned::allocate(device);
     pool->slots.resize(slots - 1);
     for (auto& slot : pool->slots) {
-        slot.image = Pinned::allocate(device);
+        slot.image = resident ? Pinned::allocate_device(device) : Pinned::allocate(device);
         slot.ids.reserve(kv.max_tokens);
         for (const auto& r : regions) if (r.host_backed) {
             slot.backing.emplace_back();
@@ -205,6 +238,7 @@ void ConversationCache::reserve(const ServeState& s, int slots) {
     }
     std::fprintf(stderr, "HY41_SESSIONS slots=%d device_image=%zu mapped_per_slot=%zu host_budget=%zu\n",
                  slots, device, mapped, total);
+    if (resident) std::fprintf(stderr, "HY41_SESSIONS extra_vram=%zu\n", device * (slots-1) + scratch);
     pinned_ = std::move(pool);
 }
 
@@ -240,6 +274,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
             return peer::reusable_rows(shared,source,int(prompt.size()),group,tile);
         return aligned(shared);
     };
+    const auto lookup = std::chrono::steady_clock::now();
     const int common = shared_prefix(live, prompt, available);
     const int last = int(prompt.size()) - 1; // replay last prompt token for logits
     // The verifier may have written rejected rows past the committed end.
@@ -265,7 +300,6 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
     rng_valid_ = false;
     if (pinned_) {
         auto& pool = *pinned_;
-        const auto start = std::chrono::steady_clock::now();
         const uint64_t hash = Pinned::key(prompt);
         Pinned::Slot *donor = nullptr, *lru = nullptr;
         for (auto& slot : pool.slots) {
@@ -277,6 +311,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
                 donor = &slot;
             }
         }
+        const auto start = std::chrono::steady_clock::now();
         auto* idx = forward_indexer(*s.fo->dense);
         const int valid = idx ? std::min(available, idx->valid_pos) : available;
         int capture = aligned(valid);
@@ -300,7 +335,10 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
             forward_session_changed(*s.fo->dense);
             if (s.dfly) s.dfly->drafter.invalidate_graphs();
         }
-        size_t wr = 0, rd = 0, h2d = 0, mapped = 0;
+        // This stream interval includes waits for overlapping saves and
+        // hot-row refresh. It is nested in swap_ms, not additive.
+        if (pool.begin_restore) checked(cudaEventRecord(pool.begin_restore, pool.stream));
+        size_t wr = 0, rd = 0, h2d = 0, mapped = 0, d2d = 0;
         for (const auto& r : regions) {
             const int b = r.block_id;
             if (r.host_backed) {
@@ -321,6 +359,27 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
             }
             const size_t out = region_park_bytes(r, capture / group);
             const size_t in = region_park_bytes(r, stored);
+            if (pool.resident) {
+                // Fixed offsets allow different lengths to trade places with
+                // just one plane of temporary space. Keep every live pointer
+                // stable across the exchange, including graph-bound buffers.
+                const size_t cap = region_park_bytes(r, kv.max_tokens / group);
+                if (cap > pool.scratch || wr + cap > pool.capacity || in > cap || out > cap)
+                    throw std::logic_error("device session region exceeds reservation");
+                auto copy = [&](void* dst, const void* src, size_t bytes) {
+                    if (bytes) checked(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, pool.stream));
+                    d2d += bytes;
+                };
+                auto* image = slot.image.get() + wr;
+                if (donor) {
+                    const size_t n = r.ring_cap_groups ? in : best / group * r.bytes_per_group;
+                    if (out) copy(pool.spare.get(), image, n);
+                    copy(image, r.ptr, out);
+                    copy(r.ptr, out ? pool.spare.get() : image, n);
+                } else copy(image, r.ptr, out);
+                wr += cap;
+                continue;
+            }
             if (wr + out > pool.capacity || rd + in > pool.capacity)
                 throw std::logic_error("session region layout exceeds reserved image");
             if (out) {
@@ -341,6 +400,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
             wr += out;
             rd += in;
         }
+        if (pool.end_restore) checked(cudaEventRecord(pool.end_restore, pool.stream));
         checked(cudaStreamSynchronize(pool.save));
         checked(cudaStreamSynchronize(pool.stream));
         if (!donor && !slot.ids.empty()) ++evictions_;
@@ -353,7 +413,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
         slot.rng = rng_;
         // A cropped KV image must not restore a sampler from a later token.
         slot.rng_complete = rng_complete_ && saved == int(live.size());
-        slot.image.swap(pool.spare);
+        if (!pool.resident) slot.image.swap(pool.spare);
         rng_ = incoming_rng;
         rng_complete_ = full_match;
         rng_valid_ = full_match;
@@ -361,9 +421,16 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
         set_position(kv, idx, best);
         const double ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - start).count();
+        if (pool.begin_restore) {
+            float h2d_ms = 0;
+            checked(cudaEventElapsedTime(&h2d_ms, pool.begin_restore, pool.end_restore));
+            std::fprintf(stderr, "HY41_LOOKUP prefix_match_ms=%.3f swap_h2d_ms=%.3f swap_d2d_ms=%.3f\n",
+                         std::chrono::duration<double, std::milli>(start-lookup).count(),
+                         pool.resident ? 0.0 : h2d_ms, pool.resident ? h2d_ms : 0.0);
+        }
         std::fprintf(stderr, "HY41_SESSION hit=%d saved=%d reuse=%d d2h=%zu image_h2d=%zu "
-                             "mapped_regions=%zu evictions=%zu swap_ms=%.3f\n",
-                     donor != nullptr, capture, best, wr, h2d, mapped, evictions_, ms);
+                             "mapped_regions=%zu evictions=%zu swap_ms=%.3f d2d=%zu\n",
+                     donor != nullptr, capture, best, pool.resident ? 0 : wr, h2d, mapped, evictions_, ms, d2d);
         return best;
     }
     if (!slots_ || !budget_) return resume_live();
