@@ -2,6 +2,7 @@
 // use generated IQ2_XXS rows. Optional: GU_TYPE DOWN_TYPE expert.bin [peer]
 // for the same test with a real concatenated gate/up/down expert sample.
 #include "strata/hy4flash_gguf/smart_cache.hpp"
+#include "strata/hy4flash_gguf/smart_policy.hpp"
 #include "strata/hy4flash_gguf/attention.hpp"
 #include "strata/hy4flash_gguf/cpu/own_rows.hpp"
 #include "strata/quant/fp16.hpp"
@@ -10,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <random>
@@ -75,6 +77,15 @@ int main(int argc, char** argv) try {
     cfg.pin_pct=25;
     cfg.moves=2;
     cfg.min_picks=2;
+    const char* pf=std::getenv("STRATA_HY4_FLASH_SMART_PREFETCH");
+    const char* width=std::getenv("STRATA_HY4_FLASH_SMART_WIDTH");
+    const int fills=!peer && pf && std::atoi(pf) && width ? std::max(1,std::atoi(width)) : 1;
+    if (fills>1) {
+        cfg.pin_pct=50;
+        cfg.moves=2*fills;
+        cfg.hints.reset(new smart::Hints[3]);
+        cfg.hint_blocks=3;
+    }
     if (peer) { cfg.peer=1; cfg.peer_bytes=17*f.bytes; }
     const size_t bytes=(peer?17:34)*f.bytes;
     if (!peer) cfg.prompt_bytes=bytes/2;
@@ -136,6 +147,10 @@ int main(int argc, char** argv) try {
                 require(jobs==16,"expected shared CPU weight passes");
                 const int replays=m==1 && phase==0?32:3;
                 for (int it=0;it<replays;++it) {
+                    if (cfg.hints && (it || phase || m>1)) {
+                        const float confidence[]={1,1,1,1,1,1};
+                        cfg.hints[2].publish(h->ids+it%10,confidence,6,6,0.5f);
+                    }
                     check(cudaGraphLaunch(exec,s));
                     check(cudaMemcpyAsync(h->result,device->result,sizeof(h->result),cudaMemcpyDeviceToHost,s));
                     check(cudaStreamSynchronize(s));
@@ -211,7 +226,10 @@ int main(int argc, char** argv) try {
                 seen[map[id]]=true;
                 ++resident;
             }
-            require(resident==16,"prompt view exposed spare slot");
+            // In multi-fill mode only the second layer has a predecessor
+            // to issue forecasts. The first retains its four seed slots.
+            const int expected=fills>1 && b==1 ? 4 : 17-fills;
+            require(resident==expected,"prompt view exposed spare slot");
         }
         require(cache.stats().picks==st.picks && cache.stats().moves==st.moves,"prompt trained answer policy");
         std::printf("smart graph gu=%d down=%d devices=%d M=1..8 layers=%llu hits=%llu/%llu peer_hits=%llu "
