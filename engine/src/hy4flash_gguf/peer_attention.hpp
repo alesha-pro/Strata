@@ -51,6 +51,8 @@ struct SequenceOutput {
     int gate_type, wo_type;
     float* result;
     bool prepared = false;
+    // Optional ungated full-width rows for device parity diagnostics.
+    float* raw = nullptr;
 };
 
 struct AttentionTile {

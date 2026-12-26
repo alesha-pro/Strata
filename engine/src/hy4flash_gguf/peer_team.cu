@@ -1762,6 +1762,8 @@ public:
             mla_attention(qa,rope,lat,pe,kKvQ8,sinks,weights[2],x.vt,512,64,256,h,m,x.n_kv,
                           pos,keys,x.window,1.f/16.f,y,sc,s,x.stride,nullptr,sel,x.n_sel,x.max_sel,
                           nullptr,x.ring,x.linear,false,nullptr,h*R);
+            if (out.raw) check(cudaMemcpyAsync(out.raw+size_t(begin)*width,y,ne*256ull*4,
+                                               cudaMemcpyDefault,s),"EP sequence raw output");
             if (!r.wo->native(hidden,out.gate_type,weights[3],q,m,width,3072))
                 throw std::runtime_error("EP sequence gate");
             auto* gated = reinterpret_cast<uint16_t*>(rope);

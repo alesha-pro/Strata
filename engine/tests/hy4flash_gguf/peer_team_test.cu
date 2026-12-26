@@ -252,6 +252,7 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
         auto* qr = gpu<float>(m*heads*64);
         auto* qa = gpu<float>(m*heads*512);
         auto* y = gpu<float>(m*width);
+        auto* raw = gpu<float>(m*width);
         auto* out = gpu<float>(m*3072);
         auto* sc = gpu<char>(std::max({mla_absorb_scratch_bytes(192,m,heads),
             mla_attention_scratch_bytes(512,256,heads,m,stride,cells,false,window),
@@ -292,6 +293,7 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
             for (void* p : std::vector<void*>{proj,residual,packed}) check(cudaFree(p),"free latent");
             std::puts("sequence QA, Q8 residual, compressed and rotary KV exact");
         }
+        bool exact = true;
         for (int pass=0; pass<3; ++pass) {
             const int base = pass == 2 && !ring ? m : pass*m, live = base+m;
             std::iota(pos.begin(),pos.end(),base);
@@ -315,12 +317,13 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
             mla_absorb(q,k,8,256,192,512,heads,m,qa,sc,stream);
             mla_attention(qa,qr,dl,dp,kKvQ8,ds,v,8,512,64,256,heads,m,live,at,kp,
                           window,1.f/16,y,sc,stream,stride,nullptr,sel,cells,cells,nullptr,ring,true,false);
+            check(cudaMemcpyAsync(q,y,m*width*4,cudaMemcpyDeviceToDevice,stream),"before gate");
             mla_output(y,src,gate,8,wo,8,src,3072,width,m,1e-6f,out,sc,stream,input,nullptr,nullptr,0,true);
             check(cudaMemcpyAsync(ref.data(),out,ref.size()*4,cudaMemcpyDeviceToHost,stream),"sequence reference");
             check(cudaMemsetAsync(out,0xff,got.size()*4,stream),"sequence poison");
             team.sequence({heads,heads,m,live,stride,window,ring,q,qr,ds,k,v,dl,dp,8,8,at,kp,nullptr,
                            sel,cells,cells,true,false,nullptr,y,0,qb,latent.f16,8,10000.f},
-                          {input.f16,gate,wo,8,8,out},stream);
+                          {input.f16,gate,wo,8,8,out,false,raw},stream);
             check(cudaMemcpyAsync(got.data(),out,got.size()*4,cudaMemcpyDeviceToHost,stream),"sequence result");
             check(cudaStreamSynchronize(stream),"sequence join");
             float delta = 0;
@@ -328,12 +331,18 @@ static void check_heads(Team& team, int heads, int window, cudaStream_t stream) 
                 if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) throw std::runtime_error("nonfinite sequence");
                 delta = std::max(delta,std::abs(got[i]-ref[i]));
             }
-            std::printf("sequence heads=%d rows=%d window=%d pass=%d max_abs=%g\n",heads,m,window,pass,delta);
-            if (delta != 0) throw std::runtime_error("sequence result mismatch");
+            std::vector<float> ref_y(m*width), got_y(m*width);
+            check(cudaMemcpy(ref_y.data(),q,m*width*4,cudaMemcpyDeviceToHost),"raw reference");
+            check(cudaMemcpy(got_y.data(),raw,m*width*4,cudaMemcpyDeviceToHost),"raw shard result");
+            const bool same = ref_y == got_y;
+            std::printf("sequence heads=%d rows=%d window=%d pass=%d before_gate=%d max_abs=%g\n",
+                        heads,m,window,pass,int(same),delta);
+            exact = exact && same && delta == 0;
         }
         mat_ctx_release();
-        for (void* p : std::vector<void*>{gate,wo,src,q8,q,qr,qa,y,out,sc,at,sel})
+        for (void* p : std::vector<void*>{gate,wo,src,q8,q,qr,qa,y,raw,out,sc,at,sel})
             if (p) check(cudaFree(p),"free sequence");
+        if (!exact) throw std::runtime_error("sequence result mismatch");
     }
     for (void* p : std::vector<void*>{k,v,qb,dl,dp,ds,kp}) check(cudaFree(p), "free");
 }
