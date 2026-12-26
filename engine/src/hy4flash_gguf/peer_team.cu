@@ -124,6 +124,14 @@ struct Rank : Arena {
         bool loaded{}, latent_loaded{};
     };
     std::map<int,Replica> replica;
+    struct IndexPool {
+        char* rows{};
+        const void* source{};
+        size_t capacity{};
+        uint64_t epoch{};
+        int end{}, live{}, format{};
+    };
+    std::map<int,IndexPool> pools;
     int32_t *ids{}, *index{};
     float *input{}, *weights{}, *parts{}, *gate{}, *up{}, *projection{};
     uint8_t *q{}, *hidden{}, *staging{};
@@ -1494,6 +1502,40 @@ public:
         if (timing && rows > window) routed->mark(static_cast<cudaStream_t>(stream));
     }
 
+    // A completed index pool is immutable. On a contiguous pass, publish
+    // only newly completed groups. An interrupted pool is still computed on
+    // the primary and does not enter this mirror until its last token arrives.
+    const void* index_prefix(const IndexTile& x, int g) {
+        const auto& range = index_range;
+        if (range.block < 0 || range.base < 0 || range.capacity < x.live ||
+            x.pool <= 0 || (range.base+x.rows)/x.pool != x.live) return nullptr;
+        const size_t row = indexer_pool_row_bytes(128,x.format);
+        auto& r = a[g];
+        auto [it,first] = r.pools.try_emplace(range.block);
+        auto& pool = it->second;
+        if (first) {
+            const size_t bytes = size_t(range.capacity)*row;
+            size_t free,total;
+            check(cudaMemGetInfo(&free,&total),"EP index pool budget");
+            if (free < sequence_reserve[g]+bytes) return nullptr;
+            pool.rows = r.template alloc<char>(bytes);
+            pool.capacity = bytes;
+        }
+        if (pool.capacity < row*x.live) return nullptr;
+        const bool append = pool.epoch == prefix_epoch && pool.end == range.base &&
+            pool.source == x.pools && pool.format == x.format && pool.live == range.base/x.pool;
+        const size_t offset = append ? row*pool.live : 0;
+        if (row*x.live > offset)
+            check(cudaMemcpyPeerAsync(pool.rows+offset,g,static_cast<const char*>(x.pools)+offset,
+                                      0,row*x.live-offset,r.stream),"EP pooled prefix");
+        pool.epoch = prefix_epoch;
+        pool.end = range.base+x.rows;
+        pool.source = x.pools;
+        pool.live = x.live;
+        pool.format = x.format;
+        return pool.rows;
+    }
+
     void index(const IndexTile& x, void* stream) override {
         Restore restore;
         auto main = static_cast<cudaStream_t>(stream);
@@ -1518,7 +1560,9 @@ public:
             size_t room = capacity;
             // Replicate the compact pooled prefix once per layer. For an
             // unusually small arena, reads may use the verified peer mapping.
-            if (g && key_words + row_words <= room) {
+            const void* cached = g ? index_prefix(x,g) : nullptr;
+            if (cached) keys = cached;
+            else if (g && key_words + row_words <= room) {
                 check(cudaMemcpyPeerAsync(base, g, x.pools, 0, key_bytes, s), "EP pooled keys");
                 keys = base;
                 base += key_words;
@@ -1597,8 +1641,10 @@ public:
         plan.rows = x.rows;
         plan.capacity = capacity;
         const int width = x.heads*256;
-        if (!pgemm::dequant_supported(x.qt) || !pgemm::dequant_supported(x.gate_type) ||
-            !pgemm::dequant_supported(x.wo_type)) return false;
+        // mat_apply consumes the original FP32 activation for F32 and
+        // BF16 projections. Those must never round through a half image.
+        auto native = [](int type) { return type != 0 && type != 30 && pgemm::dequant_supported(type); };
+        if (!native(x.qt) || !native(x.gate_type) || !native(x.wo_type)) return false;
         auto size = [](int type, int n, int cols) {
             return type == 30 || type == 1 ? size_t(n)*cols*2 : own::mmvq_weight_bytes(type,n,cols);
         };
@@ -1609,7 +1655,7 @@ public:
         plan.bytes[4] = size(x.wo_type,width,3072);
         const bool project = x.qa_type >= 0 && x.kva_type >= 0;
         if (project) {
-            if (!pgemm::dequant_supported(x.qa_type) || !pgemm::dequant_supported(x.kva_type)) return false;
+            if (!native(x.qa_type) || !native(x.kva_type)) return false;
             plan.bytes[5] = size(x.qa_type,3072,1024);
             plan.bytes[6] = size(x.kva_type,3072,576);
             plan.bytes[7] = 1024*4;

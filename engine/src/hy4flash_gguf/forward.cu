@@ -7237,6 +7237,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 iw.compressor_norm = ix_cn.as<float>();
                 iw.ape = ix_ape.as<float>();
                 if (profile::active) profile::start("dsa_indexer", stream, index_flops(g, plan, base_pos, nt));
+                peer::Team::IndexPass index_pass(sequence ? iw.query_team : nullptr,
+                                                  il,base_pos,wk.idx->max_pool);
                 indexer_select(*wk.idx, ilayer, iw, plan, cur_in.q8, reduced.as<float>(), pj.q_resid_q8,
                                pj.q_resid, mc, n_embd, q_lora, g.idx_heads, n_rot, nt, base_pos,
                                query_pos, rope_base, rms_eps, ix_sel.as<int32_t>(), ix_sc.p,

@@ -54,10 +54,27 @@ struct Stats {
 class Team {
     int ragged_rows_ = 0;
 protected:
+    struct IndexRange {
+        int block = -1, base = 0, capacity = 0;
+    } index_range;
     uint64_t prefix_epoch = 1;
     bool ragged_window(int rows) const { return rows == ragged_rows_; }
 public:
     void invalidate_prefix() { ++prefix_epoch; }
+    // Only the contiguous prefill caller knows the block and absolute base.
+    // Bind them for this indexer call, including the no-selection case.
+    class IndexPass {
+        Team* team;
+        IndexRange previous;
+    public:
+        IndexPass(Team* t, int block, int base, int capacity)
+            : team(t), previous(t ? t->index_range : IndexRange{}) {
+            if (t) t->index_range = {block,base,capacity};
+        }
+        ~IndexPass() { if (team) team->index_range = previous; }
+        IndexPass(const IndexPass&) = delete;
+        IndexPass& operator=(const IndexPass&) = delete;
+    };
     // A layer's MoE callback receives a row count but carries no slot
     // metadata. Only an explicitly bound decode pass can opt into splitting.
     class RaggedPass {

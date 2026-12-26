@@ -103,6 +103,37 @@ static void check_index(Team& team, int m, int live, int fmt, cudaStream_t s) {
     check(cudaStreamSynchronize(s),"index join");
     if (ref != result) throw std::runtime_error("EP index mismatch");
     std::printf("index rows=%d pools=%d format=%d exact=%zu\n",m,live,fmt,result.size());
+    if (sequence_parallel() && fmt == kIdxF16) {
+        // Odd split point exercises the pool that straddles the two calls.
+        // Invalidate at the exact continuation position on the second pass.
+        const int split = m/2, base = live*4-m;
+        auto part = [&](int first, int n) {
+            Team::IndexPass pass(&team,0,base+first,live);
+            team.index({dq+first*2048,dw+first*16,pooled,dp+first,out+first*cells,fmt,
+                        (base+first+n)/4,n,4,top,cells,true},s);
+        };
+        for (int pass=0; pass<2; ++pass) {
+            check(cudaMemsetAsync(out,0x80,ref.size()*4,s),"poison pooled selections");
+            part(0,split);
+            if (pass) {
+                team.invalidate_prefix();
+                check(cudaMemsetAsync(pooled,0,size_t(live/2)*indexer_pool_row_bytes(128,fmt),s),
+                      "replace pooled prefix");
+                const int n = m-split;
+                indexer_score_and_select(dq+split*2048,dw+split*16,pooled,fmt,scores,out+split*cells,
+                                         live,live,n,4,top,cells,dp+split,true,true,s);
+                check(cudaMemcpyAsync(ref.data()+split*cells,out+split*cells,n*cells*4,
+                                      cudaMemcpyDeviceToHost,s),"replaced pool reference");
+                check(cudaMemsetAsync(out+split*cells,0x80,n*cells*4,s),"poison replaced tail");
+            }
+            part(split,m-split);
+            check(cudaMemcpyAsync(result.data(),out,result.size()*4,cudaMemcpyDeviceToHost,s),
+                  "pooled prefix result");
+            check(cudaStreamSynchronize(s),"pooled prefix join");
+            if (ref != result) throw std::runtime_error("EP pooled prefix mismatch");
+        }
+        std::puts("incremental and replaced index pools exact");
+    }
     for (void* buf : std::vector<void*>{dq,dw,dk,pooled,dp,out,scores}) check(cudaFree(buf),"index free");
 }
 
