@@ -1252,7 +1252,8 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             }
             // Keep complete Q8_1 groups on the thread which produced them.
             const int tile = fused_quant_ && mode_ == 5 ? 32 : 1;
-            const int64_t g0 = (R/tile * j / T)*tile, g1 = (R/tile * (j + 1) / T)*tile;
+            const int64_t g0 = weighted_ ? strip_[j] : (R/tile * j / T)*tile;
+            const int64_t g1 = weighted_ ? strip_[j+1] : (R/tile * (j + 1) / T)*tile;
             for (int64_t g = g0; g < g1;) {
                 const int e = (int) (g / h), l0 = (int) (g % h);
                 const int l1 = (int) std::min<int64_t>(h, l0 + (g1 - g));
@@ -1429,6 +1430,37 @@ void ExpertPool::prepare_split_multi_native() {
     if (split_native_.empty()) split_native_.resize(kMaxSplitMulti);
 }
 
+// Claims stay dynamic. Balance their estimated work as well as their row
+// counts: a fixed weight unpack plus one dot per routed token. On Zen 2
+// the measured fixed cost is roughly two extra dots for Q3_K and IQ2_S.
+bool ExpertPool::plan_strips(int experts, int height, int tile) {
+    if (!fused_quant_ || experts < 2 || mtasks_ > kMaxStrips || height % tile) return false;
+    const int tiles = height / tile;
+    if (tiles * experts <= mtasks_) return false;
+    int cost = 0;
+    bool mixed = false;
+    for (int e = 0; e < experts; ++e) {
+        cost += 2 + mjobs_[e].nt;
+        mixed |= mjobs_[e].nt != mjobs_[0].nt;
+    }
+    if (!mixed) return false;
+    strip_[0] = 0;
+    int e = 0, prefix = 0, unit = 2 + mjobs_[0].nt;
+    for (int i = 1; i < mtasks_; ++i) {
+        const int goal = int(int64_t(cost) * tiles * i / mtasks_);
+        while (goal >= prefix + tiles * unit) {
+            prefix += tiles * unit;
+            unit = 2 + mjobs_[++e].nt;
+        }
+        // Whole activation blocks for gate/up, whole cache lines for down.
+        // Leave at least one tile per outstanding claim after rounding.
+        const int boundary = e * tiles + (goal - prefix + unit/2) / unit;
+        strip_[i] = tile * std::clamp(boundary, strip_[i-1]/tile + 1, tiles*experts - (mtasks_-i));
+    }
+    strip_[mtasks_] = experts * height;
+    return true;
+}
+
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, NativeArithmetic arithmetic) {
     if (n <= 0) return;
     prepare_split_multi_native();
@@ -1444,6 +1476,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         mrows_ = (int64_t) nb * f.n_ff;
         mtasks_ = numa_n_ > 0 ? numa_plan_phase((int) f.n_ff, nb) : phase_tasks(mrows_);
         if (fused_quant_) mtasks_ = (std::min)(mtasks_, int(mrows_/32));
+        weighted_ = plan_strips(nb, int(f.n_ff), 32);
         const auto a = std::chrono::steady_clock::now();
         run_phase(5, mtasks_);
         const auto b = std::chrono::steady_clock::now();
@@ -1456,6 +1489,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         const auto c = std::chrono::steady_clock::now();
         mrows_ = (int64_t) nb * f.n_embd;
         mtasks_ = numa_n_ > 0 ? numa_plan_phase((int) f.n_embd, nb) : phase_tasks(mrows_);
+        weighted_ = plan_strips(nb, int(f.n_embd), 16);
         run_phase(6, mtasks_);
         const auto d = std::chrono::steady_clock::now();
         ms_multi_gu += std::chrono::duration<double, std::milli>(b - a).count();

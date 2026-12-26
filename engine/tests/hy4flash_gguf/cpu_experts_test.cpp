@@ -112,15 +112,16 @@ static void fill_row(std::uint8_t* row, int type, std::int64_t k, Rng& r) {
 
 // Route one shared expert at a different rank for each token. Check the
 // entire scatter, including untouched ranks, against independent M=1 calls.
-static bool shared_expert(CpuExperts& pool, int type, bool packed) {
-    constexpr int dim = 1536, n = 8, top = 16;
+static bool shared_expert(CpuExperts& pool, int type, bool packed, int dim) {
+    constexpr int ff = 1536, n = 8, top = 16;
     c::NativeFmt f{};
     std::string err;
-    if (!pool.make_format(type,type,dim,dim,10.f,f,err)) return false;
+    if (!pool.make_format(type,type,dim,ff,10.f,f,err)) return false;
     f.q8_1 = packed;
     std::vector<uint8_t> w(f.bytes), act(n*f.act_bytes);
     Rng rng{uint32_t(71+type)};
-    for (int i = 0; i < 3*dim; ++i) fill_row(w.data()+i*f.gu_row,type,dim,rng);
+    for (int i = 0; i < 2*ff; ++i) fill_row(w.data()+i*f.gu_row,type,dim,rng);
+    for (int i = 0; i < dim; ++i) fill_row(w.data()+f.down_off+i*f.d_row,type,ff,rng);
     const uint8_t* planes[] = {w.data(),w.data()+f.up_off,w.data()+f.down_off};
     const uint8_t* g[top] = {planes[0]}, *u[top] = {planes[1]}, *d[top] = {planes[2]};
     int32_t ids[n*top] = {};
@@ -150,7 +151,25 @@ static bool shared_expert(CpuExperts& pool, int type, bool packed) {
     high = 0x7e;
     if (run(n) || err != "non-finite CPU window output") return false;
     high = saved;
-    return run(n) && !std::memcmp(ref.data(),got.data(),got.size()*sizeof(float));
+    if (!run(n) || std::memcmp(ref.data(),got.data(),got.size()*sizeof(float))) return false;
+
+    // Uneven strips can cross expert boundaries. Route the last job to
+    // every token, with shorter jobs scattered before it.
+    CpuExperts::WindowJob jobs[top]{};
+    std::vector<float> mixed(got.size(),-123.f);
+    std::fill(got.begin(),got.end(),-123.f);
+    for (int j = 0; j < top; ++j) {
+        auto& job = jobs[j];
+        std::copy_n(planes,3,job.plane);
+        job.count = 1 + j%8;
+        for (int t = 0; t < job.count; ++t) {
+            job.entries[t] = t*top+j;
+            const int rank = (t*7+3)%top;
+            std::copy_n(ref.data()+(t*top+rank)*dim,dim,mixed.data()+job.entries[t]*dim);
+        }
+    }
+    return pool.compute_window(f,jobs,top,n,x.data(),got.data(),err,packed ? act.data() : nullptr)
+        && !std::memcmp(mixed.data(),got.data(),got.size()*sizeof(float));
 }
 
 int main() {
@@ -160,7 +179,11 @@ int main() {
         for (bool packed : {false,true}) {
             char msg[96];
             std::snprintf(msg,sizeof msg,"type %d packed %d M=2..8 bitwise scatter and nonfinite recovery",type,int(packed));
-            check(shared_expert(pool,type,packed),msg);
+            check(shared_expert(pool,type,packed,1536),msg);
+            if (type == 11 || type == 22) {
+                std::snprintf(msg,sizeof msg,"type %d packed %d K=3072 uneven M=1..8",type,int(packed));
+                check(shared_expert(pool,type,packed,3072),msg);
+            }
         }
     }
     std::string err;

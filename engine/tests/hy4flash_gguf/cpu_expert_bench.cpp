@@ -1,6 +1,6 @@
 // Speed of the Hy4 CPU experts through the public CpuExperts API (the same source builds against the old ggml-cpu based
 // library and against Strata's own row kernels), plus, with -DBENCH_OWN_ROWS, each row-kernel tier on one expert's three
-// matrices on one thread.  usage: cpu_expert_bench [gate_up_type=12] [down_type=14] [workers=8] [experts=64] [iters=300] [--window]
+// matrices on one thread.  usage: cpu_expert_bench [gate_up_type=12] [down_type=14] [workers=8] [experts=64] [iters=300] [--window|--mixed]
 #include "strata/hy4flash_gguf/cpu_experts.hpp"
 #include "strata/hy4flash_gguf/cpu/native_expert.hpp"
 
@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace c = strata::hy4_flash::cpu;
@@ -50,7 +51,8 @@ int main(int argc, char** argv) {
     const int workers = argc > 3 ? std::atoi(argv[3]) : 8, nexp = argc > 4 ? std::atoi(argv[4]) : 64;
     const int iters = argc > 5 ? std::atoi(argv[5]) : 300;
     const bool window = argc == 7 && std::strcmp(argv[6], "--window") == 0;
-    if (nexp < 1 || iters < 1 || (argc > 6 && !window)) return 2;
+    const bool mixed = argc == 7 && std::strcmp(argv[6], "--mixed") == 0;
+    if (nexp < 1 || iters < 1 || (argc > 6 && !window && !mixed)) return 2;
     const int dim = 1536, ff = 1536;
     std::string err;
     c::NativeFmt f{};
@@ -65,23 +67,22 @@ int main(int argc, char** argv) {
         for (int r = 0; r < dim; ++r) fill(b.data() + f.down_off + r * f.d_row, dt, ff, seed);
     }
 #ifdef BENCH_OWN_ROWS
-    if (window) {
+    if (window || mixed) {
         // Same packed Q8_1 inputs and FP32 rank scatter as a canonical cache miss.
         // Rotate the working set across calls. GB/s counts logical weight bytes,
         // not hardware counters. "effective" counts the equivalent M singleton calls.
         f.q8_1 = true;
         CpuExperts pool(workers, true);
         constexpr int max_m = 8;
-        const int count = std::min(nexp, 8);
         std::vector<float> x(max_m * dim), parts(max_m * 16 * dim);
         std::vector<uint8_t> packed(max_m * f.act_bytes);
         for (int t = 0; t < max_m; ++t) {
             for (int i = 0; i < dim; ++i) x[t*dim+i] = std::sin(i*.051f+t)*1.7f;
             c::native_quant_act(f, x.data()+t*dim, packed.data()+t*f.act_bytes);
         }
-        CpuExperts::WindowJob jobs[8]{};
+        CpuExperts::WindowJob jobs[16]{};
         double single = 0;
-        for (int m : {1, 2, 4, 8}) {
+        auto measure = [&](int count, int m, int gap_us) {
             std::vector<double> times;
             for (int it = 0; it < iters + 20; ++it) {
                 for (int j = 0; j < count; ++j) {
@@ -90,9 +91,11 @@ int main(int argc, char** argv) {
                     job.plane[0] = w;
                     job.plane[1] = w + f.up_off;
                     job.plane[2] = w + f.down_off;
-                    job.count = m;
-                    for (int t = 0; t < m; ++t) job.entries[t] = t*16 + (j+t)%16;
+                    // Leave the heaviest expert last to expose an uneven tail.
+                    job.count = mixed && j+1 < count ? 1+j%3 : m;
+                    for (int t = 0; t < job.count; ++t) job.entries[t] = t*16 + (j+t)%16;
                 }
+                if (gap_us) std::this_thread::sleep_for(std::chrono::microseconds(gap_us));
                 const auto start = Clock::now();
                 if (!pool.compute_window(f, jobs, count, m, nullptr, parts.data(), err, packed.data())) {
                     std::fprintf(stderr, "%s\n", err.c_str());
@@ -101,11 +104,28 @@ int main(int argc, char** argv) {
                 const auto elapsed = Clock::now()-start;
                 if (it >= 20) times.push_back(std::chrono::duration<double, std::micro>(elapsed).count());
             }
-            const double us = median(times)/count;
+            std::sort(times.begin(),times.end());
+            const double med = times[times.size()/2];
+            if (mixed) {
+                std::printf("experts=%d last_M=%d gap_us=%d median_us/call=%.3f p90_us/call=%.3f\n",
+                            count, m, gap_us, med, times[times.size()*9/10]);
+                return 0;
+            }
+            const double us = med/count;
             if (m == 1) single = us;
             const double bw = f.bytes/(us*1e3);
             std::printf("M=%d experts=%d median_us/expert=%.3f weight_GB/s=%.2f effective_GB/s=%.2f vs_single=%.3fx\n",
                         m, count, us, bw, m*bw, m*single/us);
+            return 0;
+        };
+        if (mixed) {
+            for (int n : {1,2,4,8,16}) if (n <= nexp)
+                for (int gap : {0,1000}) {
+                    if (n == 1 && measure(n,1,gap)) return 3;
+                    if (measure(n,8,gap)) return 3;
+                }
+        } else {
+            for (int m : {1,2,4,8}) if (measure(std::min(8,nexp),m,0)) return 3;
         }
         return 0;
     }

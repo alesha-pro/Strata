@@ -372,7 +372,13 @@ private:
     // run_split_multi state: mode 3 = gate/up row parts, 4 = down row parts
     ExpertJobMulti* mjobs_ = nullptr;
     int64_t mrows_ = 0;     // rows of the current multi phase across all its experts (n * FF, then n * H)
-    int mtasks_ = 1;        // equal row ranges the phase is cut into
+    int mtasks_ = 1;        // row ranges the phase is cut into
+    // Optional boundaries for mixed token counts. Shared read-only for
+    // one phase, protected by the same publish/done protocol as mjobs_.
+    static constexpr int kMaxStrips = 3 * 64;
+    int strip_[kMaxStrips+1];
+    bool weighted_ = false;
+    bool plan_strips(int experts, int height, int tile);
     struct SplitBufMulti {
         alignas(64) float ff[MAXT][FF];
         ActQ a2[MAXT];
