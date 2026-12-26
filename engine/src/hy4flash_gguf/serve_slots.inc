@@ -69,6 +69,37 @@ struct IndexBinding {
     ~IndexBinding() { forward_exchange_indexer(dense, slot.index); }
 };
 
+// The forward stream is a blocking CUDA stream. Legacy-stream events
+// bracket the complete pass, including waits for peer and host dispatch.
+// No extra fences in ordinary operation.
+struct SlotTimer {
+    cudaEvent_t begin = nullptr, end = nullptr;
+    double elapsed[17]{};
+
+    static void check(cudaError_t e) {
+        if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+    }
+    void enable() {
+        check(cudaEventCreate(&begin));
+        check(cudaEventCreate(&end));
+    }
+    void start() {
+        if (begin) check(cudaEventRecord(begin, cudaStreamLegacy));
+    }
+    void finish(size_t width) {
+        if (!end) return;
+        check(cudaEventRecord(end, cudaStreamLegacy));
+        check(cudaEventSynchronize(end));
+        float ms = 0;
+        check(cudaEventElapsedTime(&ms, begin, end));
+        elapsed[width] += ms;
+    }
+    ~SlotTimer() {
+        if (begin) cudaEventDestroy(begin);
+        if (end) cudaEventDestroy(end);
+    }
+};
+
 // Return true to process the pending ordinary GEN after all slots drain.
 bool serve_slots(const ServeState& s, Lines& in, int capacity, std::string& first_line) {
     const bool native = first_line.rfind("BGEN ", 0) == 0;
@@ -199,7 +230,15 @@ bool serve_slots(const ServeState& s, Lines& in, int capacity, std::string& firs
     std::vector<float> logits;
     std::vector<DecodeRow> rows;
     std::vector<int32_t> tokens;
-    size_t widths[9]{};
+    // Wide slots are opt-in. Partial peer teams stage cold experts as a
+    // prompt above their decode window. Keep those on the stable path.
+    const char* wide = std::getenv("STRATA_HY41_BATCH_WIDE");
+    const size_t width = wide && std::atoi(wide) && dense.peer_full ? 16 : 8;
+    SlotTimer timer;
+    const char* timing = std::getenv("STRATA_HY41_SLOT_TIMING");
+    if (timing && std::atoi(timing)) timer.enable();
+    size_t widths[17]{};
+    double pass_ms[17]{};
     admit(first_line);
     for (;;) {
         while (active.empty() || in.pending()) {
@@ -207,8 +246,12 @@ bool serve_slots(const ServeState& s, Lines& in, int capacity, std::string& firs
             const bool received = in.next(line);
             const bool solo = native && active.empty() && line.rfind("GEN ", 0) == 0;
             if (!received || line == "QUIT" || solo) {
-                for (int i = 1; i <= 8; ++i) if (widths[i])
-                    std::fprintf(stderr, "HY41_BATCH rows=%d passes=%zu\n", i, widths[i]);
+                for (int i = 1; i <= 16; ++i) if (widths[i])
+                    std::fprintf(stderr, "HY41_BATCH rows=%d passes=%zu forward_ms=%.3f\n",
+                                 i, widths[i], pass_ms[i]);
+                if (timer.begin) for (int i = 1; i <= 16; ++i) if (widths[i])
+                    std::fprintf(stderr, "HY41_SLOT_CUDA rows=%d passes=%zu elapsed_ms=%.3f\n",
+                                 i, widths[i], timer.elapsed[i]);
                 if (s.dfly) s.dfly->drafter.unbind();
                 forward_session_changed(dense);
                 if (solo) first_line = std::move(line);
@@ -231,9 +274,8 @@ bool serve_slots(const ServeState& s, Lines& in, int capacity, std::string& firs
             } else admit(line);
         }
         if (active.size() == 1 && s.dfly) single(*active.front());
-        else for (size_t first = 0; first < active.size(); first += 8) {
-            // Current decode kernels accept M <= 8. Pack 9..16 into two launches.
-            const size_t end = std::min(active.size(), first + 8);
+        else for (size_t first = 0; first < active.size(); first += width) {
+            const size_t end = std::min(active.size(), first + width);
             auto& a = *active[first];
             rows.clear();
             tokens.clear();
@@ -250,9 +292,13 @@ bool serve_slots(const ServeState& s, Lines& in, int capacity, std::string& firs
             opt.history = &a.ids;
             opt.ragged = &rows;
             IndexBinding bind(dense, a);
+            timer.start();
+            const auto started = std::chrono::steady_clock::now();
             if (!forward_prefill(*s.gguf, *s.g, *s.pack, tokens, logits, err, opt)) throw std::runtime_error(err);
             if (logits.size() != size_t(s.vocab) * rows.size()) throw std::runtime_error("short batch logits");
             ++widths[rows.size()];
+            pass_ms[rows.size()] += ms_since(started);
+            timer.finish(rows.size());
             for (size_t j = first; j < end; ++j)
                 active[j]->sample(s, logits.data() + (j - first) * s.vocab);
         }

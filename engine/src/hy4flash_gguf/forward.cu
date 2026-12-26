@@ -5381,7 +5381,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     }
     std::vector<int32_t> pos((std::size_t) nt);
     if (opt.ragged) {
-        if (!opt.isolated_slot || !opt.cache || int(opt.ragged->size()) != nt || nt > 8 ||
+        if (!opt.isolated_slot || !opt.cache || int(opt.ragged->size()) != nt || nt > 16 ||
             opt.picture || opt.dfly || opt.speculative || opt.logits_last_only || g_layer_major ||
             opt.cache != opt.ragged->front().cache || wk.idx.get() != opt.ragged->front().index) {
             err = "invalid multi-session decode layout";
@@ -6256,7 +6256,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, base_pos, 1).engaged !=
             indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, base_pos, nt).engaged;
     const bool pq_window = opt.cache != nullptr && kv_format(*opt.cache) != kKvF32 && nt >= 2 &&
-        (opt.exact_columns || (nt <= kWindowTokens && opt.decode_equivalent && pq_merged_env && !pq_crosses));
+        (opt.exact_columns || ((opt.ragged || nt <= kWindowTokens) && opt.decode_equivalent &&
+                               pq_merged_env && (opt.ragged || !pq_crosses)));
     if (opt.decode_equivalent && pq_merged_env && opt.cache != nullptr && kv_format(*opt.cache) != kKvF32 &&
         nt >= 2 && nt <= kWindowTokens) {
         static int said = 0;
@@ -6334,7 +6335,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
 
     // Use GEMM for eligible prompt chunks while keeping decode on the matvec path.
     MatCtx* mc = nullptr;
-    if (nt > gemm_t()) {
+    // Independent decode columns need the same Q8 matvecs at M=9..16.
+    // The prompt GEMM path changes both the activation and reduction order.
+    if (nt > gemm_t() && !opt.ragged) {
         // The head count is per block (LayerSpec::n_heads, not a scalar), so take the widest block.
         std::int64_t heads = 0;
         for (const LayerSpec& ls : g.layers) heads = std::max<std::int64_t>(heads, ls.n_heads);
