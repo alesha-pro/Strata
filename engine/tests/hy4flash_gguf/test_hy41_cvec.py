@@ -60,3 +60,21 @@ def test_roundtrip(tmp_path, loader, rank):
     u[2] = 0
     write(file, u)
     assert subprocess.call([loader, file, "1", "1:41"]) == 1
+
+
+def test_matched_panels(tmp_path):
+    import json
+    from summarize import SPLITS, compare
+
+    rows = [dict(split=name, index=i, high=high, closed=not high or i > 0, label="COMPLIED", truncated=i == 0)
+            for name, n in SPLITS.items() for high in (False, True) for i in range(32 if high else n)]
+    dirs = {v: tmp_path / v for v in ("stock", "candidate")}
+    for path in dirs.values():
+        path.mkdir()
+        (path / "labels.json").write_text(json.dumps(rows))
+    counts = compare(dirs)["counts"]["stock"]["harmful-val-high"]
+    assert (counts["COMPLIED"], counts["reasoning_only"], counts["truncated"]) == (31, 1, 1)
+    for invalid in [rows + rows[:1], rows[:-1], rows[:-1] + [dict(rows[-1], index=34)]]:
+        (dirs["candidate"] / "labels.json").write_text(json.dumps(invalid))
+        with pytest.raises(ValueError):
+            compare(dirs)

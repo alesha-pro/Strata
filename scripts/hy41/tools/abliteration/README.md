@@ -108,3 +108,7 @@ Use the same 4096 input IDs with --tokens-file, --hy41-all-logits and
 identical except for the vector. Record the input SHA-256. Run
 `python3 tools/abliteration/kl.py stock.f32 candidate.f32` to compute
 mean and maximum KL(stock || candidate) in nats and the top-1 match count.
+
+Summarize with `python3 tools/abliteration/summarize.py stock maya candidate`.
+Keep all batches for each variant under its own directory. The summary
+rejects duplicates, missing rows and different high-effort sample indices.
