@@ -16,7 +16,10 @@ public:
     ConversationCache(int mib, int slots);
     ~ConversationCache();
     void reserve(const ServeState& state, int slots);
-    void finish(uint64_t rng) { rng_ = rng; }
+    void finish(uint64_t rng, bool complete = true) {
+        rng_ = rng;
+        rng_complete_ = complete;
+    }
     bool restored_rng(uint64_t& rng) const {
         if (!rng_valid_) return false;
         rng = rng_;
@@ -31,6 +34,7 @@ private:
     std::unique_ptr<Pinned> pinned_;
     uint64_t rng_ = 0;
     bool rng_valid_ = false;
+    bool rng_complete_ = false;
     struct Image {
         std::vector<int32_t> ids;
         std::unique_ptr<unsigned char[]> rows;

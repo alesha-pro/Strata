@@ -127,6 +127,7 @@ struct ConversationCache::Pinned {
         std::vector<int32_t> ids;
         int first = 0;
         uint64_t age = 0, hash = 0, rng = 0;
+        bool rng_complete = false;
         Buffer image;
         std::vector<Map> backing;
     };
@@ -218,6 +219,7 @@ void ConversationCache::event(const char* name, int tokens) const {
 void ConversationCache::clear() {
     if (pinned_) for (auto& slot : pinned_->slots) slot.ids.clear();
     rng_valid_ = false;
+    rng_complete_ = false;
     entries_.clear();
     first_reusable_ = 0;
     used_ = 0;
@@ -280,14 +282,15 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
         int capture = aligned(valid);
         if (capture < first_reusable_) capture = 0;
         if (!donor && (!capture || (keep_turn && common >= capture))) {
-            rng_valid_ = best && common == int(live.size());
+            rng_valid_ = rng_complete_ && best && common == int(live.size());
             return resume_live();
         }
 
         auto& slot = donor ? *donor : *lru;
         const auto incoming_first = donor ? slot.first : 0;
         const auto incoming_rng = donor ? slot.rng : 0;
-        const bool full_match = donor && shared_prefix(slot.ids, prompt, int(prompt.size())) == int(slot.ids.size());
+        const bool full_match = donor && slot.rng_complete &&
+            shared_prefix(slot.ids, prompt, int(prompt.size())) == int(slot.ids.size());
         const size_t stored = donor ? slot.ids.size() / group : 0;
         std::vector<Region> regions;
         auto& kv = *s.cache;
@@ -348,8 +351,11 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
         slot.first = first_reusable_;
         slot.age = ++pool.age;
         slot.rng = rng_;
+        // A cropped KV image must not restore a sampler from a later token.
+        slot.rng_complete = rng_complete_ && saved == int(live.size());
         slot.image.swap(pool.spare);
         rng_ = incoming_rng;
+        rng_complete_ = full_match;
         rng_valid_ = full_match;
         first_reusable_ = incoming_first;
         set_position(kv, idx, best);

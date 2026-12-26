@@ -157,6 +157,16 @@ int main(int argc, char** argv) try {
         check(cudaFree(ids));
         std::puts("selected prefix, mapped, recent and rollback-guard rows passed");
     }
+    // Reuse the committed KV prefix, but reject the sampler state of a
+    // longer answer after trimming it at a verifier or prompt boundary.
+    store.finish(1235, false);
+    const Tokens next(depth + 128, 1);
+    uint64_t rng = 0;
+    expect(store.resume(s, nullptr, live, next, true) == depth, "trimmed live prefix");
+    expect(!store.restored_rng(rng), "trimmed live sampler");
+    visit(6, false);
+    expect(store.resume(s, nullptr, live, next, true) == depth, "trimmed parked prefix");
+    expect(!store.restored_rng(rng), "trimmed parked sampler");
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "session check failed: %s\n", e.what());

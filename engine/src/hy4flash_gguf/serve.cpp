@@ -779,10 +779,11 @@ int serve_loop(const ServeState& s) {
             history.resize(std::min(history.size(), size_t(s.cache->len)));
             // The draft verifier may have used a different precision and
             // reduction tree for generated tokens. Never park those as prompt KV.
+            const auto committed = history.size();
             if (peer::canonical_prompt() == 1) history.resize(std::min(history.size(), ids.size()));
             if (peer::canonical_prompt() == 3)
                 history.resize(peer::saved_rows(int(ids.size()),int(history.size()),chunk));
-            conversations.finish(sampler.state());
+            conversations.finish(sampler.state(), history.size() == committed);
             cached = std::move(history);
         } else {
             cached.clear();
