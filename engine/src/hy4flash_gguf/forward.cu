@@ -4591,7 +4591,22 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
                 std::fprintf(stderr,"HY4_FLASH_EP_DENSE loaded=%zu reserve=%zu\n",
                              file.dense_payload(),reserve[0]);
             }
-            if (!peer::plan_cache(*opt.cache,work,reserve[0],err)) return false;
+            // The prompt arena and drafter are allocated later, outside
+            // prefill_workspace_plan. Account for both before choosing
+            // the number of VRAM-resident DSA layers. Never charge them
+            // again when a subsequent request reuses the same residency.
+            size_t super_bytes = 0;
+            if (expert_major_on() && expert_rows >= ct && expert_rows <= 65536) {
+                ExpertMajor arena{expert_rows,ct,g.hidden_dim,g.hc_mult,g.expert_dim,
+                                  g.expert_ff,g.n_experts,g.top_k};
+                arena.peer_stage = 1;
+                super_bytes = arena.layout();
+            }
+            const char* draft_graph = std::getenv("STRATA_HY4_FLASH_DFLY_GRAPH");
+            // 866 MiB draft weights plus the fixed proposal buffers.
+            const size_t draft_bytes = draft_graph && std::atoi(draft_graph) ? 1ull<<30 : 0;
+            std::fprintf(stderr,"HY4_FLASH_EP_RESERVE prompt=%zu draft=%zu\n",super_bytes,draft_bytes);
+            if (!peer::plan_cache(*opt.cache,work+super_bytes+draft_bytes,reserve[0],err)) return false;
             res.peer_ranks = ranks;
             res.peer_full = size_t(stats.slots) == layers.size()*512;
             res.work->team = std::move(team);

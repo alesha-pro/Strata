@@ -385,7 +385,10 @@ bool peer::plan_cache(KvCache& c, size_t workspace, size_t dense, std::string& e
     const size_t row = kv_cache_lat_row_bytes(c.kv_lora,kKvQ8)+kv_cache_pe_row_bytes(c.n_rot,kKvQ8);
     const size_t saved = (c.max_tokens-recent-prefix)*row;
     const size_t gather = 16ull*2052*(row+sizeof(int32_t));
-    const size_t need = allocated+margin+gather-room;
+    // The first tiered layer also needs one full staging image,
+    // reused across all sparse layers of an expert-major prompt.
+    const size_t stage = size_t(c.max_tokens)*row;
+    const size_t need = allocated+margin+gather+stage-room;
     const int host = int(std::min<size_t>(count,(need+saved-1)/saved));
     if (!host) return true;
     // Recreate only an empty, previously linear image. Retain the same
