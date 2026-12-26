@@ -772,6 +772,9 @@ void SmartExpertCache::lend_prompt(size_t bytes, bool from_banks) {
     auto& a=*impl_;
     std::string why;
     if (!check(why)) throw std::runtime_error(why);
+    // A separate prompt workspace leaves the cache intact. The peer
+    // can enter and leave that path without borrowing either arena.
+    if (!bytes && !a.prompt_bytes && !from_banks && !a.from_banks) return;
     if (bytes>a.capacity_bytes || a.peer.device>=0)
         throw std::invalid_argument("invalid smart prompt arena size or peer configuration");
     if (bytes==a.prompt_bytes && !a.from_banks) return;

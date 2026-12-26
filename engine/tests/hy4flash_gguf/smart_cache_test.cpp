@@ -104,7 +104,17 @@ int main(int argc, char** argv) try {
     double worst=0;
     {
         smart::SmartExpertCache cache(layers,arena,bytes,cpu,cfg);
-        if (!peer) cache.lend_prompt(0);
+        cache.lend_prompt(0);
+        if (peer) {
+            auto rejected = [&](size_t n, bool banks) {
+                try { cache.lend_prompt(n, banks); }
+                catch (const std::invalid_argument&) { return true; }
+                return false;
+            };
+            require(rejected(f.bytes, false), "peer loan accepted");
+            require(rejected(0, true), "peer bank transition accepted");
+            cache.lend_prompt(0);
+        }
         for (int m : {1,2,3,4,5,6,7,8}) {
             cudaGraph_t graph=nullptr;
             cudaGraphExec_t exec=nullptr;
