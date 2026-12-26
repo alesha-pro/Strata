@@ -41,6 +41,7 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #include "strata/hy4flash_gguf/host_memory.hpp"
 #include "cpu_split_fit.hpp"
 #include "peer_team.hpp"
+#include <future>
 #include "peer_attention.hpp"
 #include "strata/core/host_graph_launch.hpp"
 #include "strata/hy4flash_gguf/attention.hpp"
@@ -497,6 +498,7 @@ public:
 
     // Default-off owner for the exact native tensor bytes, never a dequantized copy.
     bool dense_arena_ready() const { return dense_arena_.p != nullptr; }
+    size_t dense_payload() const { return dense_payload_; }
     bool dense_arena_failed() const { return dense_arena_failed_; }
     void dense_take_check(const std::string& name) {
         static const int fail_at = [] {
@@ -599,6 +601,7 @@ public:
         // Publish only after every synchronous upload succeeded. No Slot yet contains an arena pointer.
         dense_offsets_.swap(offsets);
         dense_arena_bytes_ = total;
+        dense_payload_ = payload;
         dense_arena_ = std::move(candidate);
         const double ms = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
         std::fprintf(stderr, "HY4_FLASH_DENSE_ARENA tensors=%zu payload=%zu allocated=%zu guard_bytes=%zu physical_delta=%zu init_ms=%.3f\n",
@@ -661,7 +664,7 @@ private:
     mutable bool dense_arena_failed_ = false;
     int dense_take_count_ = 0;
     Buf dense_arena_;
-    std::size_t dense_arena_bytes_ = 0;
+    std::size_t dense_arena_bytes_ = 0, dense_payload_ = 0;
     std::unordered_map<std::string, std::size_t> dense_offsets_;
     ModelFile meta_;
     std::vector<uint8_t> chunk_;
@@ -4398,6 +4401,70 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
     return true;
 }
 
+static int dense_arena_policy() {
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_DENSE_ARENA");
+        return v ? std::atoi(v) : 0;
+    }();
+    return mode;
+}
+
+static bool prepare_dense_layers(Gguf& gg, int n_blocks, std::string& err) {
+    static const char* const suffixes[] = {
+        "attn_gate.weight",
+        "attn_k_b.weight",
+        "attn_kv_a_mqa.weight",
+        "attn_kv_a_norm.weight",
+        "attn_norm.weight",
+        "attn_output.weight",
+        "attn_q_a.weight",
+        "attn_q_a_norm.weight",
+        "attn_q_b.weight",
+        "attn_sinks.weight",
+        "attn_v_b.weight",
+        "engram_gate.weight",
+        "engram_hc_scale.weight",
+        "engram_kv.weight",
+        "engram_kv_b.weight",
+        "engram_lookup_norm.weight",
+        "engram_pre_gamma.weight",
+        "exp_probs_b.bias",
+        "ffn_down.weight",
+        "ffn_down_shexp.weight",
+        "ffn_gate.weight",
+        "ffn_gate_inp.weight",
+        "ffn_gate_shexp.weight",
+        "ffn_norm.weight",
+        "ffn_routed_down.weight",
+        "ffn_routed_up.weight",
+        "ffn_up.weight",
+        "ffn_up_shexp.weight",
+        "hc_attn_base.weight",
+        "hc_attn_fn.weight",
+        "hc_attn_scale.weight",
+        "hc_ffn_base.weight",
+        "hc_ffn_fn.weight",
+        "hc_ffn_scale.weight",
+        // Enumerate indexer weights only for sparse attention blocks.
+        "indexer.attn_k.weight",
+        "indexer.attn_q_b.weight",
+        "indexer.k_norm.weight",
+        "indexer.proj.weight",
+        "indexer_compressor_ape.weight",
+        "indexer_compressor_gate.weight",
+        "indexer_compressor_norm.weight",
+        "indexer_compressor_value.weight",
+        "post_attention_norm.weight",
+        "post_ffw_norm.weight"
+    };
+    std::vector<std::string> names = {"output.weight", "output_hc_base.weight", "output_hc_fn.weight", "output_hc_scale.weight", "output_norm.weight", "token_embd.weight"};
+    for (int il = 0; il < n_blocks; ++il)
+        for (const char* suffix : suffixes) names.push_back(blk(il) + suffix);
+    std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    return gg.prepare_dense_arena(names,err);
+}
+
 static void open_expert_tier(ExpertSlices& slices, Gguf& gg, const Geometry& g, const ForwardOptions& opt) {
     const int n_blocks = (int)g.layers.size() - g.n_mtp_blocks;
     std::vector<ExpertSlices::BlockSizes> sizes;
@@ -4505,8 +4572,25 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
         try {
             const int expert_rows = expert_major_on() && !peer::fixed_tiles() ?
                 std::min(ctx, prefill_chunk_max()) : ct;
+            // Explicit EP slots have no dependency on a free-memory
+            // sample during placement. Overlap dense arena construction
+            // with the other cards' uploads and include both in startup.
+            // Join before publishing either the KV plan or the team.
+            std::future<bool> upload;
+            if (dense_arena_policy()==2 && std::getenv("STRATA_HY4_FLASH_EP_SLOTS")) {
+                upload = std::async(std::launch::async,[&] {
+                    if (cudaSetDevice(0)!=cudaSuccess) { err="EP dense upload device"; return false; }
+                    return prepare_dense_layers(file,blocks,err);
+                });
+            }
             auto team = peer::Team::create(ranks, layers, opt.expert_vram_bytes, reserve, expert_rows, work);
             const auto stats = team->finish();
+            if (upload.valid()) {
+                if (!upload.get()) return false;
+                reserve[0] -= std::min(reserve[0],file.dense_payload());
+                std::fprintf(stderr,"HY4_FLASH_EP_DENSE loaded=%zu reserve=%zu\n",
+                             file.dense_payload(),reserve[0]);
+            }
             if (!peer::plan_cache(*opt.cache,work,reserve[0],err)) return false;
             res.peer_ranks = ranks;
             res.peer_full = size_t(stats.slots) == layers.size()*512;
@@ -5385,10 +5469,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             std::fprintf(stderr, "HY4_FLASH_PIN_EXPERT_MMAP initialization unavailable; using staged copies\n");
     }
 
-    static const bool dense_arena_on = [] {
-        const char* v = std::getenv("STRATA_HY4_FLASH_DENSE_ARENA");
-        return v && std::atoi(v) != 0;
-    }();
+    const bool dense_arena_on = dense_arena_policy() != 0;
     if (dense_arena_on) {
         guard.packed_owner = res;
         if (gg.dense_arena_failed()) { err="dense arena is failed; recreate the engine"; return false; }
@@ -5397,59 +5478,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if (!res || res->bytes != 0 || wk.warm) {
             err = "dense arena requires a fresh persistent DenseResidency"; return false;
         }
-        static const char* const suffixes[] = {
-            "attn_gate.weight",
-            "attn_k_b.weight",
-            "attn_kv_a_mqa.weight",
-            "attn_kv_a_norm.weight",
-            "attn_norm.weight",
-            "attn_output.weight",
-            "attn_q_a.weight",
-            "attn_q_a_norm.weight",
-            "attn_q_b.weight",
-            "attn_sinks.weight",
-            "attn_v_b.weight",
-            "engram_gate.weight",
-            "engram_hc_scale.weight",
-            "engram_kv.weight",
-            "engram_kv_b.weight",
-            "engram_lookup_norm.weight",
-            "engram_pre_gamma.weight",
-            "exp_probs_b.bias",
-            "ffn_down.weight",
-            "ffn_down_shexp.weight",
-            "ffn_gate.weight",
-            "ffn_gate_inp.weight",
-            "ffn_gate_shexp.weight",
-            "ffn_norm.weight",
-            "ffn_routed_down.weight",
-            "ffn_routed_up.weight",
-            "ffn_up.weight",
-            "ffn_up_shexp.weight",
-            "hc_attn_base.weight",
-            "hc_attn_fn.weight",
-            "hc_attn_scale.weight",
-            "hc_ffn_base.weight",
-            "hc_ffn_fn.weight",
-            "hc_ffn_scale.weight",
-            // Enumerate indexer weights only for sparse attention blocks.
-            "indexer.attn_k.weight",
-            "indexer.attn_q_b.weight",
-            "indexer.k_norm.weight",
-            "indexer.proj.weight",
-            "indexer_compressor_ape.weight",
-            "indexer_compressor_gate.weight",
-            "indexer_compressor_norm.weight",
-            "indexer_compressor_value.weight",
-            "post_attention_norm.weight",
-            "post_ffw_norm.weight"
-        };
-        std::vector<std::string> names = {"output.weight", "output_hc_base.weight", "output_hc_fn.weight", "output_hc_scale.weight", "output_norm.weight", "token_embd.weight"};
-        for (int il = 0; il < n_blocks; ++il)
-            for (const char* suffix : suffixes) names.push_back(blk(il) + suffix);
-        std::sort(names.begin(), names.end());
-        names.erase(std::unique(names.begin(), names.end()), names.end());
-        if (!gg.prepare_dense_arena(names, err)) return false;
+        if (!prepare_dense_layers(gg,n_blocks,err)) return false;
     }
 
 
