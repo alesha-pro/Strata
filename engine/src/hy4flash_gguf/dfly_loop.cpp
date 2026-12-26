@@ -29,6 +29,105 @@ bool log_on() {
     return on;
 }
 
+// Store only committed trigrams. Probe at most 16 recent occurrences,
+// checking actual tokens on collision. The suffix may end at the very last
+// token in the prompt or in a previous verify, even on the last short step.
+struct Splice {
+    int32_t ids[7]{};
+    int size = 0, matched = 0;
+};
+
+class RecentSuffix {
+    std::vector<int> head, prev;
+
+    static unsigned bucket(const int32_t* p) {
+        const auto h = (uint32_t(p[-3]) * 16777619u ^ uint32_t(p[-2])) * 16777619u ^ uint32_t(p[-1]);
+        return (h ^ (h >> 16)) & 65535;
+    }
+
+public:
+    explicit RecentSuffix(int capacity) : head(capacity ? 65536 : 0, -1) {
+        if (capacity) prev.reserve(capacity);
+    }
+    void index(const std::vector<int32_t>& h) {
+        if (head.empty()) return;
+        for (int i = int(prev.size()) + 3; i < int(h.size()); ++i) {
+            auto& at = head[bucket(h.data() + i)];
+            prev.push_back(at);
+            at = i;
+        }
+    }
+    Splice next(const std::vector<int32_t>& h, int budget) {
+        Splice result;
+        const int n = int(h.size());
+        if (head.empty() || n < 4 || budget < 2) return result;
+        index(h);
+        int at = head[bucket(h.data() + n)];
+        for (int probe = 0; at >= 3 && probe < 16; ++probe, at = prev[at - 3]) {
+            int len = 0;
+            while (len < std::min(at, 32) && h[at - len - 1] == h[n - len - 1]) ++len;
+            if (len < 3 || len <= result.matched) continue;
+            result.matched = len;
+            result.size = std::min(n - at, budget);
+            std::copy_n(h.data() + at, result.size, result.ids);
+            if (len == 32) break;
+        }
+        return result;
+    }
+};
+
+// Grow a prefix-closed tree in descending estimated reach order. Up to
+// three early forks compete with the neural tail and the copy continuation.
+// Later neural slots depend on the main correction path, so discount the
+// first prediction after a fork. Only target logits can commit a branch.
+DflyTree hybrid_tree(int anchor, int base, int budget, const int32_t* top,
+                     const DflyAlternative* alt, const float* confidence, const Splice& copy,
+                     bool& spliced) {
+    DflyTree t;
+    t.root(anchor, base);
+    struct Edge { int parent, token; float reach; bool main, suffix; };
+    // The root inserts at most three edges. Each of the next six
+    // expansions removes one and inserts at most three.
+    Edge queue[3 + 2 * 6];
+    int count = 0;
+    auto expand = [&](int row, float reach, bool main, bool suffix) {
+        const int d = t.depth(row);
+        if (d >= budget) return;
+        const auto& a = alt[d];
+        const float p = std::isfinite(confidence[d]) ? std::clamp(confidence[d], .02f, .999f) : .02f;
+        const bool has_copy = suffix && d < copy.size;
+        const bool agrees = has_copy && copy.ids[d] == top[d];
+        const float support = copy.matched >= 10 ? .93f : copy.matched >= 5 ? .71f : .38f;
+        float primary = main ? p : .75f * p;
+        if (agrees) primary = std::max(primary, support);
+        queue[count++] = {row, top[d], reach * primary, main, agrees};
+        const bool fork = main && d < 3 && a.second >= 0 && a.second != top[d] &&
+                          (p < .84f || a.p1 < .72f) && a.p2 >= .12f;
+        const float runner = std::max(a.p2, (1.f - p) * a.p2 / std::max(.01f, 1.f - a.p1));
+        const bool same = has_copy && fork && copy.ids[d] == a.second;
+        if (fork && !same) queue[count++] = {row, a.second, reach * runner, false, false};
+        if (has_copy && !agrees) {
+            // Strong matching prefixes earn more rows. A three-token match
+            // alone should not displace several high-confidence predictions.
+            const float weight = main ? support * std::max(1.f - p, 1.f - a.p1) : support;
+            queue[count++] = {row, copy.ids[d], reach * std::max(weight, same ? runner : 0.f), false, true};
+        }
+    };
+    expand(0, 1.f, true, copy.size > 0);
+    while (t.size <= budget && count) {
+        int best = 0;
+        for (int i = 1; i < count; ++i)
+            if (queue[i].reach > queue[best].reach) best = i;
+        const auto f = queue[best];
+        queue[best] = queue[--count];
+        const int row = t.append(f.parent, f.token);
+        if (row < 0) break;
+        spliced |= f.suffix && !f.main;
+        if (t.size <= budget) expand(row, f.reach, f.main, f.suffix);
+    }
+    return t;
+}
+
 // Override width-policy inputs only when running the diagnostic round sequence.
 struct KSeq {
     std::vector<int> ks;
@@ -202,7 +301,12 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     // same: whole chunks while more than a chunk is left, then the rest with logits and the tail capture.
     const auto t_pf = std::chrono::steady_clock::now();
     const char* suffix_option = std::getenv("STRATA_HY4_FLASH_SUFFIX");
-    DflySuffix suffix((suffix_option ? std::atoi(suffix_option) != 0 : tree) && kseq.ks.empty() && kvseq.ks.empty());
+    const char* hybrid_option = std::getenv("STRATA_HY4_FLASH_DFLY_HYBRID");
+    const bool hybrid = tree && hybrid_option && std::atoi(hybrid_option) != 0;
+    const bool lookup = (suffix_option ? std::atoi(suffix_option) != 0 : tree) && kseq.ks.empty() && kvseq.ks.empty();
+    RecentSuffix recent(hybrid && lookup ? N + req.max_new : 0);
+    recent.index(prompt);
+    DflySuffix suffix(!hybrid && lookup);
     suffix.index(prompt, N + req.max_new);
     ForwardOptions prompt_options=fo;
     const int chunk=prefill_prompt_chunk(g,prompt_options,N-reuse);
@@ -298,8 +402,9 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
                               indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, a, cap + 1).engaged)
             --cap;
         // The neural draft limit does not restrict a verified prompt copy.
-        int32_t copy[DflyDrafter::kMaxK];
-        const int suffix_len = suffix.next(history, cap, remaining - 1, tree ? copy : draft);
+        Splice splice = recent.next(history, cap);
+        int32_t* copy = splice.ids;
+        const int suffix_len = hybrid ? splice.size : suffix.next(history, cap, remaining - 1, tree ? copy : draft);
         const int copied = tree ? 0 : suffix_len;
         if (!copied) cap = std::min(cap, req.k_max);
         int k = copied ? copied : cap;
@@ -333,10 +438,14 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         DflyTree topology;
         std::vector<int32_t> inputs{xa};
         if (tree) {
-            topology = make_dfly_tree(xa, a, kv, draft, rt.drafter.alternatives(), copy, suffix_len);
+            bool spliced = false;
+            topology = hybrid ? hybrid_tree(xa, a, kv, draft, rt.drafter.alternatives(), conf, splice, spliced)
+                              : make_dfly_tree(xa, a, kv, draft, rt.drafter.alternatives(), copy, suffix_len);
+            if (hybrid && automatic && kv)
+                predicted = policy.expectation(topology, draft, rt.drafter.alternatives(), conf);
             if (topology.size != w) return fail("dfly: incomplete tree");
             inputs.assign(topology.token, topology.token + w);
-            if (suffix_len >= 2 && kv >= 3) ++st.suffix_branches;
+            if (hybrid ? spliced : (suffix_len >= 2 && kv >= 3)) ++st.suffix_branches;
             for (int i = 1; i < w; ++i)
                 if (topology.depth(i) != i) { ++st.forks; break; }
         } else {
