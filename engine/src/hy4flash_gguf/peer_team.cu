@@ -1587,6 +1587,10 @@ public:
             mla_attention_scratch_bytes(512,256,x.heads,m,x.stride,x.max_sel,false,x.window,x.heads*R));
         if (640*ne > room/2 || (640+512)*ne*4+extra > room*4 ||
             size_t(m)*(2049+x.max_sel)+x.heads > size_t(tile)*dim) return false;
+        // Small output GEMMs can switch to split-K when T is divided
+        // over devices. Keep the full column shape for those layouts.
+        if (m < 512 && (size_t(512+256*R)*ne > room/2 ||
+                         size_t(m)*(512+1536*R) > size_t(tile)*dim)) return false;
         auto& plan = sequences[x.block];
         const size_t capacity = x.ring ? x.ring+1 : x.stride;
         if (plan.rows) return plan.ready && plan.capacity == capacity;
@@ -1821,14 +1825,30 @@ public:
                           nullptr,x.ring,x.linear,false,nullptr,h*R);
             if (out.raw) check(cudaMemcpyAsync(out.raw+size_t(begin)*width,y,ne*256ull*4,
                                                cudaMemcpyDefault,s),"EP sequence raw output");
-            if (!r.wo->native(hidden,out.gate_type,weights[3],q,m,width,3072))
+            // cuBLAS can change its K reduction at small column counts.
+            // Retain the parent shape on those two GEMMs only. Leave the
+            // much larger KV attention and absorbed queries fully sharded.
+            // The queue has consumed pos, sinks and selection at this point.
+            const bool keep_shape = m < 512;
+            const int cols = keep_shape ? x.rows : m;
+            if (keep_shape && g) {
+                auto* tail = reinterpret_cast<uint16_t*>(r.input)+4096*m;
+                check(cudaMemsetAsync(tail,0,size_t(cols-m)*6144,s),"EP gate padding");
+            }
+            auto* gate = keep_shape ? rope : q;
+            if (!r.wo->native(hidden,out.gate_type,weights[3],gate,cols,width,3072))
                 throw std::runtime_error("EP sequence gate");
-            auto* gated = reinterpret_cast<uint16_t*>(rope);
-            gate_sequence<<<ne,256,0,s>>>(y,q,gated,256*ne);
+            auto* gated = reinterpret_cast<uint16_t*>(keep_shape ? q : rope);
+            gate_sequence<<<ne,256,0,s>>>(y,gate,gated,256*ne);
+            if (keep_shape)
+                check(cudaMemsetAsync(gated+size_t(m)*width,0,size_t(cols-m)*width*2,s),"EP WO padding");
             auto* result = out.result+size_t(begin)*3072;
-            if (!r.wo->native(gated,out.wo_type,weights[4],g ? q : result,m,3072,width))
+            auto* dst = keep_shape ? rope : g ? q : result;
+            if (!r.wo->native(gated,out.wo_type,weights[4],dst,cols,3072,width))
                 throw std::runtime_error("EP sequence WO");
-            if (g) check(cudaMemcpyPeerAsync(result,0,q,g,size_t(m)*3072*4,s),"EP sequence gather");
+            if (g) check(cudaMemcpyPeerAsync(result,0,dst,g,size_t(m)*3072*4,s),"EP sequence gather");
+            else if (keep_shape) check(cudaMemcpyAsync(result,dst,size_t(m)*3072*4,
+                                                      cudaMemcpyDeviceToDevice,s),"EP local WO");
             check(cudaPeekAtLastError(),"EP sequence launch");
         }
         join(main);
