@@ -2984,12 +2984,18 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     ShexpStream* fork = nullptr;
     if ((!w.team || local_shared) && !asynchronous && shexp_stream_on() && cur_in.q8 != nullptr && !mat_gemm_path(cur_in.mc, n_tok))
         fork = shexp_stream();
-    if (fork != nullptr && !w.collect) {
+    const auto launch_shared = [&] {
+        if (!fork || w.collect) return;
         if (cudaEventRecord(fork->fork, static_cast<cudaStream_t>(stream)) != cudaSuccess ||
             cudaStreamWaitEvent(fork->stream, fork->fork, 0) != cudaSuccess)
             throw std::runtime_error("latent_moe: the shared expert's stream could not join the pass");
         shared_expert(fork->stream, q8_sh);
-    }
+    };
+    // Order the fork itself after the gate so the shared FFN can overlap
+    // the routed path without contending with the latency-critical lookup.
+    static const char* first_flag = std::getenv("STRATA_HY41_ROUTER_FIRST");
+    const bool router_first = first_flag && std::atoi(first_flag) == 1 && n_tok <= 8;
+    if (!router_first) launch_shared();
     if (w.hooks && w.hooks->predictor)
         w.hooks->predictor->lookahead({w.block, w.position, n_tok, n_embd, n_expert, k, cur, nullptr, nullptr, stream});
     // gate_inp is F32. Opt-in single-launch fused multi-token router (GEMV + Sigmoid + Warp-Bitonic
@@ -3019,6 +3025,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         own::router_sigmoid(logits, w.exp_probs_b, ids, rw, n_expert, k, n_tok, routed_scale, stream);
     }
     if (profile::active) profile::stop(stream);
+    if (router_first) launch_shared();
     if (w.hooks && w.hooks->cache)
         w.hooks->cache->routed({w.block, w.position, n_tok, n_embd, n_expert, k, cur, ids, rw, stream});
     // Async uses only preallocated resources, with a later fork after the routing doorbell.

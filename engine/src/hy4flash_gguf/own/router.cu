@@ -5,12 +5,16 @@
 
 #include <cuda_runtime.h>
 
+#include <climits>
+#include <cstdlib>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
 
 namespace strata::hy4_flash::own {
 namespace {
+
+#include "../gpu_pick.cuh"
 
 constexpr int kThreads = 256;
 constexpr int kWarps = kThreads / 32;
@@ -422,7 +426,27 @@ void router_gemv_top16_fused(const float* w, const float* x, const float* bias, 
 
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     const unsigned grid = static_cast<unsigned>(n_expert);
-    if (n_tok == 1) {
+    static const bool tile=[] {
+        const char* flag=std::getenv("STRATA_HY41_ROUTER_TILE");
+        return flag && std::atoi(flag)==1;
+    }();
+    if (tile && n_in==3072 && n_expert==512 &&
+        ((reinterpret_cast<std::uintptr_t>(w)|reinterpret_cast<std::uintptr_t>(x))&7u)==0) {
+        float* lg=logits_out ? logits_out : s_rank;
+        const auto* gate=reinterpret_cast<const float2*>(w);
+        const auto* input=reinterpret_cast<const float2*>(x);
+        switch (n_tok) {
+        case 1: router_tile_k<1><<<512,256,0,s>>>(gate,input,lg); break;
+        case 2: router_tile_k<2><<<512,256,0,s>>>(gate,input,lg); break;
+        case 3: router_tile_k<3><<<512,256,0,s>>>(gate,input,lg); break;
+        case 4: router_tile_k<4><<<512,256,0,s>>>(gate,input,lg); break;
+        case 5: router_tile_k<5><<<512,256,0,s>>>(gate,input,lg); break;
+        case 6: router_tile_k<6><<<512,256,0,s>>>(gate,input,lg); break;
+        case 7: router_tile_k<7><<<512,256,0,s>>>(gate,input,lg); break;
+        case 8: router_tile_k<8><<<512,256,0,s>>>(gate,input,lg); break;
+        }
+        router_pick_k<512><<<n_tok,512,0,s>>>(lg,bias,slot_of,ids_out,weights_out,slots_out,scale);
+    } else if (n_tok == 1) {
         // M=1: single-launch fused GEMV + sigmoid + 8-warp tree-bitonic top-16 + norm + vram_slot.
         router_gemv_top16_fused_1tok_k<<<grid, kThreads, 0, s>>>(
             w, x, bias, slot_of, logits_out, ids_out, weights_out, slots_out,
