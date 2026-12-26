@@ -626,6 +626,128 @@ __global__ __launch_bounds__(256) void score_tc_16x128_k(const float* __restrict
     score_tc_row<kFmt,8>(iq, wgt, pooled, score + (std::size_t)t * pool_stride, t, n_live);
 }
 
+// Every warp owns a separate query. All warps reuse the same double-buffered
+// FP16 key tile. Accumulate each head in the original eight MMA instructions.
+constexpr int kScoreWarps = 8;
+constexpr int kScoreKeys = 32;
+__global__ __launch_bounds__(32*kScoreWarps) void score_shared_k(
+        const float* __restrict__ iq, const float* __restrict__ weight,
+        const void* __restrict__ pooled, float* __restrict__ scores,
+        int stride, int tokens, int kpool, const int* cnt, int live) {
+#if __CUDA_ARCH__ >= 800
+    constexpr int Warps = kScoreWarps, Keys = kScoreKeys;
+    __shared__ __align__(16) __half stage[2][Keys][128];
+    const int warp=threadIdx.x/32, lane=threadIdx.x%32, group=lane/4, pair=lane%4;
+    const int t=blockIdx.y*Warps+warp;
+    const int n=cnt ? idx_npool(cnt)+idx_nnew(cnt,tokens,kpool) : live;
+    int start=blockIdx.x*Keys;
+    if (start>=n) return;
+    auto copy_tile = [&](int buf,int first) {
+#pragma unroll
+        for (int i=threadIdx.x;i<Keys*16;i+=32*Warps) {
+            // A 16-byte segment per lane. Swizzle eight consecutive rows
+            // across the banks read by each ldmatrix instruction.
+            int r=i/16, c=i%16;
+            int slot=first+r;
+            const auto* src=static_cast<const __half*>(pooled)+(slot<n ? slot : 0)*128+c*8;
+            unsigned dst=__cvta_generic_to_shared(&stage[buf][r][(c^(r&7))*8]);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
+                         "r"(dst), "l"(src), "r"(slot<n ? 16 : 0) : "memory");
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    copy_tile(0,start);
+    // Inactive warps still help stage the last (partial) group of rows.
+    const int row=min(t,tokens-1);
+    const auto* q=iq+(std::size_t)row*16*128+group*128;
+    float w0=weight[row*16+group], w1=weight[row*16+group+8];
+    auto fp16x2=[](const float* p) {
+        float2 v=*reinterpret_cast<const float2*>(p);
+        __half2 h=__floats2half2_rn(v.x,v.y);
+        return *reinterpret_cast<const unsigned*>(&h);
+    };
+    uint4 a[8];
+#pragma unroll
+    for (int k=0;k<8;++k) {
+        const float* p=q+k*16+2*pair;
+        a[k]={fp16x2(p),fp16x2(p+8*128),fp16x2(p+8),fp16x2(p+8*128+8)};
+    }
+    // Each wait publishes the next tile. The block barrier also retires
+    // the previous tile before any warp can reuse its buffer.
+    const int step=Keys*gridDim.x;
+    for (int buf=0;start<n;start+=step,buf^=1) {
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        if (start+step<n) copy_tile(buf^1,start+step);
+        float4 d[Keys/8]={};
+#pragma unroll
+        for (int k=0;k<8;++k) {
+#pragma unroll
+            for (int i=0;i<Keys/16;++i) {
+                int r=i*16+(lane&7)+(lane/16)*8;
+                int c=((2*k+((lane/8)&1))^(r&7))*8;
+                unsigned addr=__cvta_generic_to_shared(&stage[buf][r][c]);
+                unsigned b[4];
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(b[0]),"=r"(b[1]),"=r"(b[2]),"=r"(b[3]) : "r"(addr));
+#pragma unroll
+                for (int j=0;j<2;++j) {
+                    float4& z=d[2*i+j];
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                 : "+f"(z.x),"+f"(z.y),"+f"(z.z),"+f"(z.w)
+                                 : "r"(a[k].x),"r"(a[k].y),"r"(a[k].z),"r"(a[k].w),
+                                   "r"(b[2*j]),"r"(b[2*j+1]));
+                }
+            }
+        }
+#pragma unroll
+        for (int i=0;i<Keys/8;++i) {
+            float x=__fmaf_rn(fmaxf(d[i].x,0.f),w0,fmaxf(d[i].z,0.f)*w1);
+            float y=__fmaf_rn(fmaxf(d[i].y,0.f),w0,fmaxf(d[i].w,0.f)*w1);
+#pragma unroll
+            for (int delta=4;delta<=16;delta*=2) {
+                x+=__shfl_xor_sync(0xffffffffu,x,delta);
+                y+=__shfl_xor_sync(0xffffffffu,y,delta);
+            }
+            if (!group && t<tokens) {
+                int col=start+8*i+2*pair;
+                if (col<n) scores[(std::size_t)t*stride+col]=x;
+                if (col+1<n) scores[(std::size_t)t*stride+col+1]=y;
+            }
+        }
+    }
+#endif
+}
+
+int selection_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_HY41_SAMPLED_TOPK");
+        return v ? std::atoi(v) : 0;
+    }();
+    return mode;
+}
+
+// Use the same launch policy for local and peer-owned query rows. Local
+// graph replays get the live pool count from the original device counters.
+void score_f16(const float* iq, const float* weights, const void* pooled, float* scores,
+               int stride, int tokens, int kpool, const int32_t* cnt, int live,
+               dim3 fallback, int sms, cudaStream_t stream) {
+    if (selection_mode() == 1 && tokens >= 8 && own::compute_major() >= 8 &&
+        !(reinterpret_cast<uintptr_t>(pooled) & 15u) && !(reinterpret_cast<uintptr_t>(iq) & 7u)) {
+        const int rows = (tokens + kScoreWarps - 1) / kScoreWarps;
+        const int tiles = (stride + kScoreKeys - 1) / kScoreKeys;
+        // Short verification already covers the SMs with four waves.
+        const int waves = tokens <= 8 ? 4 : 12;
+        const int blocks = std::min(tiles, (waves * sms + rows - 1) / rows);
+        score_shared_k<<<dim3(blocks, rows), 32*kScoreWarps, 0, stream>>>(
+            iq, weights, pooled, scores, stride, tokens, kpool, cnt, live);
+    } else {
+        score_tc_16x128_k<kIdxF16><<<fallback, 256, 0, stream>>>(
+            iq, weights, pooled, scores, stride, tokens, kpool, cnt, live);
+    }
+}
+
 /// Fast warp-per-pool FP32 scorer keeping all 16x128 queries in 8 KB shared memory (zero loop barriers).
 __global__ __launch_bounds__(256) void score_fast_f32_16x128_k(const float* __restrict__ iq,
                                                                const float* __restrict__ wgt,
@@ -929,10 +1051,7 @@ __global__ __launch_bounds__(512) void fused_select_k(const float* iq, const flo
 bool fuse_rows(int format, const float* iq, const float* weights, const void* pooled,
                float* scores, int* cells, int stride, int n_sel, int kp, int top,
                const int* positions, bool tail, int tokens, cudaStream_t s) {
-    static const bool fuse = [] {
-        const char* p = std::getenv("STRATA_HY41_SAMPLED_TOPK");
-        return p && std::atoi(p) == 2;
-    }();
+    const bool fuse = selection_mode() == 2;
     if (!fuse || tokens < 256 || format != kIdxF16 || own::compute_major() < 8) return false;
     fused_select_k<kIdxF16><<<dim3(1,tokens),512,0,s>>>(iq, weights, pooled, scores, cells,
                                                       stride, n_sel, kp, top, positions, tail);
@@ -941,11 +1060,8 @@ bool fuse_rows(int format, const float* iq, const float* weights, const void* po
 
 void select_rows(const float* scores, int* cells, int stride, int n_sel, int kp, int top,
                  const int* positions, bool tail, int tokens, cudaStream_t stream) {
-    static const bool sample = [] {
-        const char* p = std::getenv("STRATA_HY41_SAMPLED_TOPK");
-        return p && std::atoi(p) != 0;
-    }();
-    auto fn = sample && (stride >= 12288 || tokens <= 8) && own::compute_major() >= 8
+    const bool sample = selection_mode() != 0;
+    auto fn = sample && (stride >= 512 || tokens <= 8) && own::compute_major() >= 8
             ? select_radix_k<true> : select_radix_k<false>;
     fn<<<tokens, kSelectBlock, 0, stream>>>(scores, cells, stride, n_sel, kp, top, positions, tail);
 }
@@ -1075,8 +1191,7 @@ void indexer_score_and_select(const float* iqr, const float* wgt, const void* po
     dim3 g((unsigned) score_blocks, (unsigned) n_tok);
     if (use_fast) {
         if (format == kIdxF16) {
-            score_tc_16x128_k<kIdxF16><<<g, 256, 0, s>>>(iqr, wgt, pooled, score, pool_stride, n_tok, kpool,
-                                                         nullptr, n_live);
+            score_f16(iqr, wgt, pooled, score, pool_stride, n_tok, kpool, nullptr, n_live, g, sms, s);
         } else if (format == kIdxBF16) {
             score_tc_16x128_k<kIdxBF16><<<g, 256, 0, s>>>(iqr, wgt, pooled, score, pool_stride, n_tok, kpool,
                                                           nullptr, n_live);
@@ -1336,8 +1451,8 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
             std::max(1, std::min((c.max_pool + 63) / 64, (target_blocks + n_tok - 1) / n_tok));
         dim3 g((unsigned) score_blocks, (unsigned) n_tok);
         if (c.format == kIdxF16) {
-            score_tc_16x128_k<kIdxF16><<<g, 256, 0, s>>>(iqr, wgt, c.pooled[(std::size_t) layer], score,
-                                                         c.max_pool, n_tok, pool_stride, cnt, 0);
+            score_f16(iqr, wgt, c.pooled[(std::size_t)layer], score, c.max_pool, n_tok,
+                      pool_stride, cnt, 0, g, sms, s);
         } else if (c.format == kIdxBF16) {
             score_tc_16x128_k<kIdxBF16><<<g, 256, 0, s>>>(iqr, wgt, c.pooled[(std::size_t) layer], score,
                                                           c.max_pool, n_tok, pool_stride, cnt, 0);

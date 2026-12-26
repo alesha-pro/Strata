@@ -47,6 +47,10 @@ struct Selection {
 __device__ __forceinline__ bool sampled(Selection& b, const float* scores, int nv, int keep,
                                         int kpool, int* out) {
 #if __CUDA_ARCH__ >= 800
+    // Short verify batches have too few independent rows to hide a failed
+    // sample on correlated keys. Retain the parallel prefix on the exact
+    // radix path. The fused prefill grid puts its row count in gridDim.y.
+    if (gridDim.x <= 8 && gridDim.y == 1) return false;
     // At 32K tokens the sample and compact passes cost more than a full scan.
     if (nv<12288 || nv>65536 || keep<384 || keep>512) return false;
     const int tid=threadIdx.x, w=tid/32, lane=tid%32;
