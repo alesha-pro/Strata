@@ -6,6 +6,7 @@
 #include "strata/kernels/pdl.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -222,6 +223,17 @@ void hc_pre(const float* x, const void* fn, const float* scale, const float* bas
     }
 }
 
+bool own::hc_transition_enabled(int hidden, int hc, int tokens) {
+    // Mode 1 preserves the decode matvec order. Mode 2 also uses that order
+    // on prompt tiles, where cuBLAS SGEMM may otherwise round differently.
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_HY41_HC_TRANSITION");
+        return v ? std::atoi(v) : 0;
+    }();
+    return fused_glue_enabled() && hc == 4 && hidden == 3072 &&
+           (mode == 2 || (mode == 1 && tokens <= gemm_t()));
+}
+
 void hc_pre_fused_norm_q8(const float* x, const void* fn, const float* scale, const float* base,
                           const float* norm_w, int hidden, int hc, int n_tok, int n_out, float rms_eps,
                           float hc_eps, float magnitude, void* scratch, float* mixes, float* pre, float* post,
@@ -233,6 +245,14 @@ void hc_pre_fused_norm_q8(const float* x, const void* fn, const float* scale, co
     const int hc_width = hidden * hc;
     float* norm = static_cast<float*>(scratch);
     void* q8 = static_cast<void*>(norm + (std::size_t) hc_width * n_tok);
+
+    // Initial embeddings, Engram results and the output head have no
+    // deferred residual update. Their F32 mixes still fit the same CTA.
+    if (!pre_staged && fn_type == 0 && norm_w && n_out == (post ? 2 * hc : hc) &&
+        own::hc_transition_enabled(hidden, hc, n_tok) &&
+        own::hc_transition(nullptr, x, post, static_cast<const float*>(fn), scale, base, norm_w,
+                           n_tok, rms_eps, hc_eps, magnitude, nullptr, norm, mixes, reduced, cur_q8, stream))
+        return;
 
     if (!pre_staged) {
         own::rms_norm_quantize_act(x, nullptr, norm, q8, n_tok, hc_width, rms_eps, stream);

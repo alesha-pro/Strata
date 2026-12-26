@@ -6692,14 +6692,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     const int first_layer=g_layer_major?g_layer_major->layer:0;
     const int end_layer=g_layer_major?first_layer+1:n_blocks;
     bool hc_pre_staged = false;
-    // Mode 1 preserves the decode matvec order. Mode 2 also uses that order
-    // on prompt tiles, where cuBLAS SGEMM may otherwise round differently.
-    static const int transition_mode = [] {
-        const char* v = std::getenv("STRATA_HY41_HC_TRANSITION");
-        return v ? std::atoi(v) : 0;
-    }();
-    const bool transition = own::fused_glue_enabled() && hc == 4 && n_embd == 3072 &&
-                            (transition_mode == 2 || (transition_mode == 1 && nt <= gemm_t()));
+    const bool transition = own::hc_transition_enabled(n_embd, hc, nt);
     // After the host swaps buffers, next is the old residual. Never defer
     // across Engram, a layer graph boundary or an observer of the state.
     float* pending_y = nullptr;

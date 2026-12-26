@@ -620,8 +620,8 @@ void test_fused_glue_and_router_parity(cudaStream_t s, bool bench) {
     const int D = 3072, hc = 4, hc_w = D * hc;
     const float rms_eps = 1e-6f, hc_eps = 1e-5f, mag = 2.0f;
 
-    // 2a. rms_norm_quantize_act (cols = 128, 1536, 3072, 12288)
-    for (int cols : {128, 1536, 3072, 12288}) {
+    // 2a. rms_norm_quantize_act (cols = 96, 128, 1024, 1536, 3072, 12288)
+    for (int cols : {96, 128, 1024, 1536, 3072, 12288}) {
         for (int M : {1, 4, 8}) {
             std::vector<float> hx((size_t) M * cols), hw(cols);
             for (auto& v : hx) v = nd(rng);
@@ -629,7 +629,11 @@ void test_fused_glue_and_router_parity(cudaStream_t s, bool bench) {
             DevBuf dx((size_t) M * cols * 4), dw(cols * 4);
             DevBuf df_ref((size_t) M * cols * 4), df_fus((size_t) M * cols * 4);
             DevBuf dq_ref(own::act_size(cols, M)), dq_fus(own::act_size(cols, M));
+            // Include a flushed block and a width with padded scale arrays.
+            std::fill_n(hx.begin(), 32, 0.f);
             dx.put(hx); dw.put(hw);
+            CK(cudaMemsetAsync(dq_ref.p, 0, dq_ref.n, s));
+            CK(cudaMemsetAsync(dq_fus.p, 0, dq_fus.n, s));
 
             own::rms_norm_block(dx.as<float>(), dw.as<float>(), df_ref.as<float>(), M, cols, rms_eps, s);
             own::quantize_act(df_ref.as<float>(), dq_ref.p, cols, M, s);
@@ -652,7 +656,7 @@ void test_fused_glue_and_router_parity(cudaStream_t s, bool bench) {
             REQUIRE(std::memcmp(rq2.data(), fq2.data(), rq2.size()) == 0, "rms_norm_quantize(null out_f32) mismatch");
         }
     }
-    std::printf("  PASS rms_norm_quantize_act cols={128,1536,3072,12288} x M={1,4,8} (0 ULP)\n");
+    std::printf("  PASS rms_norm_quantize_act cols={96,128,1024,1536,3072,12288} x M={1,4,8} (0 ULP)\n");
 
     // 2b. hc_reduce_rms_quantize_act & hc_post_flat_rms_quantize_act & sigmoid_gate_quantize_act & embed_tokens_dev
     for (int M : {1, 2, 3, 4, 5, 6, 7, 8, 512}) {
@@ -740,10 +744,14 @@ void test_fused_glue_and_router_parity(cudaStream_t s, bool bench) {
         // eight warp trees. post is intentionally both an input and output.
         for (float& v : select) v = 0.01f * nd(rng);
         fn.put(select);
-        hc_pre_fused_norm_q8(dst_ref.as<float>(), fn.p, dsc.as<float>(), dbase.as<float>(),
-                             dnw.as<float>(), D, hc, M, 2 * hc, rms_eps, hc_eps, mag,
-                             scratch.p, dmix.as<float>(), dpre.as<float>(), dpost_fus.as<float>(),
-                             dred_ref.as<float>(), dq_ref.p, s, nullptr, 0);
+        auto reference_pre = [&](float* post) {
+            hc_pre(dst_ref.as<float>(), fn.p, dsc.as<float>(), dbase.as<float>(), D, hc, M,
+                   post ? 2 * hc : hc, rms_eps, hc_eps, mag, scratch.p, dmix.as<float>(),
+                   dpre.as<float>(), post, dred_ref.as<float>(), s, nullptr, 0);
+            own::rms_norm_weighted_wide(dred_ref.as<float>(), dnw.as<float>(), M, D, rms_eps, s);
+            own::quantize_act(dred_ref.as<float>(), dq_ref.p, D, M, s);
+        };
+        reference_pre(dpost_fus.as<float>());
         CK(cudaStreamSynchronize(s));
         const auto ref_mix = dmix.get<float>(8 * M);
         CK(cudaMemsetAsync(scratch.p, 0xff, scratch.n, s));
@@ -759,6 +767,35 @@ void test_fused_glue_and_router_parity(cudaStream_t s, bool bench) {
         REQUIRE(dpost_ref.get<float>(4 * M) == dpost_fus.get<float>(4 * M), "transition post M=%d", M);
         REQUIRE(dred_fus.get<float>(D * M) == dred_ref.get<float>(D * M), "transition reduced M=%d", M);
         REQUIRE(dq_fus.get<uint8_t>(dq_ref.n) == dq_ref.get<uint8_t>(dq_ref.n), "transition Q8 M=%d", M);
+
+        // An embedding or Engram result has no preceding post gate.
+        // Poison all outputs, including the post buffer used by the next half.
+        for (auto* buf : {&scratch, &dmix, &dpost_fus, &dred_fus, &dq_fus})
+            CK(cudaMemsetAsync(buf->p, 0xff, buf->n, s));
+        REQUIRE(own::hc_transition(nullptr, dst_ref.as<float>(), dpost_fus.as<float>(), fn.as<float>(),
+                                   dsc.as<float>(), dbase.as<float>(), dnw.as<float>(), M, rms_eps, hc_eps,
+                                   mag, nullptr, scratch.as<float>(), dmix.as<float>(), dred_fus.as<float>(),
+                                   dq_fus.p, s), "initial transition unavailable");
+        CK(cudaStreamSynchronize(s));
+        REQUIRE(dst_ref.get<float>(sr.size()) == sr, "initial state M=%d", M);
+        REQUIRE(scratch.get<float>(nr.size()) == nr, "initial norm M=%d", M);
+        REQUIRE(dmix.get<float>(8 * M) == ref_mix, "initial mix M=%d", M);
+        REQUIRE(dpost_ref.get<float>(4 * M) == dpost_fus.get<float>(4 * M), "initial post M=%d", M);
+        REQUIRE(dred_fus.get<float>(D * M) == dred_ref.get<float>(D * M), "initial reduced M=%d", M);
+        REQUIRE(dq_fus.get<uint8_t>(dq_ref.n) == dq_ref.get<uint8_t>(dq_ref.n), "initial Q8 M=%d", M);
+
+        reference_pre(nullptr);
+        CK(cudaStreamSynchronize(s));
+        const auto head_mix = dmix.get<float>(4 * M);
+        CK(cudaMemsetAsync(dmix.p, 0xff, dmix.n, s));
+        REQUIRE(own::hc_transition(nullptr, dst_ref.as<float>(), nullptr, fn.as<float>(),
+                                   dsc.as<float>(), dbase.as<float>(), dnw.as<float>(), M, rms_eps, hc_eps,
+                                   0.f, nullptr, scratch.as<float>(), dmix.as<float>(), dred_fus.as<float>(),
+                                   dq_fus.p, s), "head transition unavailable");
+        CK(cudaStreamSynchronize(s));
+        REQUIRE(dmix.get<float>(4 * M) == head_mix, "head mix M=%d", M);
+        REQUIRE(dred_fus.get<float>(D * M) == dred_ref.get<float>(D * M), "head reduced M=%d", M);
+        REQUIRE(dq_fus.get<uint8_t>(dq_ref.n) == dq_ref.get<uint8_t>(dq_ref.n), "head Q8 M=%d", M);
 
         if (bench && (M == 1 || M == 4 || M == 8 || M == 512)) {
             for (bool merged : {false, true}) {
@@ -802,10 +839,7 @@ void test_fused_glue_and_router_parity(cudaStream_t s, bool bench) {
             yref.put(sum);
             own::rms_norm_weighted_wide(yref.as<float>(), dnw.as<float>(), M, D, rms_eps, s);
             hc_post(yref.as<float>(), dx.as<float>(), dpost_ref.as<float>(), D, hc, M, dst_ref.as<float>(), s);
-            hc_pre_fused_norm_q8(dst_ref.as<float>(), fn.p, dsc.as<float>(), dbase.as<float>(),
-                                 dnw.as<float>(), D, hc, M, 2 * hc, rms_eps, hc_eps, mag,
-                                 scratch.p, dmix.as<float>(), dpre.as<float>(), dpost_fus.as<float>(),
-                                 dred_ref.as<float>(), dq_ref.p, s, nullptr, 0);
+            reference_pre(dpost_fus.as<float>());
             CK(cudaMemsetAsync(scratch.p, 0xff, scratch.n, s));
             REQUIRE(own::hc_transition(dy.as<float>(), dx.as<float>(), dpost_ref.as<float>(), fn.as<float>(),
                                        dsc.as<float>(), dbase.as<float>(), dnw.as<float>(), M, rms_eps, hc_eps,

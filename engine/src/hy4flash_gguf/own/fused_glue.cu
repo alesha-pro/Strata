@@ -65,11 +65,40 @@ __device__ __forceinline__ float rms_reduce_inv(float acc, long long cols, float
     return __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(mean, eps)));
 }
 
+// All call sites cover rows in whole warps. Each lane owns one value
+// of a 32-element block. Keep the scale and sum identical to store_dec_block.
+__device__ __forceinline__ void store_q8_lane(char* out, int width, size_t dsz, int col, float v) {
+    float peak = fmaxf(0.f, fabsf(v));
+#if __CUDA_ARCH__ >= 800
+    // Nonnegative floats sort in the same order as unsigned integers.
+    peak = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(peak)));
+#else
+#pragma unroll
+    for (int m = 16; m; m >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, m));
+#endif
+    const bool live = peak >= kActFlush;
+    const float id = live ? __fdiv_rn(127.f, peak) : 0.f;
+    const int q = int(fminf(127.f, fmaxf(-127.f, round_half_away_dev(__fmul_rn(v, id)))));
+    out[col] = static_cast<char>(q);
+#if __CUDA_ARCH__ >= 800
+    const int sum = __reduce_add_sync(0xffffffffu, q);
+#else
+    int sum = q;
+#pragma unroll
+    for (int m = 16; m; m >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, m);
+#endif
+    if (!(col & 31)) {
+        const float step = live ? __fdiv_rn(peak, 127.f) : 0.f;
+        reinterpret_cast<float*>(out + width)[col / 32] = step;
+        reinterpret_cast<float*>(out + width + dsz)[col / 32] = __fmul_rn(step, float(sum));
+    }
+}
+
 // --------------------------------------------------------------------------- 1. RMSNorm + Q8_1
 
 __global__ void rms_norm_quantize_k(const float* __restrict__ x, const float* __restrict__ w,
                                     float* out_f32, char* __restrict__ out_q8,
-                                    long long cols, float eps, int nb, size_t row_bytes, size_t dsz) {
+                                    long long cols, float eps, size_t row_bytes, size_t dsz) {
     extern __shared__ float s_buf[];
     __shared__ float warp_sum[32];
 
@@ -88,15 +117,8 @@ __global__ void rms_norm_quantize_k(const float* __restrict__ x, const float* __
     for (long long c = threadIdx.x; c < cols; c += blockDim.x) {
         float v = __fmul_rn(s_buf[c], inv);
         if (w != nullptr) v = __fmul_rn(v, w[c]);
-        s_buf[c] = v;
         if (orow != nullptr) orow[c] = v;
-    }
-    __syncthreads();
-
-    for (int b = threadIdx.x; b < nb; b += blockDim.x) {
-        float v[32];
-        load32<true>(s_buf + 32 * b, v);
-        store_dec_block(out_q8, r * nb + b, nb, static_cast<int>(cols), row_bytes, dsz, v);
+        store_q8_lane(out_q8 + r * row_bytes, int(cols), dsz, int(c), v);
     }
 }
 
@@ -202,58 +224,53 @@ __global__ void hc_post_flat_rms_quantize_k(const float* __restrict__ y, const f
 
 __global__ void __launch_bounds__(256) sigmoid_gate_quantize_k(
     float* __restrict__ attn_kqv, const float* __restrict__ gate, char* __restrict__ q8_out,
-    int width, int nb, long long total_blocks, size_t row_bytes, size_t dsz) {
-    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= total_blocks) return;
-    const long long col = i / nb;
-    const int b = static_cast<int>(i - col * nb);
-    const long long base = col * width + 32LL * b;
-    float* xp = attn_kqv + base;
-    const float* gp = gate + base;
-
-    float v[32];
-#pragma unroll
-    for (int e = 0; e < 32; ++e) {
-        const float gated = xp[e] * __fdividef(1.f, 1.f + __expf(-gp[e]));
-        xp[e] = gated;
-        v[e] = gated;
-    }
-    store_dec_block(q8_out, i, nb, width, row_bytes, dsz, v);
+    int width, int row_blocks, size_t row_bytes, size_t dsz) {
+    const int token = blockIdx.x / row_blocks;
+    const int col = (blockIdx.x % row_blocks) * blockDim.x + threadIdx.x;
+    if (col >= width) return;
+    const size_t i = size_t(token) * width + col;
+    const float gated = attn_kqv[i] * __fdividef(1.f, 1.f + __expf(-gate[i]));
+    attn_kqv[i] = gated;
+    store_q8_lane(q8_out + token * row_bytes, width, dsz, col, gated);
 }
 
 // One CTA owns a token through both normalizations. Keep the unnormalized
-// streams in registers and reuse the shared F32 mix image for the final Q8.
-// The two half-CTAs emulate eight independent 256-thread f32_matvec_k trees.
+// streams in registers. The first layer and Engram boundaries start with
+// an existing state, so they skip the residual update and input post gates.
+// The two half-CTAs emulate independent 256-thread f32_matvec_k trees.
+template<bool Update, int Mixes = 8>
 __global__ __launch_bounds__(512) void hc_transition_k(
         const float* y, const float* residual, float* post, const float* fn,
         const float* scale, const float* base, const float* weight,
         float eps, float gate_eps, float magnitude, float* state, float* norm,
         float* mixes, float* reduced, char* q8, size_t pitch,
         const float* output_norm, const float* shared_expert) {
-    constexpr int D = 3072, N = 4 * D;
+    constexpr int D = 3072, N = 4 * D, dots = Mixes / 2;
     extern __shared__ float buf[];
-    __shared__ float sums[16], part[8][8], gate[8];
+    __shared__ float sums[16], part[Mixes][8], gate[4];
     const int t = blockIdx.x, i = threadIdx.x;
     const int row = t * N;
-    if (i < 4) gate[i] = post[4 * t + i];
-    __syncthreads();
-    // Match the 512-lane output RMS tree before the residual update.
     float update[6];
-    float energy = 0.f;
+    if constexpr (Update) {
+        if (i < 4) gate[i] = post[4 * t + i];
+        __syncthreads();
+        // Match the 512-lane output RMS tree before the residual update.
+        float energy = 0.f;
 #pragma unroll
-    for (int j = 0; j < 6; ++j) {
-        int at = t * D + i + 512 * j;
-        float u = y[at];
-        if (shared_expert) u = __fadd_rn(u, shared_expert[at]);
-        update[j] = u;
-        if (output_norm) energy = __fmaf_rn(u, u, energy);
-    }
-    if (output_norm) {
-        const float gain = rms_reduce_inv(energy, D, eps, sums);
+        for (int j = 0; j < 6; ++j) {
+            int at = t * D + i + 512 * j;
+            float u = y[at];
+            if (shared_expert) u = __fadd_rn(u, shared_expert[at]);
+            update[j] = u;
+            if (output_norm) energy = __fmaf_rn(u, u, energy);
+        }
+        if (output_norm) {
+            const float gain = rms_reduce_inv(energy, D, eps, sums);
 #pragma unroll
-        for (int j = 0; j < 6; ++j)
-            update[j] = __fmul_rn(__fmul_rn(update[j], gain), output_norm[i + j * 512]);
-        __syncthreads(); // all warps have consumed sums before its next use
+            for (int j = 0; j < 6; ++j)
+                update[j] = __fmul_rn(__fmul_rn(update[j], gain), output_norm[i + j * 512]);
+            __syncthreads(); // all warps have consumed sums before its next use
+        }
     }
     float raw[4][6];
     float acc = 0.f;
@@ -262,8 +279,12 @@ __global__ __launch_bounds__(512) void hc_transition_k(
 #pragma unroll
         for (int j = 0; j < 6; ++j) {
             const int d = i + 512 * j, c = row + h * D + d;
-            const float v = residual[c] + update[j] * gate[h];
-            state[c] = raw[h][j] = v;
+            float v = residual[c];
+            if constexpr (Update) {
+                v += update[j] * gate[h];
+                state[c] = v;
+            }
+            raw[h][j] = v;
             acc = __fmaf_rn(v, v, acc);
         }
     }
@@ -278,35 +299,35 @@ __global__ __launch_bounds__(512) void hc_transition_k(
     }
     __syncthreads();
     const int group = i / 256, thread = i % 256;
-    float dot[4] = {};
+    float dot[dots] = {};
 #pragma unroll 4
     for (int j = thread; j < N / 2; j += 256) {
         const float2 x = reinterpret_cast<const float2*>(buf)[j];
 #pragma unroll
-        for (int a = 0; a < 4; ++a) {
-            const float2 w = reinterpret_cast<const float2*>(fn + (group * 4 + a) * N)[j];
+        for (int a = 0; a < dots; ++a) {
+            const float2 w = reinterpret_cast<const float2*>(fn + (group * dots + a) * N)[j];
             dot[a] += w.x * x.x;
             dot[a] += w.y * x.y;
         }
     }
 #pragma unroll
-    for (int a = 0; a < 4; ++a) {
+    for (int a = 0; a < dots; ++a) {
 #pragma unroll
         for (int m = 16; m; m >>= 1) dot[a] += __shfl_xor_sync(0xffffffffu, dot[a], m);
-        if (!(i & 31)) part[group * 4 + a][thread / 32] = dot[a];
+        if (!(i & 31)) part[group * dots + a][thread / 32] = dot[a];
     }
     __syncthreads();
     const int warp = i / 32, lane = i % 32;
-    if (warp < 8) {
+    if (warp < Mixes) {
         float v = lane < 8 ? part[warp][lane] : 0.f;
 #pragma unroll
         for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
         if (!lane) {
-            mixes[8 * t + warp] = v;
+            mixes[Mixes * t + warp] = v;
             float p = __fadd_rn(__fmul_rn(v, scale[warp / 4]), base[warp]);
             float g = __fdividef(1.f, 1.f + __expf(-p));
             if (warp < 4) gate[warp] = g + gate_eps;
-            else post[t * 4 + warp - 4] = g * magnitude + gate_eps;
+            else if constexpr (Mixes == 8) post[t * 4 + warp - 4] = g * magnitude + gate_eps;
         }
     }
     __syncthreads();
@@ -322,13 +343,9 @@ __global__ __launch_bounds__(512) void hc_transition_k(
 #pragma unroll
     for (int j = 0; j < 6; ++j) {
         const int d = i + j * 512;
-        reduced[t * D + d] = buf[d] = __fmul_rn(__fmul_rn(r[j], rinv), weight[d]);
-    }
-    __syncthreads();
-    if (i < D / 32) {
-        float v[32];
-        load32<true>(buf + 32 * i, v);
-        store_dec_block(q8, t * (D / 32) + i, D / 32, D, pitch, row_dsz(D), v);
+        const float v = __fmul_rn(__fmul_rn(r[j], rinv), weight[d]);
+        reduced[t * D + d] = v;
+        store_q8_lane(q8 + t * pitch, D, row_dsz(D), d, v);
     }
 }
 
@@ -345,8 +362,9 @@ bool hc_transition(const float* y, const float* residual, float* post, const flo
                    float* mixes, float* reduced, void* q8, void* stream,
                    const float* output_norm, const float* shared_expert) {
     constexpr size_t bytes = 4 * 3072 * sizeof(float);
-    if (!ensure_dynamic_smem(hc_transition_k, bytes)) return false;
-    hc_transition_k<<<tokens, 512, bytes, static_cast<cudaStream_t>(stream)>>>(
+    auto kernel = y ? hc_transition_k<true> : (post ? hc_transition_k<false> : hc_transition_k<false, 4>);
+    if (!ensure_dynamic_smem(kernel, bytes)) return false;
+    kernel<<<tokens, 512, bytes, static_cast<cudaStream_t>(stream)>>>(
         y, residual, post, fn, scale, base, weight, eps, gate_eps, magnitude, state,
         norm, mixes, reduced, static_cast<char*>(q8), act_size(3072, 1), output_norm, shared_expert);
     check_launch("hc_transition");
@@ -379,11 +397,10 @@ void rms_norm_quantize_act(const float* x, const float* w, float* out_f32, void*
         quantize_act(out_f32, out_q8, static_cast<int>(cols), static_cast<int>(rows), stream);
         return;
     }
-    const int nb = static_cast<int>(cols / 32);
     const size_t row_bytes = act_size(static_cast<int>(cols), 1);
     const size_t dsz = row_dsz(static_cast<int>(cols));
     rms_norm_quantize_k<<<static_cast<unsigned>(rows), threads_for(cols), smem, static_cast<cudaStream_t>(stream)>>>(
-        x, w, out_f32, static_cast<char*>(out_q8), cols, eps, nb, row_bytes, dsz);
+        x, w, out_f32, static_cast<char*>(out_q8), cols, eps, row_bytes, dsz);
     check_launch("rms_norm_quantize_act");
 }
 
@@ -436,13 +453,12 @@ void sigmoid_gate_quantize_act(float* attn_kqv, const float* gate, void* q8_out,
         width < 32 || (width % 32) != 0 || n_tok < 1) {
         throw std::invalid_argument("sigmoid_gate_quantize_act: invalid arguments");
     }
-    const int nb = width / 32;
-    const long long total = static_cast<long long>(nb) * n_tok;
-    const unsigned grid = static_cast<unsigned>((total + 255) / 256);
+    const unsigned row_blocks = (unsigned(width) + 255) / 256;
+    const unsigned grid = row_blocks * n_tok;
     const size_t row_bytes = act_size(width, 1);
     const size_t dsz = row_dsz(width);
     sigmoid_gate_quantize_k<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        attn_kqv, gate, static_cast<char*>(q8_out), width, nb, total, row_bytes, dsz);
+        attn_kqv, gate, static_cast<char*>(q8_out), width, row_blocks, row_bytes, dsz);
     check_launch("sigmoid_gate_quantize_act");
 }
 

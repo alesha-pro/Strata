@@ -7,8 +7,13 @@
 namespace strata::hy4_flash {
 
 namespace own {
+bool hc_transition_enabled(int hidden, int hc, int tokens);
+
 /// F32 mix only, 4 x 3072. Updates post in place. Returns false before launch
 /// if the device cannot fit the shared row. Only reduced needs a Q8 image.
+/// With y == nullptr, residual already contains the incoming state. Skip
+/// the post update and leave state untouched. If post is also null, the
+/// output head has just four mixes per token instead of eight.
 bool hc_transition(const float* y, const float* residual, float* post, const float* fn,
                    const float* scale, const float* base, const float* weight, int tokens,
                    float eps, float gate_eps, float magnitude, float* state, float* norm,
