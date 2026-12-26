@@ -677,7 +677,7 @@ void test_large_scatter(const std::string& dir) {
             reverse_ok &= std::memcmp(expected.data()+i*width, out.data()+(ids.size()-1-i)*width, width) == 0;
         CHECK(reverse_ok);
 
-        // Fresh cache for a verify-sized batch. Exercise the eight-slot
+        // Fresh cache for a verify-sized batch. Exercise the four-slot
         // worker window, including a partial refill and non-page-aligned
         // rows, and compare with the explicit pread cap.
         p.close();
@@ -689,6 +689,20 @@ void test_large_scatter(const std::string& dir) {
         CHECK(p.direct_stats()->reads == window);
         CHECK(p.direct_stats()->bytes == 2 * window * 4096);
         CHECK(std::equal(expected.begin(), expected.begin() + window * width, out.begin()));
+
+        // The planner may still be admitting rows when collect returns.
+        // Overwrite the caller's IDs and decoded rows before asking for
+        // those exact raw bytes, which must now come from the hot cache.
+        auto fresh = ids;
+        std::vector<float> decoded(window * width);
+        CHECK(p.gather(fresh.data()+window, window, width, decoded.data(), err));
+        std::fill(fresh.begin(), fresh.end(), -1);
+        std::fill(decoded.begin(), decoded.end(), 0.f);
+        std::fill(out.begin(), out.end(), 0);
+        const auto hits = p.direct_stats()->cache_hits;
+        CHECK(p.gather_raw(ids.data()+window, window, width, 43, out.data(), err));
+        CHECK(p.direct_stats()->cache_hits > hits);
+        CHECK(std::equal(expected.begin()+window*width, expected.begin()+2*window*width, out.begin()));
     }
     std::remove(path.c_str());
 }

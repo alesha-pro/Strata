@@ -117,7 +117,7 @@ class EngramNvme {
         }
     };
     // Each worker maintains a rolling window over the sorted, coalesced
-    // page list. Small verify reads share the list in groups of eight, so
+    // page list. Small verify reads share the list in groups of four, so
     // one worker cannot monopolize a table. A slot belongs to the kernel until
     // its completion is reaped, even on partial submission or error.
     void pump(Queue& q) {
@@ -126,7 +126,7 @@ class EngramNvme {
         io_event events[Queue::depth];
         unsigned slots[Queue::depth];
         for (unsigned i = 0; i < Queue::depth; ++i) slots[i] = i;
-        const size_t window = reads.size() < 1024 ? 8 : Queue::depth;
+        const size_t window = reads.size() < 1024 ? 4 : Queue::depth;
         size_t idle = window;
         bool exhausted = false;
         for (;;) {
@@ -269,7 +269,7 @@ public:
     }
 
     // Called only by the single provider planner, including raw hook requests.
-    bool gather(const int64_t* input, uint32_t n, uint8_t* out, std::string& err) {
+    bool gather(const int64_t* input, uint32_t n, uint8_t* out, std::string& err, bool defer = false) {
         ids = input;
         dst = out;
         parts.clear();
@@ -347,12 +347,18 @@ public:
             }, 1);
             return true;
         }
+        if (!defer) admit();
+        return true;
+    }
+
+    // The single planner calls this before taking the next request. The
+    // supplied keys and bytes must stay alive until this point.
+    void admit() noexcept {
         for (auto part : parts) {
             const auto i = uint32_t(part);
             if (address(i) / page == part >> 32)
                 insert(uint32_t(uint64_t(ids[i]) - base), dst + size_t(i)*stride);
         }
-        return true;
     }
     ngram::ReaderStats& stats() { return stats_; }
 };

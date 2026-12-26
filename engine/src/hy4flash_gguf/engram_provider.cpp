@@ -369,7 +369,16 @@ struct EngramRowProvider::Impl {
                 std::unique_ptr<uint8_t[]> storage;
                 if (!t.raw_out) storage.reset(new uint8_t[size_t(t.end) * tab.desc.row_bytes]);
                 auto* data = t.raw_out ? t.raw_out : storage.get();
-                if (!nvme->gather(t.ids, t.end, data, t.pending->error)) t.pending->failed = true;
+                // A small verify batch need not wait for first-touch faults
+                // in the LFU. Keep both IDs and raw bytes on this FIFO worker
+                // until admission ends, even if the caller has returned.
+                int64_t saved_ids[128];
+                const bool defer = !t.raw_out && t.end <= 128;
+                if (defer) {
+                    std::copy_n(t.ids, t.end, saved_ids);
+                    t.ids = saved_ids;
+                }
+                if (!nvme->gather(t.ids, t.end, data, t.pending->error, defer)) t.pending->failed = true;
                 else if (!t.raw_out) {
                     nvme->stats().requests += requested - t.end;
                     nvme->stats().dedup_rows += requested - t.end;
@@ -386,6 +395,11 @@ struct EngramRowProvider::Impl {
                     });
                     unpack_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
                         Clock::now() - begin).count(), std::memory_order_relaxed);
+                    if (defer) {
+                        finish_task(t);
+                        nvme->admit();
+                        continue;
+                    }
                 }
             } catch (const std::exception& e) {
                 t.pending->error = e.what();
@@ -405,10 +419,12 @@ struct EngramRowProvider::Impl {
             n_rows = int(p->unique.ids.size());
         }
         const int th = std::max(1, threads());
-        // Decode-sized batches (<= 64 rows) go out as a single task per ticket: waking a worker per row costs more than
-        // the decode itself. Larger batches are split to keep every worker busy, but never below 64 rows per task.
+        // With demand paging, one inline 128-row verify can pay dozens
+        // of consecutive faults. Spread these reads over the existing pool.
+        // Bulk prefill still uses at least 64 rows per task.
         int slice = 0;
         if (nvme) slice = n_rows;
+        else if (!raw && n_rows > 0 && n_rows <= 128) slice = std::max(8, (n_rows + th - 1) / th);
         else if (n_rows > 64) {
             const int want = th * 2;
             slice = (n_rows + want - 1) / want;
@@ -477,7 +493,7 @@ struct EngramRowProvider::Impl {
         rows.fetch_add((uint64_t) n_rows, std::memory_order_relaxed);
         raw_bytes.fetch_add(bytes, std::memory_order_relaxed);
         if (mode != EngramProviderMode::Direct) {
-            if (!nvme && n_rows <= 128) {
+            if (!nvme && (n_rows <= 32 || (options.prefetch && n_rows <= 128))) {
                 // Decode-sized batch: decode inline so issue returns with the rows complete. Waking a worker costs
                 // more than the decode, and the caller can already launch the layer on the GPU.
                 auto p = std::make_shared<Pending>();
