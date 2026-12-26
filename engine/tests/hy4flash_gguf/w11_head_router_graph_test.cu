@@ -938,6 +938,27 @@ void test_fused_glue_and_router_parity(cudaStream_t s, bool bench) {
             REQUIRE(std::memcmp(sr.data(), sf2.data(), sr.size() * 4) == 0, "router graph replay %d slot mismatch", rep);
         }
         CK(cudaGraphExecDestroy(exec));
+        // Force all winners to come from a different 64-expert group on
+        // each row. Check against the known IDs independently of router_sigmoid,
+        // which can itself use the same parallel merge tree.
+        std::fill(hw.begin(), hw.end(), 0.f);
+        std::vector<float> select(M * D, 0.f);
+        for (int t = 0; t < M; ++t) {
+            select[t * D + t] = 1.f;
+            for (int j = 0; j < K; ++j) hw[(64 * t + 3 * j) * D + t] = 2.f;
+        }
+        dw.put(hw);
+        dx.put(select);
+        for (int rows : {1, 8}) {
+            own::router_gemv_top16_fused(dw.as<float>(), dx.as<float>(), nullptr, nullptr, nullptr,
+                                         did_fus.as<int32_t>(), dwt_fus.as<float>(), nullptr,
+                                         drsc.p, D, E, rows, 1.f, s);
+            CK(cudaStreamSynchronize(s));
+            const auto ids = did_fus.get<int32_t>(rows * K);
+            for (int t = 0; t < rows; ++t)
+                for (int j = 0; j < K; ++j)
+                    REQUIRE(ids[t * K + j] == 64 * t + 3 * j, "router merge lost winner t=%d j=%d", t, j);
+        }
         std::printf("  PASS router_gemv_top16_fused x M={1,2,4,8} + ties + 50x CUDA Graph dynamic-slot replay (0 ULP)\n");
     }
 }

@@ -128,22 +128,21 @@ __device__ __forceinline__ void block_tree_top16(
     if (lane < kTopK) sh_top[warp][lane] = lo;
     __syncthreads();
 
-    if (warp < 4) {
-        Cand c = (lane < 16) ? sh_top[2 * warp][lane] : sh_top[2 * warp + 1][31 - lane];
-        warp_bitonic_merge32_desc(c, lane);
-        if (lane < kTopK) sh_top[warp][lane] = c;
+    // Each warp writes its own left input. Compacting into consecutive rows
+    // here could overwrite another warp's input before that warp loads it.
+#pragma unroll
+    for (int stride = 1; stride < kWarps / 2; stride *= 2) {
+        const int left = 2 * stride * warp;
+        if (left < kWarps) {
+            Cand c = lane < 16 ? sh_top[left][lane] : sh_top[left + stride][31 - lane];
+            warp_bitonic_merge32_desc(c, lane);
+            if (lane < kTopK) sh_top[left][lane] = c;
+        }
+        __syncthreads();
     }
-    __syncthreads();
-
-    if (warp < 2) {
-        Cand c = (lane < 16) ? sh_top[2 * warp][lane] : sh_top[2 * warp + 1][31 - lane];
-        warp_bitonic_merge32_desc(c, lane);
-        if (lane < kTopK) sh_top[warp][lane] = c;
-    }
-    __syncthreads();
 
     if (warp == 0) {
-        Cand c = (lane < 16) ? sh_top[0][lane] : sh_top[1][31 - lane];
+        Cand c = (lane < 16) ? sh_top[0][lane] : sh_top[kWarps / 2][31 - lane];
         warp_bitonic_merge32_desc(c, lane);
 
         float my_p = 0.0f;
