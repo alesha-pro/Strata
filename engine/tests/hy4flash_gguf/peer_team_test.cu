@@ -2,6 +2,7 @@
 // One synthetic Hy4 layer with distinct Q8_0 experts. No model required.
 #include "peer_team.hpp"
 #include "peer_plan.hpp"
+#include "peer_prompt.hpp"
 #include "peer_reduce.cuh"
 #include "peer_attention.hpp"
 #include "pgemm/dense_gemm.hpp"
@@ -22,6 +23,17 @@
 
 using namespace strata::hy4_flash;
 using namespace strata::hy4_flash::peer;
+
+// A resumed prompt may reuse complete identical GEMMs followed by
+// verifier columns, but must not turn a generated row into part of a GEMM.
+static_assert(prompt_batch(3,8192,129)==128 && prompt_passes(3,8192,129)==2);
+static_assert(prompt_passes(3,8192,8192+4096+128+9)==5);
+static_assert(saved_rows(129,577,8192)==255);
+static_assert(saved_rows(4100,4520,8192)==4223);
+static_assert(reusable_rows(184,184,262,4,8192)==128);
+static_assert(reusable_rows(184,184,251,4,8192)==184);
+static_assert(reusable_rows(4190,4224,4200,4,8192)==4096);
+static_assert(reusable_rows(4188,4188,8200,4,8192)==0);
 
 template<class T> T* gpu(size_t n, const T* src = nullptr) {
     T* p;
