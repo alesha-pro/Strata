@@ -16875,6 +16875,39 @@
    "since": null
   },
   {
+   "name": "STRATA_HY41_DFLY_EWMA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/dfly_loop.cpp",
+     "line": 243,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Size draft proposals using observed verification costs and accepted tokens per step.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "48ffb0d172",
+   "first_date": "2026-12-26",
+   "last_commit": "48ffb0d172",
+   "last_date": "2026-12-26",
+   "since": null
+  },
+  {
    "name": "STRATA_HY41_DFLY_FAST_HEAD",
    "backends": [
     "cuda-hip"
@@ -16939,6 +16972,72 @@
    "note": "",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY41_DFLY_PHASES",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/dfly_loop.cpp",
+     "line": 245,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Log time spent proposing, verifying and accepting draft tokens.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "48ffb0d172",
+   "first_date": "2026-12-26",
+   "last_commit": "48ffb0d172",
+   "last_date": "2026-12-26",
+   "since": null
+  },
+  {
+   "name": "STRATA_HY41_DFLY_Q4",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/dfly.cu",
+     "line": 646,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "HY4 Flash",
+   "note": "Repack DFly 2.1 hidden projections in groups of 32 four-bit weights on Ampere.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "9c2b61ee9d",
+   "first_date": "2026-12-26",
+   "last_commit": "9c2b61ee9d",
+   "last_date": "2026-12-26",
+   "since": null
   },
   {
    "name": "STRATA_HY41_DFLY_Q8",
