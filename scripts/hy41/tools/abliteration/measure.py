@@ -59,8 +59,8 @@ def engine(cfg, extra, dump=None):
                 proc.stdin.flush()
                 try:
                     rc = proc.wait(60)
-                if rc:
-                    raise RuntimeError(f"engine exited with status {rc}")
+                    if rc:
+                        raise RuntimeError(f"engine exited with status {rc}")
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
