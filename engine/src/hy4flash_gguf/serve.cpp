@@ -76,7 +76,18 @@ public:
 private:
     void read() {
         std::string line;
+#if defined(__unix__) || defined(__APPLE__)
+        // Synchronized iostreams can lock stdin for every character. POSIX
+        // getline drains a long ID list in blocks and still wakes on STOP.
+        char* buffer = nullptr;
+        size_t capacity = 0;
+        for (;;) {
+            const auto n = ::getline(&buffer, &capacity, stdin);
+            if (n < 0) break;
+            line.assign(buffer, size_t(n));
+#else
         while (std::getline(std::cin, line)) {
+#endif
             while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
             {
                 std::lock_guard<std::mutex> lk(m_);
@@ -84,7 +95,13 @@ private:
             }
             cv_.notify_one();
         }
-        eof_ = true;
+#if defined(__unix__) || defined(__APPLE__)
+        std::free(buffer);
+#endif
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            eof_ = true;
+        }
         cv_.notify_all();
     }
     std::mutex m_;
