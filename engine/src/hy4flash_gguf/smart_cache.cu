@@ -9,6 +9,7 @@
 #include "own/smart_kernels.cuh"
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -84,10 +85,68 @@ struct Locked {
     }
 };
 
+// In live lookahead mode, reserve the same single spare as Policy. The
+// service thread is the sole writer. A forecast can nominate a cold ID
+// before it has ever been observed, but never contributes to measured heat.
+struct Lookahead {
+    Slots slots;
+    ExpertHeat heat;
+    std::array<bool,experts> forecast{};
+    int size, spare, cursor=0;
+    Patch pending;
+    bool predicted=false;
+    uint64_t issued=0;
+
+    explicit Lookahead(const Policy& p):slots(p.slots()),size(p.size()),spare(size) {
+        heat.reset(experts);
+    }
+    Patch propose(const Policy& base, uint64_t hints, int fallback=-1) {
+        if (pending.incoming>=0 || base.pinned()==base.capacity()) return {};
+        int best=fallback;
+        for (auto h=hints;h;h>>=10) {
+            const int id=int(h&1023)-1;
+            if (unsigned(id)<experts && slots[id]<0) { best=id; break; }
+        }
+        if (best<0 || slots[best]>=0) return {};
+        int victim=-1;
+        if (size==base.capacity()) {
+            // Prefer a cold unpinned slot. Protect other predicted IDs.
+            int least=INT_MAX;
+            for (int i=0;i<experts;++i) {
+                const int id=(cursor+i)%experts;
+                if (slots[id]<base.pinned() || Hints::contains(hints,id)) continue;
+                const int score=heat.score(id);
+                if (score<least) { victim=id; least=score; }
+                if (!least) break;
+            }
+            if (victim<0 || (!hints && 4*int(heat.score(best))<=5*least+4)) return {};
+            cursor=(victim+1)%experts;
+        }
+        predicted=hints!=0;
+        pending={best,victim,spare};
+        return pending;
+    }
+    void acknowledge(uint32_t word) {
+        if (pending.encode()!=word) throw std::runtime_error("bad lookahead acknowledgement");
+        if (pending.victim>=0) {
+            spare=slots[pending.victim];
+            slots[pending.victim]=-1;
+            forecast[pending.victim]=false;
+        } else spare=++size;
+        slots[pending.incoming]=int16_t(pending.slot);
+        forecast[pending.incoming]=predicted;
+        pending={};
+    }
+};
+
 struct Layer {
     Weights host;
     ExpertGroup gpu;
     Policy policy;
+    std::unique_ptr<Lookahead> look;
+    const Slots& slots() const { return look ? look->slots : policy.slots(); }
+    int size() const { return look ? look->size : policy.size(); }
+    bool busy() const { return look ? look->pending.incoming>=0 : policy.busy(); }
     Counts observations{};
     int ordinal;
     bool peer;
@@ -193,7 +252,7 @@ void upload(Engine& engine, const Layer& layer, int id, int slot, bool initializ
 // Send contiguous runs of occupied slots. The map can contain holes and
 // the GPU may have a spare that the next graph replay will publish.
 void seed(Engine& engine, const Layer& layer, uint32_t patch=0, const bool* copied=nullptr) {
-    const auto& slots=layer.policy.slots();
+    const auto& slots=layer.slots();
     if (!engine.packet_bytes) {
         for (int id=0;id<experts;++id)
             if (slots[id]>=0 && (!copied || !copied[slots[id]])) upload(engine,layer,id,slots[id],true);
@@ -303,7 +362,9 @@ struct SmartExpertCache::Impl {
     std::string error;
     Stats stats;
     uint64_t hinted_layers=0, hinted_moves=0;
-    bool initialized=false;
+    bool initialized=false, lookahead=false;
+    int budget=0;
+    uint64_t pf_sent=0, pf_committed=0, pf_matched=0, pf_timely=0, pf_hits=0, pf_bytes=0;
     size_t capacity_bytes=0, prompt_bytes=0;
     // Only the synchronized trunk changes the loan. Ordered GPU consumers
     // see the newly committed prefix after the bank copy and DMA fence.
@@ -332,6 +393,12 @@ struct SmartExpertCache::Impl {
             if (!f) std::fprintf(stderr,"HY4_FLASH_SMART_ERROR cannot save answer profile\n");
         }
         const auto& a=stats;
+        // matched_moves counts fills used on the acknowledgement window.
+        // pf_hits counts all routed picks until the prefetched ID is evicted.
+        if (lookahead)
+            std::fprintf(stderr,"HY4_FLASH_SMART_PREFETCH enqueued=%llu committed=%llu matched_moves=%llu pf_hits=%llu h2d_bytes=%llu same_window=%llu\n",
+                (unsigned long long)pf_sent,(unsigned long long)pf_committed,(unsigned long long)pf_matched,
+                (unsigned long long)pf_hits,(unsigned long long)pf_bytes,(unsigned long long)pf_timely);
         if (cfg.hints)
             std::fprintf(stderr,"HY4_FLASH_SMART_HINTS layers=%llu matched_moves=%llu\n",
                          (unsigned long long)hinted_layers,(unsigned long long)hinted_moves);
@@ -444,6 +511,8 @@ struct SmartExpertCache::Impl {
         if (cfg.locked_ram && !std::all_of(src.begin(),src.end(),[](const Weights& w){return bool(w.locked);}))
             lock_planes(src);
         uint8_t* ptr=primary.arena;
+        lookahead=cfg.canonical && !cfg.freeze && cfg.hints && cfg.peer<0 && cfg.moves &&
+                  local_slots<experts && option("STRATA_HY4_FLASH_SMART_PREFETCH",0,1);
         int pinned=0, resident=0, capacity=0, q8_layers=0;
         for (int i=0;i<count;++i) {
             const auto& w=src[i];
@@ -458,6 +527,7 @@ struct SmartExpertCache::Impl {
             ptr+=n*w.fmt.bytes;
             if (!remote) l->arena_end=size_t(ptr-primary.arena);
             const auto& policy=l->policy;
+            if (lookahead) l->look=std::make_unique<Lookahead>(policy);
             pinned+=policy.pinned();
             resident+=policy.size();
             capacity+=policy.capacity();
@@ -534,6 +604,25 @@ struct SmartExpertCache::Impl {
         peer_signal<<<1,32,0,e.compute>>>(e.mail,epoch);
         cuda_ok(cudaPeekAtLastError());
     }
+    // Called on publication of L, before its CPU work. Never wait for H2D
+    // on the trunk. The normal patch/ack path handles late copies and loans.
+    void prefetch(int b) {
+        for (int d=1;d<=2 && budget && primary.can_defer();++d) {
+            const int dst=b+d;
+            if (dst>=max_blocks || dst>=cfg.hint_blocks || !layers[dst]) continue;
+            auto& next=*layers[dst];
+            const auto hints=cfg.hints[dst].word.load(std::memory_order_relaxed);
+            if (!hints) continue;
+            const Patch patch=next.look->propose(next.policy,hints);
+            if (patch.incoming<0) continue;
+            next.look->issued=round;
+            primary.outstanding.fetch_add(1,std::memory_order_relaxed);
+            primary.push({&next,patch});
+            --budget;
+            ++pf_sent;
+            ++hinted_moves;
+        }
+    }
     void serve() try {
         if (peer.device>=0) cuda_ok(cudaSetDevice(peer.device));
         const int core=cpu::planned_host_core();
@@ -558,10 +647,18 @@ struct SmartExpertCache::Impl {
             auto& f=host->frame;
             const auto patch=host->applied;
             if (patch) {
-                policy.acknowledge(patch);
+                if (l.look) l.look->acknowledge(patch);
+                else policy.acknowledge(patch);
                 own::store_release(&host->patch[b],0u);
             }
-            int hits=0, pinned=0, unique=0;
+            if (!l.ordinal) {
+                ++round;
+                budget=std::min(count,cfg.moves*nt);
+            }
+            const auto before=pf_sent;
+            if (lookahead) prefetch(b);
+            int hits=0, pinned=0, unique=0, best=-1;
+            if (l.look) l.look->heat.advance_tokens(nt);
             uint8_t seen[experts]={};
             const int picks=nt*kWindowTopK;
             for (int i=0;i<picks;++i) {
@@ -571,7 +668,14 @@ struct SmartExpertCache::Impl {
                 if (seen[id]&bit) throw std::runtime_error("duplicate smart expert id");
                 unique+=!seen[id];
                 seen[id]|=bit;
-                const int slot=policy.slots()[id];
+                const int slot=l.slots()[id];
+                if (l.look) {
+                    auto& heat=l.look->heat;
+                    heat.observe(id);
+                    if (slot<0 && heat.score(id)>=cfg.min_picks &&
+                        (best<0 || heat.score(id)>heat.score(best))) best=id;
+                    if (slot>=0 && l.look->forecast[id]) ++pf_hits;
+                }
                 const bool miss=(host->masks[i/16]>>(i%16))&1;
                 if ((slot<0)!=miss || (l.peer && slot!=f.index[i]))
                     throw std::runtime_error("smart CPU/GPU map mismatch");
@@ -583,21 +687,32 @@ struct SmartExpertCache::Impl {
                 peer_hot(l,nt);
                 if (!cfg.canonical) peer_merge(nt,epoch);
             }
-            // Rotate the budget over layers, rather than letting the first
-            // few layers consume every copy on every round.
-            if (!l.ordinal) ++round;
+            if (patch && l.look && l.look->predicted) {
+                ++pf_committed;
+                pf_timely+=l.look->issued==round;
+                pf_bytes+=l.host.fmt.bytes;
+                pf_matched+=seen[patch&511]!=0;
+            }
             auto& owner=l.peer?peer:primary;
+            // Rotate reactive admissions over layers.
             const int quota=std::min(count,cfg.canonical ? std::min(2,cfg.moves) : cfg.moves*nt);
             const bool admit=!cfg.freeze && (l.ordinal+round*quota)%count < unsigned(quota)
                              && (!cfg.canonical || owner.can_defer());
             const uint64_t hints=cfg.hints && b<cfg.hint_blocks ? cfg.hints[b].take() : 0;
-            const auto move=policy.observe(f.ids,picks,admit,cfg.min_picks,hints);
+            Patch move;
+            if (l.look) {
+                if (admit && budget && best>=0) move=l.look->propose(policy,0,best);
+                if (move.incoming>=0) --budget;
+            } else move=policy.observe(f.ids,picks,admit,cfg.min_picks,hints);
             if (hints) {
                 ++hinted_layers;
                 hinted_moves+=move.incoming>=0 && Hints::contains(hints,move.incoming);
             }
             if (move.incoming>=0) {
-                if (cfg.canonical) owner.deferred[owner.pending++]={&l,move};
+                if (lookahead) {
+                    owner.outstanding.fetch_add(1,std::memory_order_relaxed);
+                    owner.push({&l,move});
+                } else if (cfg.canonical) owner.deferred[owner.pending++]={&l,move};
                 else owner.push({&l,move});
             }
             int jobs=0;
@@ -616,6 +731,7 @@ struct SmartExpertCache::Impl {
             if (l.peer && cfg.canonical) peer_merge(nt,epoch);
             {
                 std::lock_guard<std::mutex> guard(mutex);
+                stats.moves+=pf_sent-before;
                 ++stats.layers;
                 stats.picks+=picks;
                 stats.unique+=unique;
@@ -665,7 +781,7 @@ void SmartExpertCache::lend_prompt(size_t bytes, bool from_banks) {
     if (own::load_acquire(&a.host->cpu_done)!=own::load_acquire(&a.host->request))
         throw std::runtime_error("smart prompt overlaps a decode request");
     const auto deadline=Clock::now()+std::chrono::seconds(30);
-    for (const auto& layer:a.layers) if (layer && layer->policy.busy()) {
+    for (const auto& layer:a.layers) if (layer && layer->busy()) {
         while (!own::load_acquire(&a.host->patch[layer->host.block])) {
             if (!check(why)) throw std::runtime_error(why);
             if (Clock::now()>deadline) throw std::runtime_error("smart prompt DMA drain timed out");
@@ -690,7 +806,7 @@ void SmartExpertCache::lend_prompt(size_t bytes, bool from_banks) {
         if (!p || p->arena_end<=a.ready_bytes || p->arena_end>to) continue;
         const auto patch=own::load_acquire(&a.host->patch[p->host.block]);
         seed(a.primary,*p,patch);
-        sent+=(p->policy.size()+int(bool(patch)))*p->host.fmt.bytes;
+        sent+=(p->size()+int(bool(patch)))*p->host.fmt.bytes;
     }
     cuda_ok(cudaStreamSynchronize(a.primary.dma));
     std::lock_guard<std::mutex> guard(a.mutex);
@@ -706,7 +822,7 @@ void SmartExpertCache::restore_bank(int b,const ExpertGroup& bank,const int32_t*
     const auto& l=*a.layers[b];
     if (l.arena_end<=a.ready_bytes || l.arena_end>a.capacity_bytes-a.prompt_bytes) return;
     if (l.ordinal!=a.next_layer) throw std::runtime_error("unordered smart prompt bank");
-    const auto& slots=l.policy.slots();
+    const auto& slots=l.slots();
     const void* src[]={bank.gate,bank.up,bank.down};
     const size_t stride[]={bank.gate_stride,bank.up_stride,bank.down_stride};
     const void* dst[]={l.gpu.gate,l.gpu.up,l.gpu.down};
@@ -736,7 +852,7 @@ void SmartExpertCache::finish_prompt_layer(int b,void* stream) {
     const size_t limit=a.capacity_bytes-a.prompt_bytes;
     if (l.arena_end>a.ready_bytes && l.arena_end<=limit) {
         const auto patch=own::load_acquire(&a.host->patch[b]);
-        const int missing=l.policy.size()-a.copied_count+int(bool(patch));
+        const int missing=l.size()-a.copied_count+int(bool(patch));
         if (missing) {
             // D2D on the trunk and H2D on the copy stream write disjoint
             // slots. The bank cannot be overwritten before its used event.
@@ -769,7 +885,7 @@ int SmartExpertCache::prompt_slots(int b,ExpertGroup& group,int32_t* slots) cons
         return 0;
     }
     group=l.gpu;
-    std::copy_n(l.policy.slots().data(),experts,slots);
+    std::copy_n(l.slots().data(),experts,slots);
     return std::min(experts,l.policy.capacity()+1);
 }
 
