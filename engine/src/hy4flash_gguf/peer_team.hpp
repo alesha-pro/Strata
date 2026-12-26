@@ -7,7 +7,12 @@
 #include <vector>
 #include <stdexcept>
 
+namespace strata::hy4_flash { struct KvCache; }
+
 namespace strata::hy4_flash::peer {
+
+// Called after stable expert placement, before any KV pointers are captured.
+bool plan_cache(KvCache& cache, size_t workspace, size_t dense, std::string& err);
 
 struct AttentionTile;
 struct SequenceShape;

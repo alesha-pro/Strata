@@ -4507,6 +4507,7 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
                 std::min(ctx, prefill_chunk_max()) : ct;
             auto team = peer::Team::create(ranks, layers, opt.expert_vram_bytes, reserve, expert_rows, work);
             const auto stats = team->finish();
+            if (!peer::plan_cache(*opt.cache,work,reserve[0],err)) return false;
             res.peer_ranks = ranks;
             res.peer_full = size_t(stats.slots) == layers.size()*512;
             res.work->team = std::move(team);

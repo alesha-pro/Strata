@@ -2,6 +2,7 @@
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/kernels/tree_rows.cuh"
 #include "strata/hy4flash_gguf/geometry.hpp"
+#include "peer_team.hpp"
 
 #include "strata/kernels/pdl.hpp"
 
@@ -188,10 +189,10 @@ bool kv_cache_init(KvCache& c, int n_blocks, int kv_lora, int n_rot, int max_tok
     return true;
 }
 
-bool kv_cache_init_hybrid(KvCache& c, const std::vector<bool>& is_sliding, int sliding_window,
+static bool init_hybrid_layers(KvCache& c, const std::vector<bool>& is_sliding, int sliding_window,
                           int kv_lora, int n_rot, int max_tokens, int prefill_chunk, int format,
                           std::string& err, int force_swa_ring, int force_dsa_tiered,
-                          int dsa_vram_pages_override) {
+                          int dsa_vram_pages_override, int resident_dsa) {
     const int n_blocks = (int) is_sliding.size();
     if (n_blocks <= 0 || kv_lora <= 0 || n_rot <= 0 || max_tokens <= 0) {
         err = "kv_cache_init_hybrid: positive extents";
@@ -269,7 +270,7 @@ bool kv_cache_init_hybrid(KvCache& c, const std::vector<bool>& is_sliding, int s
             cudaMemset(c.kv_cmpr[(std::size_t) b], 0, lat_b);
             cudaMemset(c.k_pe[(std::size_t) b], 0, pe_b);
             ++n_swa_ring;
-        } else if (!is_sliding[(std::size_t) b] && use_dsa_tiered) {
+        } else if (!is_sliding[(std::size_t) b] && use_dsa_tiered && n_dsa_vram >= resident_dsa) {
             c.block_kind[(std::size_t) b] = (uint8_t) KvBlockKind::DsaTiered;
             c.block_cap[(std::size_t) b] = recent_slots;
             const std::size_t rec_lat = lat_row * (std::size_t) recent_slots;
@@ -341,6 +342,57 @@ bool kv_cache_init_hybrid(KvCache& c, const std::vector<bool>& is_sliding, int s
                  prefix_slots, (double) kv_cache_vram_bytes(c) / (1024.0 * 1024.0),
                  (double) kv_cache_host_bytes(c) / (1024.0 * 1024.0));
     return true;
+}
+
+bool kv_cache_init_hybrid(KvCache& c, const std::vector<bool>& is_sliding, int sliding_window,
+                          int kv_lora, int n_rot, int max_tokens, int prefill_chunk, int format,
+                          std::string& err, int force_swa_ring, int force_dsa_tiered,
+                          int dsa_vram_pages_override) {
+    return init_hybrid_layers(c,is_sliding,sliding_window,kv_lora,n_rot,max_tokens,prefill_chunk,
+                              format,err,force_swa_ring,force_dsa_tiered,dsa_vram_pages_override,0);
+}
+
+bool peer::plan_cache(KvCache& c, size_t workspace, size_t dense, std::string& err) {
+    // The primary owns the cache. Peer attention replicas have independent
+    // admission and must never force the primary onto mapped host memory.
+    const auto* policy = std::getenv("STRATA_HY4_FLASH_DSA_TIERED");
+    if (c.len || !c.q8 || !c.swa_ring_cap || c.dsa_recent_slots ||
+        (policy && std::string(policy) != "auto")) return true;
+    size_t free, total;
+    if (cudaMemGetInfo(&free,&total) != cudaSuccess) {
+        err = "EP cache budget unavailable";
+        return false;
+    }
+    const size_t allocated = kv_cache_vram_bytes(c);
+    const size_t room = free+allocated - std::min(free+allocated,workspace+dense);
+    constexpr size_t margin = 384ull<<20;
+    std::fprintf(stderr,"HY4_FLASH_EP_KV free=%zu reserved=%zu dense=%zu work=%zu room=%zu\n",
+                 free,allocated,dense,workspace,room);
+    // Default and explicit 0 retain the original all-VRAM layout. With
+    // auto, allow partial staging only on a tight primary. Account for the
+    // existing allocation once, never charge a second copy of the KV.
+    if (!policy || room >= allocated + margin) return true;
+    const int pages = std::max(64, std::min(512,c.max_tokens/(2*KvCache::kDsaPageTokens)));
+    const int recent = next_pow2(pages*KvCache::kDsaPageTokens);
+    const int prefix = std::min(4096,recent/4);
+    if (recent+prefix >= c.max_tokens) return true;
+    std::vector<bool> swa(c.n_blocks);
+    int count = 0;
+    for (int b=0; b<c.n_blocks; ++b) {
+        swa[b] = c.is_swa_ring(b);
+        if (!swa[b]) ++count;
+    }
+    const size_t row = kv_cache_lat_row_bytes(c.kv_lora,kKvQ8)+kv_cache_pe_row_bytes(c.n_rot,kKvQ8);
+    const size_t saved = (c.max_tokens-recent-prefix)*row;
+    const size_t gather = 16ull*2052*(row+sizeof(int32_t));
+    const size_t need = allocated+margin+gather-room;
+    const int host = int(std::min<size_t>(count,(need+saved-1)/saved));
+    if (!host) return true;
+    // Recreate only an empty, previously linear image. Retain the same
+    // power-of-two ring capacity the caller reserved for this geometry.
+    const int chunk = c.swa_ring_cap-c.swa_window-64;
+    return init_hybrid_layers(c,swa,c.swa_window,c.kv_lora,c.n_rot,c.max_tokens,chunk,
+                              kKvQ8,err,1,1,pages,count-host);
 }
 
 bool kv_cache_init(KvCache& c, const Geometry& g, int max_tokens, int prefill_chunk, std::string& err) {

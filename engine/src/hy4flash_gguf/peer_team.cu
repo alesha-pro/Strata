@@ -1340,6 +1340,12 @@ public:
             }
             std::fprintf(stderr, "HY4_FLASH_EP_ORDERED mapped_windows=1\n");
         }
+        for (int g=0; g<R; ++g) {
+            select(g);
+            size_t free,total;
+            check(cudaMemGetInfo(&free,&total),"EP post-upload budget");
+            std::fprintf(stderr,"HY4_FLASH_EP_MEMORY rank=%d free=%zu total=%zu\n",g,free,total);
+        }
         std::fprintf(stderr, "HY4_FLASH_EP ranks=%d slots=%d bytes=%zu tp_output=%d cpu=%d tile=%d ordered=%d live_slots=%d\n",
                      R, stats.slots, stats.bytes, int(tp), int(bool(pool)), tile, int(ordered), live_slots);
     }
