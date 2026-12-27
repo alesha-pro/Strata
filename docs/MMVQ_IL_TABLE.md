@@ -5,9 +5,23 @@ interleaved copy of the q8_1 activations. Every choice it makes gives the same b
 (`STRATA_MMVQ_IL=0` turns the whole path off); only the speed differs. How many matrix rows one warp takes
 (1, 2 or 4, or 0 = use the plain kernel) is a table in `engine/src/kernels/cuda/native_mmvq.cu`, indexed by the
 quantisation type (IQ4_XS, Q4_K, Q5_K, Q6_K, Q3_K), the token count (2-4) and the matrix's row count (five classes).
-Windows of 5 to 8 tokens have a second table (`kIlRows58_<cc>`, 1 or 2 rows a warp); only sm_120 has one so far (measured on
-the RTX PRO 5000: e.g. the Q5_K head at 5 tokens 899 -> 491 us), every other card keeps the plain kernels there.
+Windows of 5 to 8 tokens have a second table (`kIlRows58_<cc>`, 1 or 2 rows a warp). On an RTX PRO 5000 the
+five-token Q5_K head took 491 us with the table and 899 us without it. Ada uses the plain kernels there by default.
 `STRATA_MMVQ_IL_WIDE=0` turns the 5-8 token path off. `--emit-table` prints both tables.
+
+In a `q4_lite` CUDA build, `STRATA_SM89_Q6_HEAD_IL=1` tries interleaved Q6_K vocabulary heads on a native
+128-SM sm_89 card. For 2,048 inputs and 248,320 outputs it uses one row per warp at five columns and two at
+six through eight. The 106,299-output draft head uses two at seven columns. Other shapes keep their normal path.
+The exact layout, wide interleaving, Ada table and the relevant head's interleaving switch must be enabled.
+An explicit row tune or an eligible INT8 Tensor Core projection still wins. Unset the switch or set it to `0`
+to restore normal dispatch.
+
+On a 68-SM RTX 3080, `STRATA_3080_HEAD_IL=1` changes the prefetch variant for the Q6_K vocabulary
+projection in a `q4_lite` CUDA build. With 2,048 inputs and 248,320 outputs, it keeps two rows per warp
+and uses variant 6 at five columns and variant 3 at six. Other shapes, including the draft head, are unchanged.
+The setting is off by default. Unset it or set it to `0` to restore the ordinary table.
+An explicit `STRATA_MMVQ_IL_PF` (including `0`) takes priority. The option requires wide interleaving
+and the native Q4 path. The usual Tensor Core priority still applies.
 
 Which table a card gets:
 
