@@ -188,7 +188,11 @@ def parse_call(recipient, body, schemas):
 
 class Channels:
     """Consume decoded fragments. Only complete native calls become executable."""
-    boundaries = ("<|eom|>", "<|eot|>", "<|end_of_text|>", "<|start|>")
+    # "<|message|>" is tolerated as a mid-stream boundary: a quantized model at
+    # temp>0 can emit it out of place (recovery = close current message, expect
+    # header). Normal headers consume it in their own branch, unaffected.
+    # 2026-12-23: fixes 400 "unexpected control token" on requant at temp>0.
+    boundaries = ("<|eom|>", "<|eot|>", "<|end_of_text|>", "<|start|>", "<|message|>")
     text_tags = ("<think>", "</think>", "<atem:", "</atem:", "<|")
 
     def __init__(self, policy, emit):
@@ -248,10 +252,17 @@ class Channels:
                 head, marker, tail = self.buffer.partition("<|message|>")
                 if not marker:
                     return
-                head = head.removeprefix("<|start|>").removeprefix("assistant").strip()
-                if head and not head.startswith("to="):
-                    fail("invalid recipient header")
-                self.recipient = head[3:] if head else "user"
+                stripped = head.removeprefix("<|start|>").removeprefix("assistant").strip()
+                if stripped and not stripped.startswith("to="):
+                    # Degenerate framing (quantized sampling at temp>0): the run-up
+                    # to "<|message|>" is orphan text, not a header. Flush it as
+                    # private thought and resume in the user channel instead of
+                    # failing the whole request. 2026-12-23, see This_PC log.md.
+                    if self.policy.thinking is not False and head.strip():
+                        self.text("reasoning_content", head)
+                    self.recipient = "user"
+                else:
+                    self.recipient = stripped[3:] if stripped else "user"
                 self.buffer = tail
             # Tool parameters can contain arbitrary text. Only native
             # boundaries end a function recipient, never a textual tag.

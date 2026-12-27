@@ -67,14 +67,14 @@ void fixtures(string path,string model){
         pred(weights.read<B>("candidate_selector.predecessor_codebook")),succ(weights.read<B>("candidate_selector.successor_codebook"));
     Device<State> state;state.put({State{int(f.read<int64_t>("anchor")[0])}});
     Device<float> lattice(3840);Device<int> chosen(16);
-    select({proj.p,pred.p,succ.p},state.p,candidates.p,x.p,g.p,lattice.p,chosen.p,0);
+    select({proj.p,pred.p,succ.p},state.p,candidates.p,x.p,g.p,lattice.p,chosen.p,nullptr,nullptr,1.0f,nullptr,0);
     exact("lattice",lattice.get(),f.read<float>("lattice"));
     auto got=chosen.get();auto want=f.read<int64_t>("chosen");
     exact("chosen",vector<int>(got.begin()+1,got.end()),vector<int>(want.begin(),want.end()));
     CU(cudaMemset(g.p,0,15*256*2));CU(cudaMemset(x.p,0,15*H*2));
     for(int i=0;i<240;i++)pool[i]={1.f,240-i};
     candidates.put(pool);
-    select({proj.p,pred.p,succ.p},state.p,candidates.p,x.p,g.p,lattice.p,chosen.p,0);
+    select({proj.p,pred.p,succ.p},state.p,candidates.p,x.p,g.p,lattice.p,chosen.p,nullptr,nullptr,1.0f,nullptr,0);
     got=chosen.get();for(int i=1;i<=15;i++)CHECK(got[i]==241-16*i);
 }
 void accept_test(){

@@ -2,7 +2,69 @@
 #include "joint_kv.hpp"
 #include "glimmer/kernels/attn_tile.cuh"
 #include "dflash_engine.hpp"
+#include <cstdlib>
+#include <cstddef>
+#include <cstdio>
 namespace glimmer::draft {
+// [SAMPLED-DRAFT] walk temperature, decoupled from the request like llama.cpp's
+// GLIMMER_DRAFT_TEMP: rejection sampling is exact for ANY proposal distribution.
+static float env_default_walk_temp(){
+    const char* e=getenv("GLIMMER_DRAFT_TEMP");
+    return e?atof(e):0.35f;
+}
+// [SAMPLED-DRAFT] the walk-time snapshot lives in selector_sm86.cu now (same
+// TU as the walk kernel that fills it); see dflash_engine.hpp for the struct.
+__device__ unsigned char g_full_mirror[1<<22]; // 4 MiB >= sizeof(Scratch)
+__global__ void mirror_full(const void* w,int n){
+    int i=threadIdx.x+blockIdx.x*blockDim.x;
+    if(i<n)((int*)g_full_mirror)[i]=((const int*)w)[i];
+}
+cudaError_t full_scratch_snapshot(void* dst,cudaStream_t st){
+    return cudaMemcpyFromSymbolAsync(dst,g_full_mirror,sizeof(g_full_mirror),0,
+                                    cudaMemcpyDeviceToHost,st);
+}
+// [SAMPLED-DRAFT] SDUMP5: per-layer-op probe of the candidate region. The
+// runner's project() calls this for every m==16 op; the host reads the slots
+// after the round and finds which op first zeroes buf->candidates.
+constexpr int PROBE_SLOTS=1024;
+__device__ unsigned char g_probe[PROBE_SLOTS*32];
+__device__ int g_probe_n=0;
+__global__ void probe_candidates(int layer,int op,const unsigned char* c){
+    if(g_probe_n<PROBE_SLOTS){
+        int slot=g_probe_n;
+        if(!threadIdx.x)g_probe_n=slot+1;
+        // capture candidates[16..40): the start of the zeroed zone
+        int i=threadIdx.x;
+        for(;i<24;i+=32)g_probe[slot*32+i]=c[16+i];
+        __syncthreads();
+        if(!threadIdx.x){
+            int* tag=(int*)(g_probe+slot*32+24);
+            tag[0]=layer;tag[1]=op;
+        }
+    }
+}
+cudaError_t probe_snapshot(void* dst,cudaStream_t st){
+    return cudaMemcpyFromSymbolAsync(dst,g_probe,sizeof(g_probe),0,
+                                    cudaMemcpyDeviceToHost,st);
+}
+// [HEADDUMP] full candidate pool at head exit, capture-safe (kernel write only).
+__device__ Candidate g_head_cands[15*16];
+__global__ void snap_head_cands(const Candidate* c){
+    int i=threadIdx.x+blockIdx.x*blockDim.x;
+    if(i<15*16)g_head_cands[i]=c[i];
+}
+cudaError_t head_cands_snapshot(void* dst,cudaStream_t st){
+    return cudaMemcpyFromSymbolAsync(dst,g_head_cands,sizeof(g_head_cands),0,
+                                    cudaMemcpyDeviceToHost,st);
+}
+// [WATCH] kernels live in selector_sm86.cu (same TU as g_walk_mirror).
+void probe_candidates(int layer,int op,const void* candidates,cudaStream_t st){
+    probe_candidates<<<1,32,0,st>>>(layer,op,static_cast<const unsigned char*>(candidates));
+}
+__global__ void probe_reset_kernel(){g_probe_n=0;}
+void probe_reset(cudaStream_t st){
+    probe_reset_kernel<<<1,1,0,st>>>();
+}
 __global__ void dynamic_conv(const B* x,const B* delta,const B* base,B* y,int side){
     int i=blockIdx.x*256+threadIdx.x,c=i%H;
     delta+=(i/H)*1664+side*832+c/16;
@@ -227,7 +289,14 @@ static cudaError_t generate(const Model& m,const Ops& o,State* s,Cache* c,Scratc
     }
     rms<<<M,256,0,st>>>(w->x,m.norm,w->norm);
     rc=o.head(o.user,w->norm,w->candidates,st);if(rc)return rc;
-    select(m.selector,s,w->candidates,w->norm+H,w->projected,w->lattice,w->ids,st);
+    // [HEADDUMP] snapshot the pool the head just wrote (inside the graph).
+    snap_head_cands<<<1,256,0,st>>>(w->candidates);
+    // [SAMPLED-DRAFT] w->u drawn by the host per round; null = greedy walk.
+    static const float walk_temp=env_default_walk_temp();
+    select(m.selector,s,w->candidates,w->norm+H,w->projected,w->lattice,w->ids,
+           w->u,w->qd,walk_temp,&w->q_rows,st);
+    // [WATCH] checkpoint 0: mirror state right at walk exit (in-graph).
+    watch_mirror(0,st);
     return cudaGetLastError();
 }
 cudaError_t draft16(const Model& m,const Ops& o,State* s,Cache* c,Scratch* w,cudaStream_t st){
