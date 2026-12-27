@@ -220,6 +220,13 @@ struct QsaState {
     bool kv_q4 = false;
     uint8_t* k_q4 = nullptr;
     uint8_t* v_q4 = nullptr;
+    /// Resident compressed E8 lattice KV (--kv e8 / --kv e8_asym, kv_e8.hpp).
+    /// Reuses k_q4 / v_q4 as packed E8 byte pools (104 B/head 3-bit, 72 B/head 2-bit) + exact FP16 rotated sinks.
+    bool kv_e8 = false;
+    int e8_k_bits = 0;               ///< 3 (104 B/head) when kv_e8
+    int e8_v_bits = 0;               ///< 3 (104 B/head) or 2 (72 B/head) when kv_e8
+    uint16_t* k_e8_sink = nullptr;   ///< [n_head_kv][KV_E8_SINK_CELLS][head_dim] fp16 (rotated fwht256)
+    uint16_t* v_e8_sink = nullptr;   ///< [n_head_kv][KV_E8_SINK_CELLS][head_dim] fp16 (rotated fwht256)
     /// Hybrid K8V4: K in INT8 (unrotated - the scores stay exact), V in rotated Q4_0 (kv_q4.hpp): 816 B per cell.
     /// Uses k_q/k_scale + v_q4. Mode 0 only (no KV streaming, no ring); under this setting the MTP drafter's
     /// ring state stays plain INT8, so the block movers never see the hybrid layout.
@@ -284,7 +291,8 @@ struct QsaState {
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every
 /// QSA layer. `with_rope = false` sizes a state that borrows it; `share_rope` points `st` at another state's table
 /// instead of building a copy (the session builds it once, in the first QSA layer).
-uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true, int64_t ring_cells = 0);
+uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true, int64_t ring_cells = 0,
+                         int qsa_layer_idx = -1);
 /// KV streaming: keep `cells` cells of each QSA layer in VRAM and the rest in pinned host memory (0: all in VRAM,
 /// the default). Set before sizing and initializing the session; a context that fits in `cells` is not streamed.
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
@@ -326,6 +334,10 @@ bool qsa_kv_int8();
 /// PR #21: store K/V as Q4_0 after a Hadamard rotation (`--kv q4_0`): 576 B per cell, vs 1,056 in INT8.
 void qsa_set_kv_q4(bool enabled);
 bool qsa_kv_q4();
+/// Store active K/V as resident E8 lattice codes after Hadamard-256 rotation (`--kv e8` / `--kv e8_asym`).
+/// mode: 0 = off, 1 = uniform 3-bit (416 B/cell), 2 = asymmetric K3b/V2b on L0..L-3, K3b/V3b on L-2..L-1 (352..416 B/cell).
+void qsa_set_kv_e8(int mode);
+int qsa_kv_e8();
 /// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell; streams with --kv-resident too.
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();
@@ -335,7 +347,7 @@ inline int qsa_kv_format(const QsaState& st) {
     return st.kv_q4 ? strata::kernels::kKvQ4 : st.kv_int8 ? strata::kernels::kKvInt8 : strata::kernels::kKvF16;
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        const QsaState* share_rope = nullptr, int64_t ring_cells = 0);
+                        const QsaState* share_rope = nullptr, int64_t ring_cells = 0, int qsa_layer_idx = -1);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
