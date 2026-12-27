@@ -71,6 +71,8 @@ struct LoopAdapter {
     int coda_lora_layers = 8;      ///< layers [core_end, core_end + coda_lora_layers)
     int t_max = 3;                 ///< checkpoint trained T_max (for slot clamping)
     float lora_alpha = 32.0f;
+    bool s_hat_rms = false;        ///< alesha-v3: s_hat = ns * rms(anchor) / rms(ns) (s_hat_mode = rms_match)
+    bool delta_rms = false;        ///< alesha-v3: scale entry/mixer deltas to the anchor/h RMS; tanh-fold gamma/dkappa/g_mix
     float cd_omega = 0.0f;
     bool cd_thinking = false;      ///< --loop-cd-thinking: gate LoopCD-Hidden to active <think>...</think> spans
     int32_t think_start_id = 248068; ///< <think> special token ID (default: Qwen3.8-Flash-Next)
