@@ -71,6 +71,8 @@ constexpr int kFusedGrMaxT = 8;
 /// A window of more than kFusedGrMaxT tokens is read in slices of at most kFusedGrMaxT (every token's outputs are
 /// strictly its own, so the slices are bitwise the one read); `a` and `xn_scratch` hold up to kFusedGrWideT tokens.
 constexpr int kFusedGrWideT = kWindowMaxT;
+/// Reads that took the STRATA_HC_Q8_BIGBLK=1 kernels so far, for hc_q8_bigblk_parity (0 where they are not built).
+long long fused_gr_hc_q8_bigblk_reads();
 /// Returns true when it also wrote the q8_1 images (every token's q8_mixed set and this read supports it).
 bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                          unsigned long long* stamp_buf = nullptr, int stamp_i0 = 0);

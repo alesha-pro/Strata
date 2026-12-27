@@ -14952,6 +14952,46 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HC_Q8_BIGBLK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/hc_q8_bigblk.cuh",
+     "line": 316,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/kernels/hc_q8_bigblk_parity.cpp",
+     "line": 30
+    },
+    {
+     "file": "engine/src/kernels/hc_q8_bigblk_parity.cpp",
+     "line": 32
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1369",
+    "docs/DETAILS.md:1371"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Q8_0 hyper-connection read with one large block an SM on sm_86 cards with 64 SMs or more; the same bytes as the default read.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HC_Q8_INJECT",
    "backends": [
     "cuda-hip",
