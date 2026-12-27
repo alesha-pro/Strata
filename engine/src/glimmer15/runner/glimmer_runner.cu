@@ -15,7 +15,16 @@
 #include "request.hpp"
 #include <iostream>
 #include <cstring>
+#ifdef _WIN32
+#include <cstdlib>
+// POSIX setenv shim: MSVC has _putenv_s; honour the overwrite flag like glibc.
+static int setenv(const char* name,const char* value,int overwrite){
+    if(!overwrite&&getenv(name))return 0;
+    return _putenv_s(name,value);
+}
+#endif
 #include <algorithm>
+#include <numeric>
 #include <chrono>
 #include <sstream>
 #include <fstream>
@@ -575,31 +584,41 @@ struct Rank: t::Linear {
     bool fused(int m)const{return m==16&&fuse_sum&&wire==c::Wire::BF16;}
     bool sum_norm(t::Op op,int m,t::Workspace& z,const B* post,const B* pre,
                   t::Quant quant,bool final,cudaStream_t st)override{
+        bool dbg=m==16&&getenv("GLIMMER_SDUMP5");
+        if(dbg)d::probe_candidates(-1,100,buf->candidates,st);
         if((m==1||m==16)&&n==1&&mem.native&&head.l.ggml&&!sim&&!quant.a&&!quant.amax&&!cfg.directions){
             mem.native->norm(m,z.res,z.branch,post,pre,z.x,final,scratch,st);
+            if(dbg)d::probe_candidates(-1,101,buf->candidates,st);
             return true;
         }
         if(!fused(m))return false;
         mark("comm");
         CU(c::sum_norm(op==t::Op::o?attn:full,tmp,{z.res,z.x,post,pre,quant,final},st));
+        if(dbg)d::probe_candidates(-1,102,buf->candidates,st);
         mark("verify");
         return true;
     }
     bool gather(int m,t::Workspace& z,const t::Means& p,cudaStream_t st)override{
         if((m!=1&&m!=16)||!mem.native||!head.l.ggml||sim)return false;
         mem.native->gather(m,p,z.gate,z.x,scratch,st);
+        if(m==16&&getenv("GLIMMER_SDUMP5"))d::probe_candidates(-1,103,buf->candidates,st);
         return true;
     }
     void maximum(t::Op op,int m,float *a,cudaStream_t st)override{
         mark("comm");
         for(int i=0;i<m;i+=128)c::amax(op==t::Op::o?attn:full,a+i,a+i,st,std::min(m,128));
+        if(m==16&&getenv("GLIMMER_SDUMP5"))d::probe_candidates(-1,104,buf->candidates,st);
         mark("verify");
     }
     void project(t::Op op,int i,int m,int width,t::Workspace& z,cudaStream_t st)override{
+        // [SAMPLED-DRAFT] SDUMP5: per-op probe of the candidate region (replayed).
+        if(m==16&&op!=t::Op::head&&getenv("GLIMMER_SDUMP5"))
+            d::probe_candidates(i,int(op),buf->candidates,st);
         bool row=op==t::Op::o||op==t::Op::down;
         if(m>128&&profiling)mark(op==t::Op::o?"o":op==t::Op::down?"down":op==t::Op::qkvg?"qkvg":op==t::Op::gate_up?"gate_up":"head");
         if(op==t::Op::head&&skip_head){
             if(mem.native)mem.native->forget();
+            if(m==16&&getenv("GLIMMER_SDUMP5"))d::probe_candidates(-1,110,buf->candidates,st);
             return;
         }
         if(op==t::Op::head&&head_rows)m=head_rows;
@@ -620,7 +639,9 @@ struct Rank: t::Linear {
             }
             mark("head");j.w[0]=head;j.base_id=id*head.l.n;
             if(m>=3){
-                if(teacher||save||(collect_logits&&head_rows))j.out=logits;
+                // [SAMPLED-DRAFT] GLIMMER_NO_JOUT=1: bisect whether the target
+                // head's full-logits write clobbers the draft pool.
+                if(teacher||save||(collect_logits&&head_rows&&!env("GLIMMER_NO_JOUT",0)))j.out=logits;
                 j.head=l::Head::greedy;j.top=reinterpret_cast<l::Hit*>(hits);
                 run(j,st);
             }else{
@@ -767,8 +788,25 @@ struct Rank: t::Linear {
     }
     static cudaError_t verify(void *u,const d::State*,const int *ids,int*,B*,cudaStream_t st){
         auto& r=*(Rank*)u;
+        d::watch_mirror(1,st); // [WATCH] mirror state at verify entry (in-graph)
         lookup<<<16,512,0,st>>>(r.embedding,ids,r.w.res,nullptr);
-        r.engine->shadow(16,st);return cudaGetLastError();
+        // [SAMPLED-DRAFT] SDUMP4: skip the window head to bisect the
+        // candidates clobber (head write vs layer forward).
+        if(getenv("GLIMMER_SDUMP4")){
+            static bool once=false;
+            if(!once){once=true;
+                fprintf(stderr,"[SDUMP4] logits=%p..%p hits=%p..%p buf=%p..%p scratch=%p..%p\n",
+                        (void*)r.logits,(void*)(r.logits+16*V),(void*)r.hits,(void*)(r.hits+16),
+                        (void*)r.buf,(void*)(r.buf+1),(void*)r.scratch,(void*)((char*)r.scratch+r.size));
+                fprintf(stderr,"[RUNNER-TU] sizeof(Scratch)=%zu cand=%zu ids=%zu qd=%zu q_rows=%zu\n",
+                        sizeof(d::Scratch),offsetof(d::Scratch,candidates),offsetof(d::Scratch,ids),
+                        offsetof(d::Scratch,qd),offsetof(d::Scratch,q_rows));}
+            r.skip_head=true;
+        }
+        r.engine->shadow(16,st);
+        d::watch_mirror(2,st); // [WATCH] mirror state after the target forward (in-graph)
+        if(getenv("GLIMMER_SDUMP4"))r.skip_head=false;
+        return cudaGetLastError();
     }
     static cudaError_t publish(void *u,const d::State *s,cudaStream_t st){
         ((Rank*)u)->engine->commit(&s->commit_k,st);return cudaGetLastError();
@@ -820,6 +858,26 @@ struct Rank: t::Linear {
         CU(cudaMemcpyAsync(host,out,sizeof(*out),cudaMemcpyDeviceToHost,stream));
         mark("end");
     }
+    // [SAMPLED-DRAFT] Draft + window verify only: the greedy commit and publish
+    // are skipped. The host verifies exactly (speculative sampling against the
+    // full per-row logits the head wrote), then launches commit_sampled and
+    // publish outside the graph.
+    void round_sampled(){
+        mark("draft");
+        if(getenv("GLIMMER_SDUMP5"))d::probe_reset(stream);
+        if(proposal<0){
+            CU(d::append(model,ops,state,w.taps,cache,buf,stream));
+            CU(d::draft16(model,ops,state,cache,buf,stream));
+        }else{
+            d::Proposal plan{static_cast<float*>(scratch),dp==2?&draft_group:nullptr,
+                             bool(proposal&1),bool(proposal&2),bool(proposal&4),bool(proposal&8)};
+            CU(d::propose(model,ops,state,w.taps,cache,buf,plan,stream));
+        }
+        mark("verify");
+        CU(verify(this,state,buf->ids,buf->target,w.taps,stream));
+        CU(cudaGetLastError());
+        mark("end");
+    }
     void reset(const vector<int>& ids,int tokens,string precision,string wire_name,int cached=0){
         use();
         if(head.l.ggml)mode=bf16;
@@ -860,6 +918,8 @@ struct Rank: t::Linear {
         use();t::State a;d::State b;
         CU(cudaMemcpy(&a,w.state,sizeof(a),cudaMemcpyDeviceToHost));
         CU(cudaMemcpy(&b,state,sizeof(b),cudaMemcpyDeviceToHost));
+        fprintf(stderr,"[VALIDATE] a.pos=%d b.pos=%d expected=%d a.error=%d a.pending=%d b.remaining=%d b.stopped=%d\n",
+                a.pos,b.pos,expected,a.error,a.pending,b.remaining,b.stopped);
         require(!a.error&&!a.pending&&a.pos==b.pos&&b.pos==expected,"commit state mismatch");
     }
 };
@@ -990,6 +1050,17 @@ struct Session {
         if(getenv("GLIMMER_TEACHER"))return force(test);
         require(!env("GLIMMER_PROFILE",0)||!env("GLIMMER_PP_PROFILE",0),"select one profiler");
         bool serial=test.mode=="serial",graph=test.mode!="eager";
+        // [SAMPLED-DRAFT] temperature>0 rides the drafted window; the host
+        // verifies exactly (same filters as Options::sample). Falls back to
+        // serial when disabled or when the request ships no top_k (cost guard).
+        bool sdraft=sampling&&!serial&&ranks.size()==1&&options->top_k>0
+                    &&!getenv("GLIMMER_NO_SAMPLED_DRAFT");
+        // [SAMPLED-DRAFT] Requests that sample but cannot ride the drafted
+        // window (TP, no top_k, disabled) keep upstream's exact serial
+        // sampling. 2026-12-23: fixes an unintended hybrid path where
+        // top_k-less sampled requests ran greedy-draft rounds with one
+        // sampled token spliced per round (wrong distribution at temp>0).
+        if(sampling&&!sdraft)serial=true;
         int p=int(test.ids.size())-(directed?test.tokens:0),batch=ranks[0]->batch;
         if(!directed)batch=std::min(batch,test.width?test.width:env("GLIMMER_PP_LIMIT",batch));
         if(!test.pp_method.empty())each([&](Rank& r){
@@ -1014,6 +1085,7 @@ struct Session {
         double origin=now();
         each([&](Rank& r){
             r.collect_logits=sampling||audit;
+            {int z=0;CU(cudaMemcpyAsync(&r.buf->q_rows,&z,sizeof(int),cudaMemcpyHostToDevice,r.stream));}
             r.reset(input,test.tokens,test.precision,test.wire,cached);
             r.image_mem.reset();
             r.image=nullptr;
@@ -1036,7 +1108,8 @@ struct Session {
             r.engine=std::make_unique<t::Engine>(r.cfg,r.w,r);
             r.clear_trace();
             r.profiling=env("GLIMMER_PROFILE",0)>(r.id?1:0);
-            r.capture(r.decode,[&]{r.round(serial);});
+            if(sdraft)r.head_rows=16; // keep the window head's full per-row logits
+            r.capture(r.decode,[&]{if(sdraft)r.round_sampled();else r.round(serial);});
             r.profiling=false;
         };
         // Empty splits still cost a CTA each. Follow a long prompt with a
@@ -1155,6 +1228,10 @@ struct Session {
                 CU(cudaMemcpy(scores.data()+r.id*width,r.logits+row*width,
                               width*sizeof(float),cudaMemcpyDeviceToHost));
             });
+            if(env("GLIMMER_SDUMP",0)){
+                static std::ofstream f("/tmp/glimmer_serial_rows.bin",std::ios::binary|std::ios::app);
+                f.write(reinterpret_cast<char*>(scores.data()),V*sizeof(float));f.flush();
+            }
             if(audit&&!sampling){
                 std::ofstream f(audit,std::ios::binary|std::ios::app);
                 f.write(reinterpret_cast<char*>(scores.data()),V*sizeof(float));
@@ -1180,7 +1257,204 @@ struct Session {
         first=select(std::min(16,last)-1,first);
         vector<int> ids{first};int rounds=0;
         bool proceed=emit(&first,1);
-        while(proceed&&int(ids.size())<test.tokens&&ids.back()!=200001&&ids.back()!=200008){
+        if(sdraft){
+            // [SAMPLED-DRAFT] Exact speculative sampling loop. The graph drafts
+            // and runs the 16-row window verify (full logits kept); the host
+            // applies the accept/residual math with the same filter chain as
+            // Options::sample, then commit_sampled does the bookkeeping.
+            require(ranks.size()==1&&ranks[0]->n==1,"sampled drafting needs one full-vocab GPU");
+            Rank& r0=*ranks[0];
+            d::DraftDecision* ddec;CU(cudaMalloc(&ddec,sizeof(d::DraftDecision)));
+            std::vector<float> row(V);
+            std::vector<d::Candidate> cands(15*16);
+            float q[15*16];int drafts[16];
+            unsigned char watch[6*64]{}; // [WATCH] host copy of the mirror checkpoints
+            auto better=[&](int a,int b){return row[a]==row[b]?a<b:row[a]>row[b];};
+            while(proceed&&int(ids.size())<test.tokens&&ids.back()!=200001&&ids.back()!=200008){
+                int need=p+int(ids.size())-1+16;
+                if(need>live){
+                    live=bucket(need);
+                    require(live>=need,"decode capacity");
+                    each(capture_decode);
+                }
+                float u[15];
+                for(auto& x:u)x=(float)std::uniform_real_distribution<double>(0.0,1.0)(options->rng);
+                int one=1;
+                CU(cudaMemcpyAsync(r0.buf->u,u,sizeof(u),cudaMemcpyHostToDevice,r0.stream));
+                CU(cudaMemcpyAsync(&r0.buf->q_rows,&one,sizeof(int),cudaMemcpyHostToDevice,r0.stream));
+                if(graph)CU(r0.decode->replay(r0.stream));else r0.round(false);
+                sync();
+                // [SAMPLED-DRAFT] Read the walk-time snapshot instead of the live
+                // buf fields: the candidate pool is clobbered by later graph work
+                // before the host reads it (ids/qd happen to survive; the pool
+                // does not). The mirror is written by draft16 each round.
+                static d::WalkMirror wsnap;
+                if(env("GLIMMER_HEADDUMP",0)){
+                    d::watch_mirror(3,r0.stream); // [WATCH] post-graph, pre-read
+                    CU(d::watch_snapshot(watch,r0.stream));
+                }
+                CU(d::walk_pool_snapshot(&wsnap,r0.stream));
+                CU(cudaStreamSynchronize(r0.stream));
+                memcpy(drafts,wsnap.ids,sizeof(drafts));
+                // sizeof(cands) is the vector object (24B), not the data — copy
+                // the full 240-Candidate pool (the "3 valid + zeros" ghost).
+                memcpy(cands.data(),wsnap.c,cands.size()*sizeof(d::Candidate));
+                memcpy(q,wsnap.qd,sizeof(q));
+                if(env("GLIMMER_HEADDUMP",0)){
+                    int* Wv=(int*)watch;
+                    fprintf(stderr,"[WATCH] ep=%u st=%u | pt0 pool=%d,%d,%d,%d,%d,%d,%d,%d ch=%d,%d,%d | pt1 pool=%d,%d,%d,%d,%d,%d,%d,%d ch=%d,%d,%d | pt2 pool=%d,%d,%d,%d,%d,%d,%d,%d | pt3 pool=%d,%d,%d,%d,%d,%d,%d,%d ch=%d,%d,%d\n",
+                        wsnap.epoch,wsnap.stage,
+                        Wv[0],Wv[1],Wv[2],Wv[3],Wv[4],Wv[5],Wv[6],Wv[7], Wv[8],Wv[9],Wv[10],
+                        Wv[16],Wv[17],Wv[18],Wv[19],Wv[20],Wv[21],Wv[22],Wv[23], Wv[24],Wv[25],Wv[26],
+                        Wv[32],Wv[33],Wv[34],Wv[35],Wv[36],Wv[37],Wv[38],Wv[39],
+                        Wv[48],Wv[49],Wv[50],Wv[51],Wv[52],Wv[53],Wv[54],Wv[55], Wv[56],Wv[57],Wv[58]);
+                }
+                if(env("GLIMMER_HEADDUMP",0)){
+                    static std::ofstream f("/tmp/glimmer_head_cands.bin",std::ios::binary|std::ios::app);
+                    d::Candidate hc[15*16];
+                    CU(d::head_cands_snapshot(hc,r0.stream));
+                    CU(cudaStreamSynchronize(r0.stream));
+                    f.write(reinterpret_cast<char*>(hc),sizeof(hc));f.flush();
+                    fprintf(stderr,"[HEADDUMP] epoch=%u stage=%u walk-c0..3=%d,%d,%d,%d head-c0..3=%d,%d,%d,%d\n",
+                            wsnap.epoch,wsnap.stage,
+                            wsnap.c[0].id,wsnap.c[1].id,wsnap.c[2].id,wsnap.c[3].id,
+                            hc[0].id,hc[1].id,hc[2].id,hc[3].id);
+                }
+                if(env("GLIMMER_SDUMP2",0)){
+                    static std::ofstream f("/tmp/glimmer_sdraft_meta.bin",std::ios::binary|std::ios::app);
+                    f.write(reinterpret_cast<char*>(drafts),sizeof(drafts));
+                    f.write(reinterpret_cast<char*>(q),sizeof(q));
+                    f.write(reinterpret_cast<char*>(cands.data()),int(sizeof(d::Candidate)*15*16));f.flush();
+                }
+                if(env("GLIMMER_SDUMP3",0)){
+                    // post-verify live Scratch, for the walk-time vs now diff
+                    static std::vector<unsigned char> live(sizeof(d::Scratch));
+                    CU(cudaMemcpy(live.data(),r0.buf,sizeof(d::Scratch),cudaMemcpyDeviceToHost));
+                    CU(cudaStreamSynchronize(r0.stream));
+                    static std::ofstream g("/tmp/glimmer_post_full.bin",std::ios::binary|std::ios::app);
+                    g.write(reinterpret_cast<char*>(live.data()),int(sizeof(d::Scratch)));g.flush();
+                }
+                if(env("GLIMMER_SDUMP5",0)){
+                    static std::vector<unsigned char> probes(1024*32);
+                    CU(d::probe_snapshot(probes.data(),r0.stream));
+                    CU(cudaStreamSynchronize(r0.stream));
+                    static std::ofstream f("/tmp/glimmer_probe.bin",std::ios::binary|std::ios::app);
+                    f.write(reinterpret_cast<char*>(probes.data()),int(probes.size()));f.flush();
+                }
+                if(env("GLIMMER_SDUMP3",0)){
+                    // walk-time snapshot (capture-safe mirror written by generate())
+                    static unsigned char snap[sizeof(d::WalkMirror)];
+                    CU(d::walk_pool_snapshot(snap,r0.stream));
+                    static std::vector<unsigned char> full(1<<22);
+                    CU(d::full_scratch_snapshot(full.data(),r0.stream));
+                    CU(cudaStreamSynchronize(r0.stream));
+                    static std::ofstream f("/tmp/glimmer_pre.bin",std::ios::binary|std::ios::app);
+                    f.write(reinterpret_cast<char*>(snap),sizeof(snap));
+                    f.write(reinterpret_cast<char*>(full.data()),int(sizeof(d::Scratch)));f.flush();
+                }
+                d::DraftDecision dec{};dec.count=0;
+                bool stop=false;
+                for(int j=0;j<15&&int(ids.size())+dec.count<test.tokens;j++){
+                    CU(cudaMemcpy(row.data(),r0.logits+(size_t)j*V,V*sizeof(float),cudaMemcpyDeviceToHost));
+                    if(env("GLIMMER_SDUMP2",0)){
+                        static std::ofstream f("/tmp/glimmer_sdraft_rows.bin",std::ios::binary|std::ios::app);
+                        f.write(reinterpret_cast<char*>(row.data()),V*sizeof(float));f.flush();
+                    }
+                    // [PARITY] The window head emits RAW logits and the serial
+                    // sampler feeds the SAME raw rows to Options::sample — no
+                    // softcap anywhere on the sampling path. The old host cap
+                    // (20*tanh) compressed p and biased every accept decision.
+                    int d=drafts[j+1];
+                    // Serial-exact support: replicate Options::sample — top_k,
+                    // min_p, descending sort, boundary = first cdf >= total*top_p
+                    // included with FULL mass, normalized by its cdf value.
+                    std::vector<int> sur(V);std::iota(sur.begin(),sur.end(),0);
+                    int tk=options->top_k;
+                    if(tk>0&&size_t(tk)<sur.size()){
+                        std::nth_element(sur.begin(),sur.begin()+tk,sur.end(),better);
+                        sur.resize(tk);
+                    }
+                    double peak=row[*std::min_element(sur.begin(),sur.end(),better)];
+                    if(options->min_p>0){
+                        double cutoff=peak+options->temperature*std::log(options->min_p);
+                        sur.erase(std::remove_if(sur.begin(),sur.end(),
+                            [&](int i){return row[i]<cutoff;}),sur.end());
+                    }
+                    if(options->top_p<1)std::sort(sur.begin(),sur.end(),better);
+                    std::vector<double> wts;wts.reserve(sur.size());
+                    double total=0;
+                    for(int i:sur){total+=std::exp((row[i]-peak)/options->temperature);wts.push_back(total);}
+                    if(sur.empty()||options->temperature<=0){
+                        // Greedy (temp 0): accept the drafted token iff it is the
+                        // argmax of the filtered row; otherwise emit the argmax.
+                        int am=sur.empty()?d:*std::max_element(sur.begin(),sur.end(),
+                            [&](int a,int b){return row[a]==row[b]?a<b:row[a]<row[b];});
+                        int pick=row[d]>=row[am]?d:am;
+                        dec.emitted[dec.count++]=pick;
+                        if(pick==200001||pick==200008)stop=true;
+                        if(pick==d)continue;   // chain stays valid, keep accepting
+                        break;
+                    }
+                    int bidx=int(std::lower_bound(wts.begin(),wts.end(),total*options->top_p)-wts.begin());
+                    if(size_t(bidx)>=sur.size())bidx=int(sur.size())-1;
+                    double Z=wts[bidx];
+                    auto p_at=[&](int idx)->double{
+                        if(idx<0||idx>bidx)return 0.0;
+                        return (wts[idx]-(idx?wts[idx-1]:0.0))/Z;
+                    };
+                    // effective probability of the drafted token under the serial support
+                    double pd=0;int di=-1;
+                    for(size_t i=0;i<sur.size();i++)if(sur[i]==d){di=(int)i;break;}
+                    pd=di>=0?p_at(di):0.0;
+                    double qd=0;
+                    for(int i=0;i<16;i++)if(cands[j*16+i].id==d)qd=q[j*16+i];
+                    double u1=std::uniform_real_distribution<double>(0.0,1.0)(options->rng);
+                    if(u1<std::min(1.0,pd/std::max(qd,1e-300))){
+                        dec.emitted[dec.count++]=d;
+                        if(d==200001||d==200008){stop=true;break;}
+                        continue;
+                    }
+                    // residual (p − q)+ restricted to the serial support
+                    std::vector<int> rsur;std::vector<double> rw;
+                    double rtot=0;
+                    for(int idx=0;idx<=bidx&&idx<int(sur.size());idx++){
+                        double qq=0;int t=sur[idx];
+                        for(int k=0;k<16;k++)if(cands[j*16+k].id==t)qq=q[j*16+k];
+                        double rr=p_at(idx)-qq;if(rr>0){rsur.push_back(t);rw.push_back(rr);rtot+=rr;}
+                    }
+                    if(rsur.empty()){
+                        // (p−q)+ empty ⇒ P(reject)=0 in exact arithmetic; this
+                        // only happens through float rounding. Re-accept the
+                        // drafted token (exact fallback) so the round keeps its
+                        // commit+publish bookkeeping (a dec.count==0 exit leaks
+                        // the target's 16 pending KV rows -> commit state
+                        // mismatch at validate).
+                        dec.emitted[dec.count++]=d;
+                        if(d==200001||d==200008)stop=true;
+                        continue;
+                    }
+                    double u2=std::uniform_real_distribution<double>(0.0,rtot)(options->rng);
+                    double acc=0;int pick=rsur.back();
+                    for(size_t i=0;i<rsur.size();i++){acc+=rw[i];if(u2<=acc){pick=rsur[i];break;}}
+                    dec.emitted[dec.count++]=pick;
+                    if(pick==200001||pick==200008)stop=true;
+                    break;
+                }
+                if(dec.count==0)break;
+                dec.stop=stop?1:0;
+                CU(cudaMemcpyAsync(ddec,&dec,sizeof(dec),cudaMemcpyHostToDevice,r0.stream));
+                d::commit_sampled(r0.state,ddec,r0.out,r0.stream);
+                CU(Rank::publish(&r0,r0.state,r0.stream));
+                CU(cudaMemcpyAsync(r0.host,r0.out,sizeof(*r0.out),cudaMemcpyDeviceToHost,r0.stream));
+                sync();
+                auto& a=*r0.host;
+                ids.insert(ids.end(),a.emitted_ids,a.emitted_ids+a.count);
+                proceed=emit(a.emitted_ids,a.count);
+                ++rounds;if(a.stop_flag)break;
+            }
+            CU(cudaFree(ddec));
+        }
+        while(!sdraft&&proceed&&int(ids.size())<test.tokens&&ids.back()!=200001&&ids.back()!=200008){
             int need=p+int(ids.size())-1+(serial?1:16);
             if(need>live){
                 live=bucket(need);
@@ -1189,6 +1463,15 @@ struct Session {
             }
             each([&](Rank& r){if(graph)CU(r.decode->replay(r.stream));else r.round(false);});
             sync();
+            if(env("GLIMMER_SDUMP2",0)&&!serial){
+                // [SAMPLED-DRAFT] greedy-drafted rounds: mirror of the pool the
+                // walk consumed (same snapshot the sdraft verifier uses).
+                static std::ofstream f("/tmp/glimmer_greedy_mirror.bin",std::ios::binary|std::ios::app);
+                unsigned char snap[sizeof(d::WalkMirror)];
+                CU(d::walk_pool_snapshot(snap,ranks[0]->stream));
+                CU(cudaStreamSynchronize(ranks[0]->stream));
+                f.write(reinterpret_cast<char*>(snap),sizeof(snap));f.flush();
+            }
             if(!rounds&&!path.empty()&&!serial&&!env("GLIMMER_PP_NO_KV",0)){
                 for(auto& r:ranks){
                     r->use();
@@ -1381,7 +1664,11 @@ int main(int argc,char** argv){
                     cout<<"{\"image_bytes\":"<<bytes<<"}"<<std::endl;
                     if(!std::cin.read(reinterpret_cast<char*>(options.image.data()),bytes))break;
                 }
-                if(options.temperature>0||no_draft)request.mode="serial";
+                // [SAMPLED-DRAFT] temperature>0 keeps the drafted window; the
+                // host verifies exactly. GLIMMER_NO_SAMPLED_DRAFT=1 restores the
+                // old serial behavior; TP and top_k-less requests fall back in
+                // Session::run.
+                if(no_draft||(options.temperature>0&&getenv("GLIMMER_NO_SAMPLED_DRAFT")))request.mode="serial";
                 session.run(request,&options);
             }
             return 0;

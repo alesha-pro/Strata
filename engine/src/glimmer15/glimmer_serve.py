@@ -2,6 +2,7 @@
 """Chat with a packed INT4 or GGUF target, image encoder and DFlash-2 assistant."""
 import argparse
 import json
+import os
 import re
 import signal
 import subprocess
@@ -186,7 +187,21 @@ class Runner:
                 row = self.read()
         output = row.pop("ids")
         if not params["stream"]:
-            channels.feed(self.format.tok.decode(output, skip_special_tokens=False))
+            text_all = self.format.tok.decode(output, skip_special_tokens=False)
+            try:
+                channels.feed(text_all)
+            except ValueError:
+                if os.environ.get("GLIMMER_DEBUG_CTRL"):
+                    import re as _re
+                    m = _re.search(r"<\|[^|>]*\|>", text_all)
+                    bad = [i for i, t in enumerate(output)
+                           if "<|" in (self.format.tok.decode([i], skip_special_tokens=False) or "")]
+                    print(f"[CTRL-DBG] err={exc!r} first_marker={m.group(0) if m else None!r} "
+                          f"special_ids={bad} n_ids={len(output)}",
+                          file=sys.stderr, flush=True)
+                    print(f"[CTRL-DBG] tail_text={text_all[-400:]!r}",
+                          file=sys.stderr, flush=True)
+                raise
         message, finish = channels.finish()
         usage = dict(prompt_tokens=len(ids), completion_tokens=len(output),
                      total_tokens=len(ids) + len(output),

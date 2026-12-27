@@ -11,10 +11,24 @@ struct Candidate {float score;int id;};
 struct State {
     int anchor,pos,committed_count,remaining,stopped,commit_k;
 };
+// [SAMPLED-DRAFT] Host-side verification of sampled drafts (speculative sampling
+// with the walk's recorded probabilities). Decision prepared on the host after a
+// round, applied by accept_sampled before the next round. Kept bit-compatible
+// with the greedy path: same State/RoundOutput semantics.
+struct DraftDecision {
+    int count;              // emitted tokens this round (<=16)
+    int emitted[M];         // accepted drafts, then the residual token
+    int stop;               // set when a stop token or the budget ended the chain
+};
 struct RoundOutput {
     int count,emitted_ids[M],stop_flag,pos,reserved;
 };
 static_assert(sizeof(RoundOutput)==80 && sizeof(Candidate)==8);
+// [SAMPLED-DRAFT] walk-time snapshot of the candidate pool + chosen chain + q
+// rows, copied by the walk kernel itself (selector_sm86.cu) — the authoritative
+// pool the host verifier must use, because the live buf->candidates is
+// clobbered by later graph work before the host can read it (2026-12-26).
+struct WalkMirror { Candidate c[15*16]; int ids[16]; float qd[15*16]; unsigned epoch; unsigned stage; };
 struct Selector {
     const B *projection,*predecessor,*successor;
 };
@@ -39,6 +53,13 @@ struct Scratch {
     Candidate candidates[15*16];
     float lattice[15*16*16];
     int ids[M],target[M];
+    // [SAMPLED-DRAFT] walk temperature uniforms + recorded proposal probabilities.
+    // u[15]: one uniform per slot, drawn on the host (deterministic per seed).
+    // q[15*16]: per slot, softmax(u-row at walk temp) over the 16 candidates of
+    // the row taken by the walk (predecessor == chosen chain), in candidate order.
+    // q_rows: 0 = greedy walk (no q recorded).
+    float u[15],qd[15*16];
+    int q_rows;
 };
 // Callbacks enqueue on the supplied stream, with stable device addresses.
 // embed returns raw shared embeddings (no target tok_norm). head uses scale 1, no softcap,
@@ -61,14 +82,34 @@ struct Ops {
 };
 void project(const B*,const B*,B*,int,int,cudaStream_t);
 void convolve(const B*,const B*,const B*,B*,int,cudaStream_t);
-void select(const Selector&,const State*,const Candidate*,const B*,B*,float*,int*,cudaStream_t);
+void select(const Selector&,const State*,const Candidate*,const B*,B*,float*,int*,
+            const float* u,float* q,float walk_temp,const int* sampled,cudaStream_t);
 void commit(State*,const int*,const int*,RoundOutput*,cudaStream_t);
+void commit_sampled(State*,const DraftDecision*,RoundOutput*,cudaStream_t);
 void attention(const State*,const Cache*,const B*,const B*,const B*,B*,cudaStream_t,int heads=32);
 // taps may alias verify output. Populate the last W committed positions before
 // decode (append successive chunks <=16 with state.pos at their end).
 cudaError_t prefix(const Model&,const Ops&,State*,const B*,Cache*,int,B*,B*,B*,B*,B*,cudaStream_t);
 cudaError_t append(const Model&,const Ops&,State*,const B*,Cache*,Scratch*,cudaStream_t);
 cudaError_t draft16(const Model&,const Ops&,State*,Cache*,Scratch*,cudaStream_t);
+// [SAMPLED-DRAFT] GLIMMER_SDUMP3 diagnostics: contents of the walk-time snapshot
+// (Candidate c[240], int ids[16], float qd[240] — 2944 bytes) from the last draft.
+cudaError_t walk_pool_snapshot(void* dst,cudaStream_t st);
+// [HEADDUMP] the drafter's candidate pool at head exit (240 Candidates), snapshotted
+// by a kernel inside the graph right after the head (capture-safe).
+cudaError_t head_cands_snapshot(void* dst,cudaStream_t st);
+// [WATCH] mirror-region watchdog: 64B per checkpoint (mirror pool c0..7 ids,
+// then chain ids[0..7]) so the host can see WHICH op zeroes the mirror.
+void watch_mirror(int pt,cudaStream_t st);
+cudaError_t watch_snapshot(void* dst,cudaStream_t st);
+// Same for the full Scratch copy (sizeof(Scratch) bytes) taken at walk time.
+cudaError_t full_scratch_snapshot(void* dst,cudaStream_t st);
+// SDUMP5: record 24 bytes of the candidate region + (layer,op) tags per call.
+void probe_candidates(int layer,int op,const void* candidates,cudaStream_t st);
+// Reset the probe slot counter (call at each decode round start).
+void probe_reset(cudaStream_t st);
+// Read all probe slots back (1024*32 bytes).
+cudaError_t probe_snapshot(void* dst,cudaStream_t st);
 class Round {
     Graph graph;
 public:
