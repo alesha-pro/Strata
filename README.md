@@ -1,3 +1,8 @@
+> [!IMPORTANT]
+> **This fork is archived — active development has moved to [alesha-pro/Tundra](https://github.com/alesha-pro/Tundra).**
+>
+> All Ampere-first CUDA kernels, multi-GPU routing, speculative decoding, runtime abliteration (`--cvec`), and new releases now live in **[Tundra](https://github.com/alesha-pro/Tundra)**. Please submit any new pull requests or issues there.
+
 <div align="center">
 
 <img src="assets/hero-sm86.png" alt="alesha-pro/Strata - Optimized Independent Fork for RTX 3090 and Consumer GPUs" width="100%">
