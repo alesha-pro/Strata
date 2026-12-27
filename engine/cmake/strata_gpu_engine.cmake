@@ -105,6 +105,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/megakernel_gdn.cu
                           src/kernels/cuda/vhead_bitplane.cu
                           src/kernels/cuda/dense_i8_tc.cu
+                          src/kernels/cuda/dense_bigblk.cu
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
@@ -278,6 +279,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       src/kernels/cuda/native_flash_attn.cu
       src/kernels/cuda/native_qsa_indexer.cu
       src/kernels/cuda/native_qsa_score.cu
+      src/kernels/cuda/dense_bigblk.cu
       PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_HIP_GFX906}>,,--use_fast_math>")
   elseif(STRATA_ENABLE_HIP)
     # Keep Q8_K's multiply and magic-bias rounding as separate FP32 operations on HIP; contraction to an
@@ -832,6 +834,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # native_mmvq for every type, shape, T and rows choice
     add_test(NAME mmvq_il_parity_pf COMMAND mmvq_il_parity --pf 0,2,3,4,5,6)
     set_tests_properties(mmvq_il_parity_pf PROPERTIES TIMEOUT 900)
+    # STRATA_DENSE_BIGBLK=1's projection kernels, bitwise vs native_mmvq and native_mmvq_il (sm_86 with 64 SMs, q4_lite; synthetic, no model)
+    add_executable(dense_bigblk_parity src/kernels/dense_bigblk_parity.cpp)
+    target_include_directories(dense_bigblk_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(dense_bigblk_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME dense_bigblk_parity COMMAND dense_bigblk_parity)
+    set_tests_properties(dense_bigblk_parity PROPERTIES SKIP_RETURN_CODE 77)
     # the wide dequant kernels (a thread per 8 values; sm_61's default), bitwise vs the per-group ones (GPU, synthetic,
     # no model; --bench adds old/new timings)
     add_executable(dequant_wide_parity src/kernels/dequant_wide_parity.cpp)
