@@ -367,6 +367,20 @@ top-k per verify row, where vLLM's `index_share_for_mtp_iteration` reuses the an
 need serial windows (`--batch-groups 1`), where a draft-carrying window holds 8 rows: at 16 slots every row is a
 slot's token, so nothing is left to draft with - the reason `--batch-mtp` reads the same there.
 
+### Optional DFlash2 Q4_0 projection choices on RTX 4090 and RTX 3080
+
+`STRATA_DF2_ADA_Q4=1` selects existing row kernels for six Qwen4 DFlash2 projection shapes on a native 128-SM
+sm_89 GPU in a `q4_lite` CUDA build. The eight-column gate and up pair uses variant 40, down uses 31, and QKV,
+attention output and convolution use 20. The seven-column selector also uses 20. Other shapes keep their usual
+choices. Explicit GEMM variants and eligible Tensor Core paths take precedence.
+
+On a native 68-SM sm_86 card in the same build, `STRATA_DF2_3080_Q4=1` selects variant 41 for QKV, 40 for
+attention output and 28 for the seven-column selector. Gate and up, down and convolution keep the usual
+Ampere choices. Both switches respect explicit GEMM variants and the existing Tensor Core path.
+
+Leave both switches unset or set them to `0` to use the usual tables. Some prompts can slow down.
+Compare long and short requests with the same weights and check generated tokens as well as decode time.
+
 ## 14. Draft defaults on sm_86 (16-row build): lookup windows of 16, long matches, MTP min-p 0.50
 
 On the Qwen4 shape the CUDA build now holds 16-row verify windows by default (`STRATA_WINDOW_MAX_T` auto = 16 for
