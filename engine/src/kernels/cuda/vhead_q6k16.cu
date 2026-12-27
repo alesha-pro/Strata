@@ -3,6 +3,8 @@
 // The pieces below are native_mmvq.cu's, copied so the dense kernels' file is not touched: Q6KBlock, Q6KTraits::load,
 // q6_q8_dot_sc, IlQ6K::apply, native_mmvq_il_kernel's loop and reduction.  The activations come from a 16-column
 // block-major interleaved copy (the same ints and scales as native_q8_1_interleave's copy, 16 to a row).
+#include "strata/core/emulate.hpp"
+#include "strata/core/nv_defaults.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/kernels/vhead_q6k16.hpp"
 #include "strata/kernels/dp4a.hpp"
@@ -186,8 +188,8 @@ template <int NC, int R, int MINB>
 __launch_bounds__(4 * WARP, MINB)
 __global__ void il16_q6k_pf_kernel(const Q6KBlock* __restrict__ w, const int* __restrict__ xq, const float* __restrict__ xd,
                                    float* __restrict__ y, int n_out) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 860
-    return;   // launched on sm_86 only (vhead_q6k16_supported)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 860 && __CUDA_ARCH__ != 890
+    return;   // launched on sm_86 / sm_89 only (vhead_q6k16_supported)
 #else
     constexpr int BPR = 8;   // n_in 2048
     const int lane = int(threadIdx.x) & (WARP - 1);
@@ -303,10 +305,10 @@ void launch_r(const Q6KBlock* w, const int* xq, const float* xd, float* y, int n
 
 // a kernel was compiled for sm_86 itself: machine code from compute_86 (a compute_80 PTX JIT on a 3090 also reports
 // binaryVersion 86, with the empty body: ptxVersion says which body it is)
-static bool sm86_binary(const void* fn) {
+static bool sm86_or_sm89_binary(const void* fn, int expected_cc) {
     cudaFuncAttributes fa{};
     if (cudaFuncGetAttributes(&fa, fn) != cudaSuccess) { (void) cudaGetLastError(); return false; }
-    return fa.binaryVersion == 86 && fa.ptxVersion == 86;
+    return fa.binaryVersion == expected_cc && fa.ptxVersion == expected_cc;
 }
 
 bool vhead_q6k16_supported() {
@@ -319,10 +321,12 @@ bool vhead_q6k16_supported() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
     if (ok[dev] == 0) {
-        int ma = 0, mi = 0;
+        int ma = 0, mi = 0, sms = 0;
         const bool good = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                          cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && ma == 8 && mi == 6 &&
-                          sm86_binary((const void*) il16_q6k_pf_kernel<16, 2, 3>);   // (its body is sm_86 machine code only)
+                          cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                          cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                          ((ma == 8 && mi == 6) || (!strata::emulated_cc() && strata::core::is_rtx4090_card(ma, mi, sms))) &&
+                          sm86_or_sm89_binary((const void*) il16_q6k_pf_kernel<16, 2, 3>, ma * 10 + mi);   // (its body is sm_86 / sm_89 machine code only)
         if (!good) (void) cudaGetLastError();
         ok[dev] = good ? 1 : -1;
     }

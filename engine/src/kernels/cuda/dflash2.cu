@@ -1,6 +1,8 @@
 // src/kernels/cuda/dflash2.cu - the small kernels of the DFlash2 drafter.  See include/strata/kernels/dflash2.hpp.
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/dflash2_mask.hpp"
+#include "strata/core/emulate.hpp"
+#include "strata/core/nv_defaults.hpp"
 
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -1855,6 +1857,19 @@ static int df2_q4_auto(int rows) {
         });
         // Ampere (sm_86, RTX 3090 bitwise winners): 31 <=640, 24 <=6144, 41 >6144
         if (sm86) return rows <= 640 ? 31 : rows <= 6144 ? 24 : 41;
+        static strata::core::PerDeviceFlag<> rtx4090_q4_dev;
+        const bool rtx4090 = !strata::emulated_cc() && rtx4090_q4_dev.get(dev, [](int d) {
+            int maj = 0, mnr = 0, sms = 0;
+            if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+                cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess ||
+                cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, d) != cudaSuccess) {
+                (void) cudaGetLastError(); return false;
+            }
+            return strata::core::is_rtx4090_card(maj, mnr, sms);
+        });
+        // Measured 128-SM RTX 4090 (sm_89) dflash2_gemm_bench bitwise winners: 20 <=256, 21 <=640, 40 <=3072, 41 >3072.
+        // Narrower explicit switches (STRATA_DF2_GEMM4, #42's STRATA_DF2_ADA_Q4, and TC dispatch) run before DF2_Q4_AUTO.
+        if (rtx4090) return rows <= 256 ? 20 : rows <= 640 ? 21 : rows <= 3072 ? 40 : 41;
     }
 #endif
     (void) rows;
@@ -1887,6 +1902,18 @@ static int df2_q8_auto(int rows) {
             return maj == 8 && mnr == 6;
         });
         if (sm86) return rows <= 640 ? 20 : 11;
+        static strata::core::PerDeviceFlag<> rtx4090_q8_dev;
+        const bool rtx4090 = !strata::emulated_cc() && rtx4090_q8_dev.get(dev, [](int d) {
+            int maj = 0, mnr = 0, sms = 0;
+            if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+                cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess ||
+                cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, d) != cudaSuccess) {
+                (void) cudaGetLastError(); return false;
+            }
+            return strata::core::is_rtx4090_card(maj, mnr, sms);
+        });
+        // Measured 128-SM RTX 4090 (sm_89) dflash2_gemm_bench bitwise winners: 20 <=256, 11 >256
+        if (rtx4090) return rows <= 256 ? 20 : 11;
     }
 #endif
     return rows <= 1024  ? 20
