@@ -222,6 +222,40 @@ The server adds `--vision` to the engine's arguments when the section is present
 image: "Top-left: Red / Top-right: Green / Bottom-left: Blue / Bottom-right: Yellow", 1.0 s for encode + answer,
 reader at 916 MB RSS, `images: true` in `/health`.
 
+### The reader on the card (`-DSTRATA_VISION_CUDA=ON`)
+
+The same program built with `-DSTRATA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=<sm>` reads the pictures on the card;
+`"gpu": true` in the section selects it at run time, and `setup.py --vision gpu` and
+`tools/packaging/build_cuda_linux.sh` build it that way:
+
+```sh
+cmake -S terminal/tools/vision -B build-vision-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86
+cmake --build build-vision-cuda --target strata-vision -j 8
+```
+
+```json
+"vision": {
+  "exe": "build-vision-cuda/bin/strata-vision",
+  "mmproj": "mmproj-BF16.gguf",
+  "model": "qwen4-35b-a3b-trunk40.gguf",
+  "gpu": true, "max_tokens": 4096, "min_tokens": 1024
+}
+```
+
+Measured on 1x RTX 3090 + E5-2673 v4, warm engine, `qwen4-35b-a3b-cvec-nht` config:
+
+| frame | image tokens | on the card | on the processor |
+| --- | ---: | ---: | ---: |
+| 1280x714 | ~1,045 | **0.9 s** | 7-8 s |
+| 2560x1428 | 3,640 | 4.8 s | - |
+| 3840x2142 | 4,035 | 6.7 s | did not finish in 5 min |
+
+The reader holds 1,519 MiB of VRAM while it is up and stops again after 120 s without a picture, and the engine keeps
+2,048 MiB of its expert cache free for it (`images: the expert cache keeps 2048 MiB free for the image encoder`).
+A picture is clamped to the section's `max_tokens`, and a section that names none takes the reader's default - 1024 on
+the card, 300 on the processor - so name the number when the pictures need the detail.
+
 ### Concurrent read + decode (`STRATA_PIPED_CONCURRENT=1`)
 
 The engine's reader-thread path (`generate.cpp:21161`, documented in BATCHING.md) decodes while a prompt is being
