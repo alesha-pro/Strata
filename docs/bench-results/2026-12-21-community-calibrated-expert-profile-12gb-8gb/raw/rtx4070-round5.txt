@@ -1,0 +1,63 @@
+== base1221 ready after 12s, VRAM 11850 MiB
+[base1221] code run1: 194.6 tok/s decode (400 tok, first token 0.14 s)
+[base1221] code run2: 208.5 tok/s decode (400 tok, first token 0.05 s)
+[base1221] prose run1: 118.3 tok/s decode (400 tok, first token 0.12 s)
+[base1221] prose run2: 123.5 tok/s decode (400 tok, first token 0.05 s)
+(refusal check: 5 of 5 prompts answered, 0 refused; answer previews removed)
+== base1221 needle 65536
+prompt tokens: 65621
+answer: 'AMBER-7319\nCOBALT-4862\nVIOLET-1057'
+recall: 3/3 ['AMBER-7319', 'COBALT-4862', 'VIOLET-1057']
+prefill: 35 s (1887 tok/s); wall 35 s
+decode at depth run1: 120.4 tok/s (300 tok, prompt 65676, first token 0.1 s)
+decode at depth run2: 116.0 tok/s (300 tok, prompt 65676, first token 0.1 s)
+strata serve: KV streaming: 85.61% of 215680 block reads hit VRAM, 125.0 MiB read from RAM
+strata serve: decode expert cache hit rate: 73.2% (76236 hits / 104107 lookups); 13653 more read by the GPU over PCIe or from another GPU (11.6% of all 117760 routed)
+strata serve: KV streaming: 93.21% of 2254310 block reads hit VRAM, 616.3 MiB read from RAM
+strata serve: decode expert cache hit rate: 73.1% (76058 hits / 104039 lookups); 13401 more read by the GPU over PCIe or from another GPU (11.4% of all 117440 routed)
+strata serve: KV streaming: 93.55% of 4159430 block reads hit VRAM, 1080.7 MiB read from RAM
+EXIT done base1221
+== calib ready after 10s, VRAM 11850 MiB
+[calib] code run1: 286.8 tok/s decode (400 tok, first token 0.10 s)
+[calib] code run2: 301.1 tok/s decode (400 tok, first token 0.03 s)
+[calib] prose run1: 163.4 tok/s decode (400 tok, first token 0.10 s)
+[calib] prose run2: 164.1 tok/s decode (400 tok, first token 0.03 s)
+(refusal check: 5 of 5 prompts answered, 0 refused; answer previews removed)
+== calib needle 65536
+prompt tokens: 65621
+answer: 'AMBER-7319\nCOBALT-4862\nVIOLET-1057'
+recall: 3/3 ['AMBER-7319', 'COBALT-4862', 'VIOLET-1057']
+prefill: 32 s (2031 tok/s); wall 32 s
+decode at depth run1: 140.0 tok/s (300 tok, prompt 65676, first token 0.1 s)
+decode at depth run2: 153.4 tok/s (300 tok, prompt 65676, first token 0.1 s)
+strata serve: KV streaming: 85.35% of 190010 block reads hit VRAM, 112.1 MiB read from RAM
+strata serve: decode expert cache hit rate: 97.6% (116147 hits / 118999 lookups); 41 more read by the GPU over PCIe or from another GPU (0.0% of all 119040 routed)
+strata serve: KV streaming: 92.80% of 2249190 block reads hit VRAM, 652.0 MiB read from RAM
+strata serve: decode expert cache hit rate: 98.9% (118301 hits / 119668 lookups); 12 more read by the GPU over PCIe or from another GPU (0.0% of all 119680 routed)
+strata serve: KV streaming: 93.39% of 4190220 block reads hit VRAM, 1115.4 MiB read from RAM
+EXIT done calib
+== calib ready after 10s, VRAM 11850 MiB
+[calib] code run1: 281.2 tok/s decode (400 tok, first token 0.10 s)
+[calib] code run2: 294.4 tok/s decode (400 tok, first token 0.04 s)
+[calib] prose run1: 161.9 tok/s decode (400 tok, first token 0.10 s)
+[calib] prose run2: 163.9 tok/s decode (400 tok, first token 0.03 s)
+(refusal check: 5 of 5 prompts answered, 0 refused; answer previews removed)
+strata serve: KV streaming: 98.99% of 39750 block reads hit VRAM, 1.6 MiB read from RAM
+strata serve: decode expert cache hit rate: 95.7% (45028 hits / 47071 lookups); 289 more read by the GPU over PCIe or from another GPU (0.6% of all 47360 routed)
+strata serve: KV streaming: 99.01% of 43380 block reads hit VRAM, 1.7 MiB read from RAM
+strata serve: decode expert cache hit rate: 98.8% (46492 hits / 47039 lookups); 1 more read by the GPU over PCIe or from another GPU (0.0% of all 47040 routed)
+strata serve: KV streaming: 98.96% of 37560 block reads hit VRAM, 1.6 MiB read from RAM
+EXIT done calib
+== base1221 ready after 10s, VRAM 11850 MiB
+[base1221] code run1: 196.7 tok/s decode (400 tok, first token 0.14 s)
+[base1221] code run2: 208.5 tok/s decode (400 tok, first token 0.05 s)
+[base1221] prose run1: 118.1 tok/s decode (400 tok, first token 0.12 s)
+[base1221] prose run2: 123.4 tok/s decode (400 tok, first token 0.05 s)
+(refusal check: 5 of 5 prompts answered, 0 refused; answer previews removed)
+strata serve: KV streaming: 98.91% of 36770 block reads hit VRAM, 1.6 MiB read from RAM
+strata serve: decode expert cache hit rate: 75.1% (31913 hits / 42508 lookups); 6772 more read by the GPU over PCIe or from another GPU (13.7% of all 49280 routed)
+strata serve: KV streaming: 99.05% of 45300 block reads hit VRAM, 1.7 MiB read from RAM
+strata serve: decode expert cache hit rate: 73.4% (30888 hits / 42109 lookups); 5571 more read by the GPU over PCIe or from another GPU (11.7% of all 47680 routed)
+strata serve: KV streaming: 98.96% of 38520 block reads hit VRAM, 1.6 MiB read from RAM
+EXIT done base1221
+EXIT round5

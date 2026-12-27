@@ -1,0 +1,22 @@
+== calib1m ready after 16s, VRAM 11874 MiB
+[calib1m] code run1: 268.5 tok/s decode (400 tok, first token 0.14 s)
+[calib1m] code run2: 283.9 tok/s decode (400 tok, first token 0.04 s)
+[calib1m] prose run1: 158.6 tok/s decode (400 tok, first token 0.13 s)
+[calib1m] prose run2: 168.0 tok/s decode (400 tok, first token 0.04 s)
+(refusal check: 5 of 5 prompts answered, 0 refused; answer previews removed)
+== calib1m needle 500000
+prompt tokens: 499193
+answer: 'AMBER-7319\nCOBALT-4862\nVIOLET-1057'
+recall: 3/3 ['AMBER-7319', 'COBALT-4862', 'VIOLET-1057']
+prefill: 389 s (1284 tok/s); wall 389 s
+decode at depth run1: 111.2 tok/s (300 tok, prompt 499248, first token 0.2 s)
+decode at depth run2: 112.2 tok/s (300 tok, prompt 499248, first token 0.1 s)
+strata serve: KV streaming: 79.37% of 195140 block reads hit VRAM, 162.1 MiB read from RAM
+strata serve: decode expert cache hit rate: 96.2% (115472 hits / 120063 lookups); 257 more read by the GPU over PCIe or from another GPU (0.2% of all 120320 routed)
+strata serve: KV streaming: 82.69% of 2274820 block reads hit VRAM, 1586.5 MiB read from RAM
+strata serve: decode expert cache hit rate: 98.0% (114731 hits / 117028 lookups); 92 more read by the GPU over PCIe or from another GPU (0.1% of all 117120 routed)
+strata serve: KV streaming: 81.87% of 4174750 block reads hit VRAM, 3049.2 MiB read from RAM
+EXIT done calib1m
+               total        used        free      shared  buff/cache   available
+Mem:              61           8          28           0          24          52
+EXIT round8
